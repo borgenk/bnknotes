@@ -751,27 +751,23 @@ fn tick_scrollbar(bar: &mut Scrollbar, content_height: i32, view_h: i32, now: In
 }
 
 /// Resolve the active vault root and any file to open, from the CLI argument, the
-/// saved session vault, and the configured vaults. Precedence, never falling back
-/// to the working directory: a directory argument is the vault and opens no file;
-/// a file argument opens the file, rooted at the configured vault that contains it,
-/// else the file's own parent; no argument restores the remembered session vault
-/// only when it is still one of the configured vaults, else the first configured
-/// vault (rooted there even when it does not yet exist). Requiring the remembered
-/// vault to be configured keeps a stale pre-vault root (an old working directory)
-/// from shadowing the configured default. Pure precedence, split out of
-/// `State::new` so it is testable without a live connection.
+/// saved session vault, the configured vaults, and the directory the editor was
+/// launched from. A directory argument is the vault and opens no file. A file
+/// argument opens the file, rooted at the configured vault that contains it, else
+/// the file's own parent. No argument restores the remembered session vault only
+/// when it is still configured, else the first configured vault (rooted there even
+/// when it does not yet exist), else the launch directory. A remembered vault the
+/// config no longer names would otherwise outrank the ones it does.
 fn resolve_vault(
     arg: Option<&Path>,
     session_root: Option<&Path>,
     vaults: &[Vault],
+    launch_dir: &Path,
 ) -> (PathBuf, Option<PathBuf>) {
-    // The configured default, used when nothing else resolves. An empty list (only
-    // possible from a future misconfigured loader) degrades to the current dir.
     let default = || {
         vaults
             .first()
-            .map(|v| v.path.clone())
-            .unwrap_or_else(|| PathBuf::from("."))
+            .map_or_else(|| launch_dir.to_path_buf(), |v| v.path.clone())
     };
     match arg {
         Some(p) if p.is_dir() => (p.to_path_buf(), None),
@@ -779,8 +775,7 @@ fn resolve_vault(
             let root = vault_containing(p, vaults).unwrap_or_else(|| {
                 p.parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."))
+                    .map_or_else(|| launch_dir.to_path_buf(), Path::to_path_buf)
             });
             (root, Some(p.to_path_buf()))
         }
@@ -792,6 +787,16 @@ fn resolve_vault(
             None,
         ),
     }
+}
+
+/// The directory the editor was launched from, given the process's working
+/// directory and HOME. A desktop launcher usually starts it in the home folder. A
+/// working directory removed before launch has no path, so home stands in for it,
+/// then the filesystem root.
+fn launch_dir(cwd: std::io::Result<PathBuf>, home: Option<OsString>) -> PathBuf {
+    cwd.ok()
+        .or_else(|| home.filter(|h| !h.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// When the idle autosave is due, given what a loop pass found: `edited` is whether
@@ -1054,6 +1059,7 @@ impl State {
             arg.as_deref(),
             session.active_vault.as_deref(),
             &config.vaults,
+            &launch_dir(std::env::current_dir(), std::env::var_os("HOME")),
         );
         // The rail as it was last left, plus a temporary vault for a root the config
         // does not name, so the rail shows where the window actually is.
@@ -3713,7 +3719,7 @@ mod tests {
     fn resolve_vault_prefers_a_directory_argument() {
         let dir = std::env::temp_dir();
         let vs = vaults(&["/vault"]);
-        let (root, file) = resolve_vault(Some(&dir), None, &vs);
+        let (root, file) = resolve_vault(Some(&dir), None, &vs, Path::new("/launch"));
         assert_eq!(root, dir);
         assert_eq!(file, None);
     }
@@ -4025,7 +4031,7 @@ mod tests {
         // the note's own folder, so its embeds resolve vault-wide.
         let vs = vaults(&["/home/user/notes"]);
         let arg = Path::new("/home/user/notes/journal/day.md");
-        let (root, opened) = resolve_vault(Some(arg), None, &vs);
+        let (root, opened) = resolve_vault(Some(arg), None, &vs, Path::new("/launch"));
         assert_eq!(root, Path::new("/home/user/notes"));
         assert_eq!(opened.as_deref(), Some(arg));
     }
@@ -4035,7 +4041,7 @@ mod tests {
         // Nested vaults: the note belongs to the innermost one that holds it.
         let vs = vaults(&["/home/user/notes", "/home/user/notes/work"]);
         let arg = Path::new("/home/user/notes/work/plan.md");
-        let (root, _) = resolve_vault(Some(arg), None, &vs);
+        let (root, _) = resolve_vault(Some(arg), None, &vs, Path::new("/launch"));
         assert_eq!(root, Path::new("/home/user/notes/work"));
     }
 
@@ -4043,7 +4049,7 @@ mod tests {
     fn resolve_vault_roots_a_file_outside_any_vault_at_its_parent() {
         let vs = vaults(&["/home/user/notes"]);
         let arg = Path::new("/tmp/scratch/note.md");
-        let (root, opened) = resolve_vault(Some(arg), None, &vs);
+        let (root, opened) = resolve_vault(Some(arg), None, &vs, Path::new("/launch"));
         assert_eq!(root, Path::new("/tmp/scratch"));
         assert_eq!(opened.as_deref(), Some(arg));
     }
@@ -4053,19 +4059,24 @@ mod tests {
         // The remembered vault is one of the configured ones (not the first), so it
         // is restored rather than snapping back to the default.
         let vs = vaults(&["/home/user/notes", "/home/user/other"]);
-        let (root, file) = resolve_vault(None, Some(Path::new("/home/user/other")), &vs);
+        let (root, file) = resolve_vault(
+            None,
+            Some(Path::new("/home/user/other")),
+            &vs,
+            Path::new("/launch"),
+        );
         assert_eq!(root, Path::new("/home/user/other"));
         assert_eq!(file, None);
     }
 
     #[test]
     fn resolve_vault_ignores_an_unconfigured_session_vault() {
-        // A stale pre-vault root (an old working directory, or `.`) is not a
-        // configured vault, so it is dropped for the configured default even though
-        // it exists on disk. This is the migration path off the cwd-based root.
+        // A remembered root the config does not name (a temporary vault, or one
+        // since removed from the config) gives way to the configured default even
+        // though it exists on disk.
         let vs = vaults(&["/home/user/notes", "/home/user/other"]);
         let stale = std::env::temp_dir();
-        let (root, file) = resolve_vault(None, Some(&stale), &vs);
+        let (root, file) = resolve_vault(None, Some(&stale), &vs, Path::new("/launch"));
         assert_eq!(root, Path::new("/home/user/notes"));
         assert_eq!(file, None);
     }
@@ -4073,9 +4084,43 @@ mod tests {
     #[test]
     fn resolve_vault_with_no_argument_or_session_uses_the_first_vault() {
         let vs = vaults(&["/home/user/notes", "/home/user/other"]);
-        let (root, file) = resolve_vault(None, None, &vs);
+        let (root, file) = resolve_vault(None, None, &vs, Path::new("/launch"));
         assert_eq!(root, Path::new("/home/user/notes"));
         assert_eq!(file, None);
+    }
+
+    #[test]
+    fn resolve_vault_with_no_configured_vault_opens_the_launch_dir() {
+        // The last session's root is not configured either, so it does not come back.
+        let last = std::env::temp_dir();
+        for session in [None, Some(last.as_path())] {
+            let (root, file) = resolve_vault(None, session, &[], Path::new("/launch"));
+            assert_eq!(root, Path::new("/launch"), "{session:?}");
+            assert_eq!(file, None);
+        }
+    }
+
+    #[test]
+    fn resolve_vault_roots_a_bare_file_name_at_the_launch_dir() {
+        // A relative name with no folder part, outside every vault, roots at an
+        // absolute directory, not at "." as a vault of its own.
+        let arg = Path::new("draft.md");
+        let (root, opened) = resolve_vault(Some(arg), None, &[], Path::new("/launch"));
+        assert_eq!(root, Path::new("/launch"));
+        assert_eq!(opened.as_deref(), Some(arg));
+    }
+
+    #[test]
+    fn launch_dir_stands_in_home_for_a_removed_working_directory() {
+        let gone = || Err(std::io::ErrorKind::NotFound.into());
+        let home = || Some(OsString::from("/home/user"));
+        assert_eq!(
+            launch_dir(Ok(PathBuf::from("/home/user/notes")), home()),
+            Path::new("/home/user/notes")
+        );
+        assert_eq!(launch_dir(gone(), home()), Path::new("/home/user"));
+        assert_eq!(launch_dir(gone(), Some(OsString::new())), Path::new("/"));
+        assert_eq!(launch_dir(gone(), None), Path::new("/"));
     }
 
     #[test]

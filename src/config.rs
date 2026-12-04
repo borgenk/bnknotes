@@ -248,13 +248,11 @@ fn read_config(path: &Path) -> Result<Option<String>> {
 /// keeps the value [`Config::default`] gave it, so a config naming one thing does
 /// not blank the rest.
 fn parse(text: &str) -> Config {
-    let mut config = Config::default();
-    let paths = vault_paths(text);
-    if !paths.is_empty() {
-        config.vaults = vaults(paths);
+    Config {
+        vaults: vaults(vault_paths(text)),
+        ai: ai_config(text),
+        ..Config::default()
     }
-    config.ai = ai_config(text);
-    config
 }
 
 /// The AI settings a config names, laid over the defaults. Every `ai ...` line is
@@ -503,12 +501,10 @@ impl Default for Config {
             code_glyph_coverage_gamma: 1.0,
             line_height_scale: 1.5,
             caret: CaretConfig::default(),
-            // One vault to start, the notes folder in the user's home, for a config
-            // file that names none (or is not there yet). A config's `vault` lines
-            // replace this list; the rail's "Save as vault" writes the first one.
-            // Resolved like a configured line, so every path in the vault list has
-            // been through the same door and comparing two of them means something.
-            vaults: vaults([resolve_path(&expand_tilde("~/notes"))]),
+            // No vault until the config names one. Without one the window opens on
+            // the directory it was launched from, as a temporary vault the rail can
+            // save.
+            vaults: Vec::new(),
             ai: AiConfig::default(),
         }
     }
@@ -622,16 +618,10 @@ mod tests {
     }
 
     #[test]
-    fn default_config_has_a_notes_vault() {
-        let config = Config::default();
-        assert_eq!(config.vaults.len(), 1);
-        // The home notes folder, resolved the way a config line is (asserting the
-        // name instead would depend on whether ~/notes is a symlink where the test runs).
-        assert_eq!(
-            config.vaults[0].path,
-            resolve_path(&expand_tilde("~/notes"))
-        );
-        assert_eq!(config.vaults[0].kind, VaultKind::Saved);
+    fn default_config_names_no_vault() {
+        // A built-in vault would shadow the launch directory with a folder the user
+        // never chose, and one that may not exist.
+        assert!(Config::default().vaults.is_empty());
     }
 
     #[test]
@@ -714,16 +704,6 @@ mod tests {
         parse(text).vaults.into_iter().map(|v| v.path).collect()
     }
 
-    /// The paths the built-in defaults name: what a config that names no vault of
-    /// its own leaves standing.
-    fn default_vault_paths() -> Vec<PathBuf> {
-        Config::default()
-            .vaults
-            .into_iter()
-            .map(|v| v.path)
-            .collect()
-    }
-
     #[test]
     fn parse_reads_the_vaults_in_file_order() {
         assert_eq!(
@@ -772,9 +752,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_skips_a_vault_field_with_no_path() {
-        // Nothing named means nothing configured, so the defaults stand.
-        assert_eq!(parsed("vault\nvault   \n"), default_vault_paths());
+    fn parse_with_no_vault_path_configures_none() {
+        for text in ["", "# nothing here\n", "vault\nvault   \n"] {
+            assert_eq!(parsed(text), Vec::<PathBuf>::new(), "{text:?}");
+        }
     }
 
     #[test]
@@ -804,14 +785,6 @@ mod tests {
             .map(|i| format!("vault /home/user/v{i}\n"))
             .collect();
         assert_eq!(parsed(&text).len(), MAX_VAULTS);
-    }
-
-    #[test]
-    fn parse_with_no_vaults_keeps_the_default_ones() {
-        // A field absent from the file keeps its default, so a config about something
-        // else does not empty the rail.
-        assert_eq!(parsed("# nothing here\n"), default_vault_paths());
-        assert_eq!(parsed(""), default_vault_paths());
     }
 
     #[test]

@@ -432,6 +432,19 @@ pub(crate) const CHEVRON_MIN: i32 = 8;
 pub(crate) const CHEVRON_MAX: i32 = 15;
 /// Per-depth indent step for nested rows.
 pub(crate) const TREE_INDENT: i32 = 14;
+/// The row a name is typed into: outlined in the accent blue, or in the error color
+/// while the name is refused, with the sidebar's own background inside, so the row
+/// reads as a field.
+pub(crate) const TREE_FIELD_BORDER: u32 = IMAGE_BORDER_COLOR;
+pub(crate) const TREE_FIELD_ERROR_BORDER: u32 = FIND_ERROR_COLOR;
+pub(crate) const TREE_FIELD_BORDER_W: i32 = 1;
+/// The note under the field saying why a name was refused: its padding, and its
+/// gap below the row.
+pub(crate) const TREE_FIELD_NOTE_PAD_X: i32 = 8;
+pub(crate) const TREE_FIELD_NOTE_PAD_Y: i32 = 4;
+pub(crate) const TREE_FIELD_NOTE_GAP: i32 = 2;
+/// How far right of and below the pointer a dragged tree entry's name rides.
+pub(crate) const TREE_DRAG_LABEL_OFFSET: i32 = 14;
 
 /// The sidebar footer: the strip pinned below the file tree, holding the toggle for
 /// whether folders with no notes in them are listed. Its button is a tree-sized row

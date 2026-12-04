@@ -27,6 +27,7 @@ mod cli;
 mod config;
 #[cfg(any(test, feature = "dev"))]
 mod dev;
+mod field;
 mod file;
 mod find;
 mod fold;

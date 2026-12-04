@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::app::clipboard::PasteMode;
-use crate::app::{State, TabDrag, TabHover, VaultDrag};
+use crate::app::{State, TabDrag, TabHover, TreeDrag, VaultDrag};
 use crate::find;
 use crate::keymap::{self, KeyAction};
 use crate::menu::{Menu, MenuLayout};
@@ -24,6 +24,7 @@ use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{Arg, Reader};
 use crate::text::SOFT_TAB;
 use crate::theme::{DRAG_THRESHOLD, SCROLL_MIN_THUMB, TREE_PAD};
+use crate::tree::{self, EntryError};
 
 /// Pixels scrolled per unit of wl_pointer.axis value (wheel/touchpad). One wheel
 /// detent is ~15 axis units, so this lands a notch at roughly three body lines.
@@ -425,6 +426,9 @@ impl State {
         // rather than snapping. Set for every action (including non-caret ones); it is
         // only read when the caret's offset actually moves.
         self.caret_from_pointer = false;
+        if action != KeyAction::None {
+            self.clear_tree_notice();
+        }
         // The AI preview is the topmost modal: while it is up it holds the keyboard,
         // Enter to accept the diff and Escape to discard, and swallows everything else
         // so no edit reaches the buffer under it and its captured selection stays put.
@@ -453,10 +457,18 @@ impl State {
                 return Ok(());
             }
         }
+        // A name being typed into the file tree holds the keyboard until Enter takes
+        // it or Escape drops it.
+        if self.tree.naming.is_some() {
+            self.bump_field_caret(&action);
+            self.tree_field_key(action);
+            return Ok(());
+        }
         // The palette holds the keyboard while it is up, the way the find bar does:
         // its query takes the keys, so a shortcut cannot toggle a pane or reach a
         // document from under it. Ctrl+K (and Escape) is how it gives them back.
         if self.palette.is_some() {
+            self.bump_field_caret(&action);
             self.handle_palette_key(action);
             return Ok(());
         }
@@ -553,6 +565,7 @@ impl State {
         // so a stray shortcut cannot edit the document mid-search (replacements
         // go through the bar's own Enter handling).
         if self.editors[i].find.is_open() {
+            self.bump_field_caret(&action);
             self.handle_find_key(action);
             return Ok(());
         }
@@ -920,6 +933,10 @@ impl State {
                     self.drag_tab_to(px);
                 } else if self.drags.vault.is_some() {
                     self.drag_vault_to(py);
+                } else if self.tree.naming.as_ref().is_some_and(|n| n.dragging) {
+                    self.drag_tree_field(px);
+                } else if self.drags.tree.is_some() {
+                    self.drag_tree_to(px, py);
                 } else {
                     let i = self.active_editor();
                     if matches!(self.focus, Focus::Editor(_)) && self.editors[i].dragging() {
@@ -956,7 +973,14 @@ impl State {
                 }
                 if button == wl_pointer::BTN_RIGHT {
                     if state == wl_pointer::BUTTON_STATE_PRESSED {
-                        self.open_menu(self.pointer_x, self.pointer_y);
+                        let (px, py) = (self.pointer_x, self.pointer_y);
+                        self.clear_tree_notice();
+                        // The field offers no menu of its own, and a right-click
+                        // anywhere else ends the typing like any other press.
+                        if self.on_tree_field(px, py) || self.press_ends_tree_field(px, py) {
+                            return Ok(());
+                        }
+                        self.open_menu(px, py);
                     }
                 } else if button == wl_pointer::BTN_LEFT {
                     if state == wl_pointer::BUTTON_STATE_PRESSED {
@@ -991,7 +1015,14 @@ impl State {
                             self.flash_scrollbar(Focus::Editor(i));
                         }
                     }
-                    Hit::Tree(rect) if vertical => self.scroll_tree(rect, delta),
+                    Hit::Tree(rect) if vertical => {
+                        self.scroll_tree(rect, delta);
+                        // The rows moved under a dragged one, so the folder it would
+                        // land in may have changed though the pointer did not.
+                        if self.drags.tree.as_ref().is_some_and(|d| d.moved) {
+                            self.drag_tree_to(px, py);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1232,7 +1263,22 @@ impl State {
     /// where it was left and the session remembers it; a chip that never moved was a
     /// click, which only a release completes.
     fn end_left_drags(&mut self, released: bool) {
+        let carried_row = self.drags.tree.as_ref().is_some_and(|d| d.moved);
         let end = self.drags.end(released);
+        if let Some(naming) = &mut self.tree.naming {
+            naming.dragging = false;
+        }
+        if let Some(path) = &end.tree_click {
+            self.tree_click(path);
+        }
+        if let Some((from, dir)) = &end.tree_drop {
+            self.drop_tree_entry(from, dir);
+        }
+        if carried_row {
+            self.update_tree_hover();
+            self.update_cursor_shape();
+            self.dirty = true;
+        }
         if end.save {
             self.save_session();
         }
@@ -1412,25 +1458,13 @@ impl State {
     }
 
     /// Scroll the tree so its active row is on screen. A no-op when nothing is
-    /// active.
+    /// active or the sidebar is hidden.
     pub(super) fn reveal_tree_selection(&mut self) {
-        let Some(sel) = self.tree.selected else {
+        let Some(column) = self.columns().tree else {
             return;
         };
-        let row_h = crate::paint::tree_row_height(self.tree_metrics(), self.scale());
-        let rect = self.tree_rect();
-        let tree_pad = self.scale().px(TREE_PAD);
-        let top = tree_pad + sel as i32 * row_h;
-        let sy = scroll::reveal(
-            self.tree.scroll_y,
-            top,
-            row_h,
-            rect.h,
-            self.tree.content_height,
-            tree_pad,
-        );
-        if sy != self.tree.scroll_y {
-            self.tree.scroll_y = sy;
+        let (m, scale) = (self.tree_metrics(), self.scale());
+        if crate::paint::reveal_tree_row(&mut self.tree, column, m, scale) {
             self.flash_scrollbar(Focus::Tree);
         }
     }
@@ -1508,10 +1542,18 @@ impl State {
     /// I-beam over text. Only re-requests when the shape changes, so it is cheap to call
     /// on every motion event. Uses the cached layout (no clone).
     pub(super) fn update_cursor_shape(&mut self) {
-        use wp_cursor_shape_device_v1::{SHAPE_DEFAULT, SHAPE_EW_RESIZE, SHAPE_POINTER};
+        use wp_cursor_shape_device_v1::{
+            SHAPE_DEFAULT, SHAPE_EW_RESIZE, SHAPE_GRABBING, SHAPE_POINTER, SHAPE_TEXT,
+        };
         let (px, py) = (self.pointer_x, self.pointer_y);
         // A scrollbar is a control, not text, so over its grab band the I-beam gives way.
-        let shape = if self.on_scrollbar(px, py) {
+        // The tree's name field is the exception: a press anywhere on its row goes to
+        // the field, the scrollbar band included.
+        let shape = if self.drags.tree.as_ref().is_some_and(|d| d.moved) {
+            SHAPE_GRABBING
+        } else if self.on_tree_field(px, py) {
+            SHAPE_TEXT
+        } else if self.on_scrollbar(px, py) {
             SHAPE_DEFAULT
         } else {
             match self.hit_test(px, py) {
@@ -1709,6 +1751,10 @@ impl State {
     /// takes focus and then handles the click as a text press.
     pub(super) fn on_left_press(&mut self) {
         let (px, py) = (self.pointer_x, self.pointer_y);
+        self.clear_tree_notice();
+        if self.tree_field_press(px, py) {
+            return;
+        }
         // A scrollbar takes a press before the column under it, but not before a
         // pop-up over it: a press while one is open belongs to the pop-up.
         if self.menu.is_none() && self.palette.is_none() && self.scrollbar_press(px, py) {
@@ -1749,7 +1795,7 @@ impl State {
             // not reach the column beside it.
             Hit::Rail => {}
             Hit::Splitter(s) => self.drags.splitter = Some(s),
-            Hit::Tree(rect) => self.tree_press(rect, py),
+            Hit::Tree(rect) => self.tree_press(rect, px, py),
             Hit::TreeFilter => self.toggle_empty_dirs(),
             // The footer beside the toggle: a click there acts on nothing, but it must
             // not reach the row scrolled beneath the strip.
@@ -1989,26 +2035,122 @@ impl State {
         self.save_session();
     }
 
-    /// A press in the tree: focus the sidebar, mark the clicked row active, then
-    /// toggle a folder's expansion or open a file into the last-focused editor.
-    pub(super) fn tree_press(&mut self, rect: Rect, py: f32) {
+    /// A press in the tree: focus the sidebar, mark the pressed row active, and hold
+    /// it. Let go where it was, it is a click (tree_click); dragged past the
+    /// threshold, it moves the entry to the folder it is let go over.
+    pub(super) fn tree_press(&mut self, rect: Rect, px: f32, py: f32) {
         self.focus = Focus::Tree;
+        self.dirty = true;
         let Some(idx) = self.tree_row_at(rect, py) else {
-            self.dirty = true;
             return;
         };
         let Some(row) = self.tree.tree.rows().get(idx) else {
             return;
         };
         self.tree.selected = Some(idx);
-        let path = row.path.clone();
+        self.drags.tree = Some(TreeDrag {
+            path: row.path.clone(),
+            name: row.name.clone(),
+            grab: (px, py),
+            moved: false,
+            target: None,
+        });
+    }
+
+    /// A tree row pressed and let go without moving: toggle a folder's expansion,
+    /// or open a note into the last-focused editor. The row is found again by its
+    /// path, as the rows may have been rebuilt while the button was down.
+    fn tree_click(&mut self, path: &Path) {
+        let Some(row) = self
+            .tree
+            .tree
+            .index_of(path)
+            .and_then(|i| self.tree.tree.rows().get(i))
+        else {
+            return;
+        };
         if row.is_dir {
-            self.tree.tree.toggle(&path);
+            self.tree.tree.toggle(path);
             self.dirty = true;
             self.save_session();
         } else {
-            self.open_file(&path);
+            self.open_file(path);
         }
+    }
+
+    /// Take down the note under a tree row: it answered the last drop, and the next
+    /// press or key moves on from it.
+    fn clear_tree_notice(&mut self) {
+        if self.tree.notice.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Carry a pressed tree row to (px, py). Past the drag threshold it is a move,
+    /// and the folder under the pointer that it can land in is the drop target.
+    pub(super) fn drag_tree_to(&mut self, px: f32, py: f32) {
+        let Some(drag) = &self.drags.tree else {
+            return;
+        };
+        let starts = !drag.moved && {
+            // A press that has not traveled is still a click: a hand is never quite
+            // still, so a row must not slip out of one on the way to opening it.
+            let (gx, gy) = drag.grab;
+            let travel = (px - gx).abs().max((py - gy).abs());
+            if travel < self.scale().px(DRAG_THRESHOLD) as f32 {
+                return;
+            }
+            true
+        };
+        let target = match self.hit_test(px, py) {
+            Hit::Tree(rect) => {
+                let row = self
+                    .tree_row_at(rect, py)
+                    .and_then(|i| self.tree.tree.rows().get(i));
+                tree::drop_dir(&drag.path, row, self.tree.tree.root())
+            }
+            _ => None,
+        };
+        if let Some(drag) = &mut self.drags.tree {
+            drag.moved = true;
+            drag.target = target;
+        }
+        if starts {
+            // The pointer is carrying a row now; no other row is lit under it.
+            self.tree.hovered = None;
+            self.update_cursor_shape();
+        }
+        self.dirty = true;
+    }
+
+    /// Move a dropped tree entry into dir. It keeps its name and stays open in the
+    /// tree, every tab on it (or inside it) follows it, and it becomes the active row
+    /// in its new folder. A refusal (the name is taken there, or a vault pins the
+    /// entry) says why under the entry, which stays where it was.
+    fn drop_tree_entry(&mut self, from: &Path, dir: &Path) {
+        let moved = self
+            .entry_pinned(from)
+            .map_or_else(|| tree::move_entry(from, dir), Err);
+        let to = match moved {
+            Ok(to) => to,
+            Err(e) => {
+                if let EntryError::Io(io) = &e {
+                    eprintln!("bnknotes: cannot move {}: {io}", from.display());
+                }
+                self.refuse_tree_entry(from, "move", &e);
+                return;
+            }
+        };
+        self.tree.tree.renamed(from, &to);
+        self.tree.tree.reveal(&to, false);
+        for group in &mut self.editors {
+            group.relocate(from, &to);
+        }
+        self.refresh_title();
+        self.tree.selected = self.tree.tree.index_of(&to);
+        self.reveal_tree_selection();
+        self.save_session();
+        self.dirty = true;
     }
 
     /// A text press in editor `i`'s column: chain the click count and act on it,
@@ -2156,6 +2298,15 @@ impl State {
     /// moves the caret, so it never blinks out mid-edit.
     pub(super) fn bump_caret(&mut self) {
         self.caret.bump(Instant::now());
+    }
+
+    /// A key reached a one-line field: show its caret through the keystroke. A bare
+    /// modifier is no keystroke, and leaves the blink where it is.
+    fn bump_field_caret(&mut self, action: &KeyAction) {
+        if *action != KeyAction::None {
+            self.bump_caret();
+            self.dirty = true;
+        }
     }
 
     // --- Key repeat -------------------------------------------------------

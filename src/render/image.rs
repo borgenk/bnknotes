@@ -443,10 +443,29 @@ impl ImageStore {
     pub fn set_vault(&mut self, vault: Option<PathBuf>) {
         if self.vault != vault {
             self.vault = vault;
-            self.cache.clear();
-            self.order.clear();
-            self.pixels = 0;
+            self.forget_all();
         }
+    }
+
+    /// The note, or a folder above it, was renamed where it is: resolve paths
+    /// against dir from now on. What is decoded stays, since each path still names
+    /// the same file, and the renderer draws from it without a rescan.
+    pub fn follow_rename(&mut self, dir: Option<PathBuf>) {
+        self.dir = dir;
+    }
+
+    /// The note, or a folder above it, moved to another folder: resolve paths
+    /// against dir from now on, and look each one up again, since a relative path
+    /// that reaches outside what moved may name another file there, or none.
+    pub fn follow_move(&mut self, dir: Option<PathBuf>) {
+        self.dir = dir;
+        self.forget_all();
+    }
+
+    fn forget_all(&mut self) {
+        self.cache.clear();
+        self.order.clear();
+        self.pixels = 0;
     }
 
     /// Decode `raw_path` unless it has already been attempted, caching the result

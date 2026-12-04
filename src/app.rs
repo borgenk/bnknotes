@@ -2,6 +2,7 @@
 //! xdg-shell surface stack, and runs the event loop.
 
 mod clipboard;
+mod entries;
 mod input;
 mod present;
 
@@ -21,15 +22,16 @@ use crate::config::{self, CaretConfig, Config, IconKeys, Vault, VaultKind, vault
 use crate::icon;
 use crate::menu::{Menu, MenuAction, MenuItem};
 use crate::paint::{
-    BarCtx, CaretPaint, PaintParams, RailDragView, RailView, TabStrip, build_display_list_into,
-    build_find_paint, conflict_banner_layout, diff_columns, font_sizes, measure_tree,
-    push_ai_preview, push_conflict_banner, push_diff_view, push_image_view, push_menu,
-    push_palette, push_rail, push_splitter, push_top_bar, push_tree, top_bar_height, tree_metrics,
+    BarCtx, CaretPaint, PaintParams, RailDragView, RailView, TabStrip, TreeDrop, TreeMarks,
+    build_display_list_into, build_find_paint, conflict_banner_layout, diff_columns, font_sizes,
+    measure_tree, measure_tree_field, push_ai_preview, push_conflict_banner, push_diff_view,
+    push_image_view, push_menu, push_palette, push_rail, push_splitter, push_top_bar, push_tree,
+    push_tree_drag_label, push_tree_note, top_bar_height, tree_metrics,
 };
 use crate::palette::{Palette, PaletteAction, PaletteRow, Rows};
 use crate::pane::{
-    CaretAnim, CaretBlink, CaretFrame, Columns, Focus, Hit, PaneGroup, PaneLayout, Saved, TreePane,
-    restore_group,
+    CaretAnim, CaretBlink, CaretFrame, CaretOwner, ClickChain, Columns, Focus, Hit, PaneGroup,
+    PaneLayout, Saved, TreePane, restore_group,
 };
 use crate::platform::conn::{self, Connection, Fill};
 use crate::platform::error::{Error, Result};
@@ -324,6 +326,17 @@ struct VaultDrag {
     moved: bool,
 }
 
+/// A press on a tree row, which is a click until it travels past the drag
+/// threshold and a move of the entry after: the entry, where the press landed,
+/// whether it has traveled, and the folder it would land in if let go now.
+struct TreeDrag {
+    path: PathBuf,
+    name: String,
+    grab: (f32, f32),
+    moved: bool,
+    target: Option<PathBuf>,
+}
+
 /// The wl_seat globals the compositor announced, and which one is bound. One is
 /// bound at a time: the keyboard and pointer belong to the seat that created them,
 /// so a second seat whose capabilities lack a keyboard must not release the
@@ -426,6 +439,8 @@ struct Drags {
     tab: Option<TabDrag>,
     /// A chip being moved to a new place in the rail.
     vault: Option<VaultDrag>,
+    /// A tree row pressed, and maybe being dragged to another folder.
+    tree: Option<TreeDrag>,
 }
 
 /// What ending the drags leaves to do.
@@ -439,13 +454,17 @@ struct DragEnd {
     settle: bool,
     /// The vault of a chip pressed and released without moving.
     switch_vault: Option<usize>,
+    /// The tree row pressed and released without moving, a click on it.
+    tree_click: Option<PathBuf>,
+    /// A tree entry let go of over a folder it can move into, and that folder.
+    tree_drop: Option<(PathBuf, PathBuf)>,
 }
 
 impl Drags {
     /// End every drag, keeping where each got to. released is true when the
     /// button came up and false when the pointer went away with it held: only a
     /// release completes a click, so only then does a chip that never moved
-    /// switch vault.
+    /// switch vault, a tree row that never moved open, or a dragged one land.
     fn end(&mut self, released: bool) -> DragEnd {
         let mut end = DragEnd {
             save: self.splitter.take().is_some(),
@@ -464,7 +483,26 @@ impl Drags {
                 end.switch_vault = Some(chip.vault);
             }
         }
+        if let Some(row) = self.tree.take()
+            && released
+        {
+            if !row.moved {
+                end.tree_click = Some(row.path);
+            } else if let Some(dir) = row.target {
+                end.tree_drop = Some((row.path, dir));
+            }
+        }
         end
+    }
+
+    /// Let go of what names a tab or a row of the vault being left: a held
+    /// scrollbar thumb, a carried tab, and a pressed tree row, which would open or
+    /// land in the vault that takes its place. A splitter and a chip belong to the
+    /// window, and carry on.
+    fn leave_vault(&mut self) {
+        self.scroll = None;
+        self.tab = None;
+        self.tree = None;
     }
 }
 
@@ -680,11 +718,10 @@ struct State {
     // the per-editor drag/selection transients live on `EditorPane`.
     pointer_x: f32,
     pointer_y: f32,
-    /// The caret's blink clock: whether the window holds keyboard focus, whether the
-    /// caret shows this frame, when it next toggles, and how much of its run is
-    /// left. Activity (bump_caret) resets it to shown and restarts the run. Applies
-    /// to the focused editor's caret; other panes draw none. The caret only blinks,
-    /// and only wakes the loop on its timer, while the window is focused.
+    /// The blink clock of the window's one caret, the one belonging to whatever
+    /// holds the keyboard (caret_owner). Activity (bump_caret) resets it to shown
+    /// and restarts the run. The caret only blinks, and only wakes the loop on its
+    /// timer, while the window is focused.
     caret: CaretBlink,
     /// Whether the last input that moved the caret came from the pointer. The smear
     /// is a keyboard-navigation affordance, so a pointer-driven move (click, drag)
@@ -1114,6 +1151,9 @@ impl State {
             hovered: None,
             selected: None,
             filter_hovered: false,
+            naming: None,
+            clicks: ClickChain::new(),
+            notice: None,
         };
         let panes = PaneLayout {
             tree_width: session.tree_width as i32,
@@ -1609,14 +1649,15 @@ impl State {
         self.tree.scroll_y = 0;
         self.tree.selected = None;
         self.tree.hovered = None;
+        self.tree.naming = None;
+        self.tree.notice = None;
         // Transients that name a tab or a row of the vault being left. A picture
         // opened over the window is one of them: it belongs to a note that is no
         // longer open, and the store it was drawn from goes with the pane.
         self.close_image_view();
         self.tab_scroll = [0, 0];
         self.tab_anchor = [(0, 0); 2];
-        self.drags.tab = None;
-        self.drags.scroll = None;
+        self.drags.leave_vault();
         self.hovered_tab = None;
         self.focus = Focus::Editor(0);
         self.last_editor = 0;
@@ -1640,9 +1681,9 @@ impl State {
     }
 
     /// What a right-click at `(px, py)` offers: a rail chip's icon actions, a tab's
-    /// pin toggle, a picture's copy actions, or an editor pane's editing commands
-    /// and (when on) AI transforms. Anywhere else offers nothing, and so opens no
-    /// menu.
+    /// pin toggle, a picture's copy actions, an editor pane's editing commands and
+    /// (when on) AI transforms, or the file tree's new note, new folder and rename.
+    /// Anywhere else offers nothing, and so opens no menu.
     fn menu_items_at(&mut self, px: f32, py: f32) -> Vec<MenuItem> {
         match self.hit_test(px, py) {
             Hit::Vault(i) => self.vault_menu_items(i),
@@ -1658,6 +1699,7 @@ impl State {
                 }
             }
             Hit::Tab(g, i) | Hit::TabClose(g, i) => self.tab_menu_items(g, i),
+            Hit::Tree(rect) => self.tree_menu_items(rect, py),
             _ => Vec::new(),
         }
     }
@@ -1995,6 +2037,7 @@ impl State {
             MenuAction::TogglePin { pane, tab } => self.toggle_pin_tab(pane, tab),
             MenuAction::CopyImage { pane, line } => self.copy_image(pane, line),
             MenuAction::CopyImagePath { pane, line } => self.copy_image_path(pane, line),
+            MenuAction::EditEntry(edit) => self.open_tree_field(edit),
         }
     }
 
@@ -2511,6 +2554,9 @@ impl State {
         let chip_side = crate::paint::rail_chip_side(cols.rail_chips, self.scale());
         self.sync_icons(chip_side);
         let now = Instant::now();
+        // Whatever took or gave back the keyboard since the last frame gets its caret
+        // before anything draws one.
+        self.caret.follow(self.caret_owner(), now);
         // The frame before this one is the best estimate of this one's size, so the
         // whole window composes into a single allocation that stops growing after the
         // first few frames.
@@ -2532,16 +2578,30 @@ impl State {
                 }),
             },
         );
+        let mut tree_field_drawn = false;
         if let Some(rect) = cols.tree {
             let (scale, body_size) = (self.scale(), self.body_size);
             let m = tree_metrics(&self.fonts, body_size);
             // Measure before painting, so the tree's scroll clamp and its scrollbar
             // both see the rows this frame actually draws.
             measure_tree(&mut self.tree, rect, m, scale);
+            measure_tree_field(&mut self.tree, &self.fonts, rect, body_size, scale);
             let rows_h = self.tree_column(rect).rows.h;
             let tree_h = self.tree.content_height;
             tick_scrollbar(&mut self.tree.scrollbar, tree_h, rows_h, now);
-            push_tree(&mut list, &self.fonts, &self.tree, rect, scale, body_size);
+            let marks = TreeMarks {
+                caret: self.caret.shows(CaretOwner::TreeField),
+                drop: self.tree_drop(),
+            };
+            tree_field_drawn = push_tree(
+                &mut list,
+                &self.fonts,
+                &self.tree,
+                rect,
+                scale,
+                body_size,
+                marks,
+            );
         }
         for i in 0..self.editors.len() {
             let Some(rect) = cols.editors[i] else {
@@ -2589,10 +2649,9 @@ impl State {
             let ch = self.editors[i].content_height;
             self.editors[i].scroll_y = scroll::clamp(self.editors[i].scroll_y, ch, rect.h);
             tick_scrollbar(&mut self.editors[i].scrollbar, ch, rect.h, now);
-            let focused = self.focus == Focus::Editor(i);
             // Tick this pane's caret animation and reduce it to a paint rectangle
             // before borrowing the pane immutably for the rest of the frame.
-            let caret = self.build_caret(i, rect, focused, now);
+            let caret = self.build_caret(i, rect, now);
             let ed = &self.editors[i];
             // Owned so it outlives the `FindPaint` that borrows it for this frame.
             let tick_tops = ed.find_tick_tops();
@@ -2630,7 +2689,7 @@ impl State {
                 scrollbar: &ed.scrollbar,
                 selection: ed.text.selection(),
                 caret,
-                find: build_find_paint(&ed.find, &tick_tops, self.caret.window_focused()),
+                find: build_find_paint(&ed.find, &tick_tops, self.caret.shows(CaretOwner::Find(i))),
                 table_hover,
                 fold_hover,
                 diff: None,
@@ -2646,15 +2705,19 @@ impl State {
                 push_conflict_banner(&mut list, &self.fonts, &banner, kind, hover, self.body_size);
             }
         }
-        // No caret in this frame (an unfocused window, focus on the tree or a diff
-        // tab, a cursor outside the painted band): rest the blink clock, so it does
-        // not toggle a caret nobody sees and rebuild identical frames. This is judged
-        // after the panes are laid out: before that, a tab that just took focus or a
-        // caret that just jumped is measured against the last frame's band and reads
-        // as having no caret.
-        if self.drawable_caret_anim().is_none() {
-            self.caret.rest();
-        }
+        // A document caret outside the painted band or under a selected picture,
+        // and a name field scrolled out of the tree's rows, park the blink clock, so
+        // it does not toggle a caret nobody sees and rebuild identical frames. This
+        // is judged after the panes are laid out: before that, a tab that just took
+        // focus or a caret that just jumped is measured against the last frame's band
+        // and reads as out of view.
+        let in_view = match self.caret_owner() {
+            Some(CaretOwner::Editor(_)) => self.drawable_caret_anim().is_some(),
+            Some(CaretOwner::TreeField) => tree_field_drawn,
+            Some(CaretOwner::Find(_) | CaretOwner::Palette) => true,
+            None => false,
+        };
+        self.caret.set_in_view(in_view, now);
         let scale = self.scale();
         // The column splitters, kept (Copy) so the top bar can continue their
         // divider lines up through the reserved strip.
@@ -2707,6 +2770,30 @@ impl State {
             });
             push_top_bar(&mut list, &ctx, bar, vault, [strip(0), strip(1)], &dividers);
         }
+        // Why a name or a move was refused floats over the rows below the one it
+        // concerns, and may reach past the sidebar over the splitter and into the
+        // pane beside it. A dragged entry's name rides over everything.
+        if let Some(rect) = cols.tree {
+            push_tree_note(
+                &mut list,
+                &self.fonts,
+                &self.tree,
+                rect,
+                scale,
+                self.body_size,
+            );
+        }
+        if let Some(drag) = self.drags.tree.as_ref().filter(|d| d.moved) {
+            let pointer = (self.pointer_x, self.pointer_y);
+            push_tree_drag_label(
+                &mut list,
+                &self.fonts,
+                &drag.name,
+                pointer,
+                scale,
+                self.body_size,
+            );
+        }
         // A picture opened over the window covers all of it, chrome included: it is
         // the one thing being looked at, so everything else gets out of the way.
         if let Some(view) = &self.image_view
@@ -2735,7 +2822,7 @@ impl State {
                 &ctx,
                 palette,
                 &layout,
-                self.caret.window_focused(),
+                self.caret.shows(CaretOwner::Palette),
             );
         }
         // The AI modal (still-working or failed) floats over everything and holds the
@@ -2759,17 +2846,11 @@ impl State {
     /// cursor has scrolled off the painted window it is snapped, so it never resumes
     /// a stale smear on the way back. The returned rectangle is content space; the
     /// painter shifts it by scroll.
-    fn build_caret(
-        &mut self,
-        i: usize,
-        rect: Rect,
-        focused: bool,
-        now: Instant,
-    ) -> Option<CaretPaint> {
+    fn build_caret(&mut self, i: usize, rect: Rect, now: Instant) -> Option<CaretPaint> {
         let scale = self.scale();
         let body_size = self.body_size;
         let config = self.caret_config;
-        let visible = self.caret.visible();
+        let visible = self.caret.shows(CaretOwner::Editor(i));
         let from_pointer = self.caret_from_pointer;
         let fonts = &self.fonts;
         let ed = &mut self.editors[i];
@@ -2804,9 +2885,10 @@ impl State {
         };
         let anim = ed.caret_anim_mut();
         anim.update(frame, &config, now);
-        // Hidden this frame (unfocused window or blinked-off half): the anim is still
-        // ticked above so it settles, but nothing is drawn.
-        if !(focused && visible) {
+        // Hidden this frame (another caret holds the keyboard, an unfocused window, or
+        // the blinked-off half): the anim is still ticked above so it settles, but
+        // nothing is drawn.
+        if !visible {
             return None;
         }
         let paint_rect = anim.draw_rect();
@@ -2823,21 +2905,64 @@ impl State {
         })
     }
 
-    /// The focused editor's caret animation when it is drawable this frame: the
-    /// window has keyboard focus, an editor pane with tabs holds focus, and the
-    /// cursor sits in its painted window. This is the caret whose in-flight motion
-    /// keeps the loop ticking; nothing else animates the caret. The painted window
-    /// is the one the last frame built, so a tab not yet drawn reads as no caret.
-    fn drawable_caret_anim(&self) -> Option<&CaretAnim> {
-        if !self.caret.window_focused() {
+    /// Where the tree entry being dragged would land if let go now, as the tree
+    /// draws it.
+    fn tree_drop(&self) -> Option<TreeDrop> {
+        let dir = self
+            .drags
+            .tree
+            .as_ref()
+            .filter(|d| d.moved)?
+            .target
+            .as_ref()?;
+        if dir == self.tree.tree.root() {
+            Some(TreeDrop::Root)
+        } else {
+            self.tree.tree.index_of(dir).map(TreeDrop::Row)
+        }
+    }
+
+    /// What holds the keyboard and so draws the window's one caret, or None when the
+    /// keyboard goes to something without one (the tree's rows, a diff review, a
+    /// picture or the AI panel over the window). The order follows apply_action,
+    /// which routes a key to the first of these that is up.
+    pub(super) fn caret_owner(&self) -> Option<CaretOwner> {
+        if self.ai.is_some() || self.image_view.is_some() {
             return None;
+        }
+        if self.tree.naming.is_some() {
+            return Some(CaretOwner::TreeField);
+        }
+        if self.palette.is_some() {
+            return Some(CaretOwner::Palette);
         }
         let Focus::Editor(i) = self.focus else {
             return None;
         };
+        let group = &self.editors[i];
+        if !group.has_tabs() || group.active_is_diff() {
+            None
+        } else if group.find.is_open() {
+            Some(CaretOwner::Find(i))
+        } else {
+            Some(CaretOwner::Editor(i))
+        }
+    }
+
+    /// The focused document's caret animation when it is drawable this frame: the
+    /// window has keyboard focus, the document holds the keyboard, and the cursor
+    /// sits in its painted window. This is the caret whose in-flight motion keeps the
+    /// loop ticking; nothing else animates the caret. The painted window is the one
+    /// the last frame built, so a tab not yet drawn reads as no caret.
+    fn drawable_caret_anim(&self) -> Option<&CaretAnim> {
+        if !self.caret.window_focused() {
+            return None;
+        }
+        let Some(CaretOwner::Editor(i)) = self.caret_owner() else {
+            return None;
+        };
         let ed = &self.editors[i];
-        (ed.has_tabs() && ed.cursor_in_window() && ed.selected_picture().is_none())
-            .then(|| ed.caret_anim())
+        (ed.cursor_in_window() && ed.selected_picture().is_none()).then(|| ed.caret_anim())
     }
 
     /// When the loop should next tick the caret while it eases, or `None` when it is
@@ -3604,12 +3729,14 @@ mod tests {
             scroll: Some(Focus::Editor(0)),
             tab: Some(tab(true)),
             vault: Some(chip(true)),
+            tree: Some(tree_row(true, Some("/home/user/vault/zeta"))),
         };
+        // A row dragged over a folder lands only on a release.
         let ended = DragEnd {
             save: true,
             scrollbar: Some(Focus::Editor(0)),
             settle: true,
-            switch_vault: None,
+            ..DragEnd::default()
         };
         assert_eq!(drags.end(false), ended);
         assert_eq!(
@@ -3617,6 +3744,73 @@ mod tests {
             DragEnd::default(),
             "nothing is left running"
         );
+    }
+
+    /// A press on the note readme in the tree, moved or not, over target.
+    fn tree_row(moved: bool, target: Option<&str>) -> TreeDrag {
+        TreeDrag {
+            path: PathBuf::from("/home/user/vault/readme.md"),
+            name: "readme".to_string(),
+            grab: (0.0, 0.0),
+            moved,
+            target: target.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn a_tree_row_is_a_click_until_it_moves_and_a_drop_only_over_a_folder() {
+        let readme = PathBuf::from("/home/user/vault/readme.md");
+        let end = |drag: TreeDrag, released: bool| {
+            let mut drags = Drags {
+                tree: Some(drag),
+                ..Drags::default()
+            };
+            let end = drags.end(released);
+            assert!(drags.tree.is_none(), "the press is over either way");
+            end
+        };
+        let clicked = DragEnd {
+            tree_click: Some(readme.clone()),
+            ..DragEnd::default()
+        };
+        assert_eq!(end(tree_row(false, None), true), clicked);
+        let zeta = "/home/user/vault/zeta";
+        let dropped = DragEnd {
+            tree_drop: Some((readme, PathBuf::from(zeta))),
+            ..DragEnd::default()
+        };
+        assert_eq!(end(tree_row(true, Some(zeta)), true), dropped);
+        // Let go over nowhere it can land, or with the pointer gone, nothing happens.
+        assert_eq!(end(tree_row(true, None), true), DragEnd::default());
+        assert_eq!(end(tree_row(false, None), false), DragEnd::default());
+    }
+
+    #[test]
+    fn a_vault_switch_drops_the_drags_that_name_the_vault_left() {
+        let mut drags = Drags {
+            splitter: Some(1),
+            scroll: Some(Focus::Tree),
+            tab: Some(tab(true)),
+            vault: Some(chip(true)),
+            tree: Some(tree_row(true, Some("/home/user/vault/zeta"))),
+        };
+        drags.leave_vault();
+        // The row, the tab and the thumb are gone, so the release moves no entry of
+        // the vault left into the one shown. The splitter and the chip carry on.
+        let ended = DragEnd {
+            save: true,
+            settle: true,
+            ..DragEnd::default()
+        };
+        assert_eq!(drags.end(true), ended);
+
+        // A row pressed and never moved opens nothing in the new vault either.
+        let mut drags = Drags {
+            tree: Some(tree_row(false, None)),
+            ..Drags::default()
+        };
+        drags.leave_vault();
+        assert_eq!(drags.end(true), DragEnd::default());
     }
 
     #[test]
@@ -3704,7 +3898,7 @@ mod tests {
         let items = State::edit_command_items(1);
         let rows: Vec<(&str, MenuAction)> = items
             .iter()
-            .map(|item| (item.label.as_str(), item.action))
+            .map(|item| (item.label.as_str(), item.action.clone()))
             .collect();
         assert_eq!(
             rows,

@@ -20,8 +20,11 @@
 //! ABI; this targets Linux/Wayland and nothing else.
 
 use core::ffi::{CStr, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
+use std::ffi::CString;
 use std::mem;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::platform::error::{Error, Result};
@@ -66,6 +69,13 @@ const ENOTTY: c_int = 25;
 const EINVAL: c_int = 22;
 /// A wait whose timeout passed first.
 const ETIME: c_int = 62;
+/// The C library has the call but the kernel does not.
+const ENOSYS: c_int = 38;
+
+/// Resolve a path argument against the working directory, the way rename does.
+const AT_FDCWD: c_int = -100;
+/// renameat2: fail with EEXIST when something is at the new path.
+const RENAME_NOREPLACE: c_uint = 1;
 
 /// `struct dma_buf_export_sync_file` / `struct dma_buf_import_sync_file`:
 /// identical layout, flags plus a sync-file fd (out for export, in for import).
@@ -145,6 +155,13 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+    fn renameat2(
+        olddirfd: c_int,
+        oldpath: *const c_char,
+        newdirfd: c_int,
+        newpath: *const c_char,
+        flags: c_uint,
+    ) -> c_int;
 }
 
 /// `struct tm`, the Linux/glibc layout. Only the civil fields below are read; the
@@ -299,6 +316,42 @@ fn poll_ms(timeout: Duration) -> c_int {
         .as_nanos()
         .div_ceil(1_000_000)
         .min(c_int::MAX as u128) as c_int
+}
+
+// ---------------------------------------------------------------------------
+// Renaming without replacing.
+// ---------------------------------------------------------------------------
+
+/// Rename from to to, failing with AlreadyExists when something is already at to.
+/// A plain rename replaces a file there, and an empty directory when from is one.
+///
+/// A filesystem or kernel without the no-replace flag answers EINVAL or ENOSYS;
+/// there the rename runs plainly after checking that the new name is free, which
+/// leaves a window between the check and the rename.
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let old = CString::new(from.as_os_str().as_bytes())?;
+    let new = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are NUL-terminated strings that outlive the call.
+    let rc = unsafe {
+        renameat2(
+            AT_FDCWD,
+            old.as_ptr(),
+            AT_FDCWD,
+            new.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if !matches!(err.raw_os_error(), Some(EINVAL | ENOSYS)) {
+        return Err(err);
+    }
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,5 +1381,50 @@ mod tests {
             );
         }
         // Dropping `drm` closes the render node, freeing every syncobj on it.
+    }
+
+    /// A scratch directory unique to this test, emptied first.
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bnknotes-rename-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("make the scratch dir");
+        dir
+    }
+
+    #[test]
+    fn rename_no_replace_moves_an_entry_to_a_free_name() {
+        let dir = scratch_dir("free");
+        std::fs::write(dir.join("a.md"), b"a").unwrap();
+        rename_no_replace(&dir.join("a.md"), &dir.join("b.md")).unwrap();
+        assert!(!dir.join("a.md").exists());
+        assert_eq!(std::fs::read(dir.join("b.md")).unwrap(), b"a");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_no_replace_leaves_an_existing_file_alone() {
+        let dir = scratch_dir("file");
+        std::fs::write(dir.join("a.md"), b"a").unwrap();
+        std::fs::write(dir.join("b.md"), b"b").unwrap();
+        let err = rename_no_replace(&dir.join("a.md"), &dir.join("b.md")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("a.md")).unwrap(), b"a");
+        assert_eq!(std::fs::read(dir.join("b.md")).unwrap(), b"b");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rename_no_replace_leaves_an_existing_empty_folder_alone() {
+        // A plain rename of a folder onto an empty one replaces it without a word.
+        let dir = scratch_dir("folder");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/note.md"), b"n").unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let err = rename_no_replace(&dir.join("a"), &dir.join("b")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(dir.join("a/note.md").exists());
+        assert!(dir.join("b").is_dir());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

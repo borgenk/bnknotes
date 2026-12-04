@@ -10,7 +10,7 @@ use crate::layout::{
 use crate::markdown;
 use crate::menu::{Menu, MenuLayout};
 use crate::palette::{self, Palette, PaletteLayout};
-use crate::pane::{DiffColumns, DiffView, DiskConflict, TabView, TreePane};
+use crate::pane::{DiffColumns, DiffView, DiskConflict, Naming, TabView, TreePane};
 use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metrics};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
@@ -43,9 +43,10 @@ use crate::theme::{
     TAB_BUTTON_HOVER_BG, TAB_BUTTON_RADIUS, TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_DIRTY_COLOR,
     TAB_HOVER_BG, TAB_INACTIVE_TEXT, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W,
     TAB_VPAD, TABLE_BORDER_COLOR, TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG,
-    TREE_FOOTER_GAP, TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT, TREE_MARKER_COLOR,
-    TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS, TREE_TEXT_COLOR,
-    VAULT_PAD_X,
+    TREE_DRAG_LABEL_OFFSET, TREE_FIELD_BORDER, TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER,
+    TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_GAP,
+    TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT, TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD,
+    TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS, TREE_TEXT_COLOR, VAULT_PAD_X,
 };
 
 /// The per-frame inputs [`build_display_list`] needs beyond the layout itself:
@@ -117,7 +118,8 @@ pub(crate) struct FindPaint<'a> {
     /// Content-space top of each match's line, from the line index, so the tick
     /// strip places a match that sits outside the painted window correctly.
     pub tick_tops: &'a [i32],
-    /// Whether the bar draws its caret: only while the window holds keyboard focus.
+    /// Whether the bar draws its caret: only while the bar holds the keyboard of a
+    /// focused window, on the shown half of the blink.
     pub caret: bool,
 }
 
@@ -261,8 +263,8 @@ fn code_token_color(token: markdown::CodeToken) -> u32 {
 
 /// The painter's view of an open find bar, or None when it is closed. tick_tops
 /// comes from the caller's line index, so the tick strip does not depend on which
-/// lines the windowed layout currently holds. caret is whether the window holds
-/// keyboard focus.
+/// lines the windowed layout currently holds. caret is whether the bar's caret
+/// shows this frame.
 pub(crate) fn build_find_paint<'a>(
     find: &'a FindState,
     tick_tops: &'a [i32],
@@ -735,8 +737,8 @@ pub(crate) fn push_image_view(
 
 /// Draw the open palette: a bordered panel holding the query and the rows it matched,
 /// with the row Enter would take filled. Pushed after the rest of the frame, so the
-/// panel covers what it floats over. caret is whether the window holds keyboard
-/// focus; without it the query draws in the same place with no caret after it.
+/// panel covers what it floats over. caret is whether the query's caret shows this
+/// frame; without it the query draws in the same place with no caret after it.
 ///
 /// The border is the panel drawn twice, the inner one inset by its thickness, the way
 /// the context menu's is.
@@ -773,10 +775,10 @@ pub(crate) fn push_palette(
     let pad_x = scale.px(PALETTE_ROW_PAD_X);
     let text_h = m.ascent + m.descent;
 
-    // The query and, after it, a steady caret (no blink): it marks where typing goes
-    // while the palette holds the keyboard, the way the find bar's does. An empty
-    // query puts the caret at the field's start and the prompt beyond it, so the
-    // prompt reads as the space the text will fill rather than as text already there.
+    // The query and, after it, the caret, drawn on the shown half of its blink while
+    // the palette holds the keyboard. An empty query puts the caret at the field's
+    // start and the prompt beyond it, so the prompt reads as the space the text will
+    // fill.
     let caret_w = scale.px(CARET_WIDTH);
     let query_w = shape::text_advance(face, palette.query()).ceil() as i32;
     let pen = layout.field.x + pad_x;
@@ -1663,11 +1665,138 @@ pub(crate) fn measure_tree(tree: &mut TreePane, rect: Rect, m: Metrics, scale: S
     tree.scroll_y = scroll::clamp(tree.scroll_y, tree.content_height, view.h);
 }
 
+/// Scroll the sidebar in its column so its active row is in view, reporting whether
+/// the scroll moved. The rows are measured first, since a rebuild after the last
+/// frame (a folder opened around a new note) changes how tall they stand, and a
+/// reveal held to the old height stops short of the rows the rebuild added.
+pub(crate) fn reveal_tree_row(tree: &mut TreePane, column: Rect, m: Metrics, scale: Scale) -> bool {
+    let Some(sel) = tree.selected else {
+        return false;
+    };
+    tree.content_height = tree_content_height(tree.tree.rows().len(), m, scale);
+    let row_h = tree_row_height(m, scale);
+    let pad = scale.px(TREE_PAD);
+    let view = tree_column(column, m, scale).rows;
+    let sy = scroll::reveal(
+        tree.scroll_y,
+        pad + sel as i32 * row_h,
+        row_h,
+        view.h,
+        tree.content_height,
+        pad,
+    );
+    let moved = sy != tree.scroll_y;
+    tree.scroll_y = sy;
+    moved
+}
+
+/// The sidebar's row grid in its column, worked out once a frame and asked per
+/// row. Shared by the painter and the name field's hit-testing, so a click in the
+/// field lands where its text is drawn.
+pub(crate) struct TreeGrid {
+    /// The rows' viewport, above the footer.
+    view: Rect,
+    /// Where the pill and the names end on the right.
+    pill_x: i32,
+    pill_w: i32,
+    name_right: i32,
+    row_h: i32,
+    text_offset: i32,
+    tree_pad: i32,
+    row_pad: i32,
+    inset_y: i32,
+    marker_w: i32,
+    indent: i32,
+    scroll_y: i32,
+}
+
+/// Where one tree row stands in the window.
+pub(crate) struct TreeRowGeom {
+    pub top: i32,
+    /// What a highlight fills, inset from the column edges and within the row.
+    pub pill: Rect,
+    /// The chevron column's left edge.
+    pub content_x: i32,
+    /// Where the name starts and must stop.
+    pub name_x: i32,
+    pub name_right: i32,
+    pub baseline: i32,
+}
+
+impl TreeGrid {
+    pub(crate) fn new(column: Rect, m: Metrics, scale: Scale, scroll_y: i32) -> Self {
+        let row_h = tree_row_height(m, scale);
+        let tree_pad = scale.px(TREE_PAD);
+        let row_pad = scale.px(TREE_ROW_PAD);
+        Self {
+            view: tree_column(column, m, scale).rows,
+            pill_x: column.x + tree_pad,
+            pill_w: (column.w - 2 * tree_pad).max(0),
+            name_right: column.x + column.w - tree_pad - row_pad,
+            row_h,
+            // Baseline that centers the glyph ink (ascent + descent) in the row, so
+            // the label sits in the middle of its pill.
+            text_offset: (row_h - (m.ascent + m.descent)) / 2 + m.ascent,
+            tree_pad,
+            row_pad,
+            inset_y: scale.px(TREE_ROW_INSET_Y),
+            marker_w: scale.px(TREE_MARKER_W),
+            indent: scale.px(TREE_INDENT),
+            scroll_y,
+        }
+    }
+
+    /// Row idx, nested depth levels deep. Names share one column, marker_w in from
+    /// the row start, whether or not a chevron is drawn, so files and folders align.
+    pub(crate) fn row(&self, idx: usize, depth: usize) -> TreeRowGeom {
+        let top = self.view.y + self.tree_pad + idx as i32 * self.row_h - self.scroll_y;
+        let content_x = self.pill_x + self.row_pad + depth as i32 * self.indent;
+        TreeRowGeom {
+            top,
+            pill: Rect {
+                x: self.pill_x,
+                y: top + self.inset_y,
+                w: self.pill_w,
+                h: (self.row_h - 2 * self.inset_y).max(0),
+            },
+            content_x,
+            name_x: content_x + self.marker_w,
+            name_right: self.name_right,
+            baseline: top + self.text_offset,
+        }
+    }
+
+    /// Whether a row at top shows in the viewport at all.
+    fn shows(&self, top: i32) -> bool {
+        top + self.row_h > self.view.y && top < self.view.y + self.view.h
+    }
+}
+
+/// What the frame lays over the tree's rows beyond the tree's own state: whether
+/// the name field's caret shows, and where a dragged entry would land.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TreeMarks {
+    pub caret: bool,
+    pub drop: Option<TreeDrop>,
+}
+
+/// Where a dragged entry would land if let go now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TreeDrop {
+    /// In the folder on this row.
+    Row(usize),
+    /// At the vault's top level, which has no row of its own.
+    Root,
+}
+
 /// Draw the file-tree sidebar into its column `rect`: a darker background, then
 /// each visible row (a folder chevron plus the name), indented by depth and
 /// offset by the tree's own scroll, then its scrollbar, and finally the footer over
 /// the column's bottom. Rows do not wrap; a long name is scissored at the column's
-/// edge, so nothing the sidebar draws lands outside it.
+/// edge, so nothing the sidebar draws lands outside it. The row a name is being
+/// typed into is drawn as a field, and the folder a dragged entry would land in is
+/// lit (the whole rows area, ringed, for the top level). Returns whether the field
+/// was drawn, since a field scrolled out of the rows has no caret on screen.
 pub(crate) fn push_tree(
     list: &mut DisplayList,
     fonts: &Fonts,
@@ -1675,7 +1804,8 @@ pub(crate) fn push_tree(
     rect: Rect,
     scale: Scale,
     body_size: u32,
-) {
+    marks: TreeMarks,
+) -> bool {
     list.push(DrawCmd::Fill {
         rect,
         color: TREE_BG,
@@ -1684,60 +1814,64 @@ pub(crate) fn push_tree(
     let m = fonts.metrics(size);
     let col = tree_column(rect, m, scale);
     let view = col.rows;
-    let row_h = tree_row_height(m, scale);
-    // Baseline that centers the glyph ink (ascent + descent) in the row, so the
-    // label sits in the middle of its pill rather than riding the line's top.
-    let text_offset = (row_h - (m.ascent + m.descent)) / 2 + m.ascent;
-    let tree_pad = scale.px(TREE_PAD);
-    let row_pad = scale.px(TREE_ROW_PAD);
-    let inset_y = scale.px(TREE_ROW_INSET_Y);
-    let marker_w = scale.px(TREE_MARKER_W);
-    let tree_indent = scale.px(TREE_INDENT);
+    let grid = TreeGrid::new(rect, m, scale, tree.scroll_y);
     let rows = tree.tree.rows();
     let face = FaceKey::Prose {
         size,
         style: FontStyle::Regular,
     };
-    let text_right = rect.x + rect.w - tree_pad - row_pad;
+    let naming = tree
+        .naming
+        .as_ref()
+        .and_then(|n| Some((n, n.row(&tree.tree)?)));
+    let mut field_drawn = false;
     for (i, row) in rows.iter().enumerate() {
-        let top = view.y + tree_pad + i as i32 * row_h - tree.scroll_y;
-        if top + row_h <= view.y || top >= view.y + view.h {
+        let g = grid.row(i, row.depth);
+        if !grid.shows(g.top) {
             continue;
         }
+        let field = naming.filter(|&(_, at)| at == i).map(|(n, _)| n);
         // The active row (last clicked or opened) and the mouse-hovered row both
         // read as the same soft gray pill, inset from the column edges and within
-        // the row so background frames it on every side.
-        if tree.selected == Some(i) || tree.hovered == Some(i) {
+        // the row so background frames it on every side. The row being named is
+        // outlined instead.
+        if let Some(naming) = field {
+            push_tree_field_outline(list, &g, naming.error.is_some(), scale);
+        } else if marks.drop == Some(TreeDrop::Row(i)) {
             list.push(DrawCmd::RoundRect {
-                rect: Rect {
-                    x: rect.x + tree_pad,
-                    y: top + inset_y,
-                    w: (rect.w - 2 * tree_pad).max(0),
-                    h: (row_h - 2 * inset_y).max(0),
-                },
+                rect: g.pill,
+                color: PANEL_SELECTION_COLOR,
+                radius: scale.px(TREE_ROW_RADIUS),
+                corners: display::RoundedCorners::ALL,
+            });
+        } else if tree.selected == Some(i) || tree.hovered == Some(i) {
+            list.push(DrawCmd::RoundRect {
+                rect: g.pill,
                 color: TREE_HOVER_BG,
                 radius: scale.px(TREE_ROW_RADIUS),
                 corners: display::RoundedCorners::ALL,
             });
         }
-        // Names share one column, `marker_w` in from the row start, whether or not
-        // a chevron is drawn, so files and folders align. A folder's chevron is a
-        // vector shape (an anti-aliased distance field, like the task check mark),
-        // left-aligned in that column and centered vertically on the label, and
-        // dimmer than the name it points at.
-        let content_x = rect.x + tree_pad + row_pad + row.depth as i32 * tree_indent;
+        // A folder's chevron is a vector shape (an anti-aliased distance field, like
+        // the task check mark), left-aligned in the marker column and centered
+        // vertically on the label, and dimmer than the name it points at.
         if row.is_dir {
-            let chev = crate::theme::chevron_side(row_h, scale);
+            let chev = crate::theme::chevron_side(grid.row_h, scale);
             list.push(DrawCmd::Chevron {
                 rect: Rect {
-                    x: content_x,
-                    y: top + (row_h - chev) / 2,
+                    x: g.content_x,
+                    y: g.top + (grid.row_h - chev) / 2,
                     w: chev,
                     h: chev,
                 },
                 color: TREE_MARKER_COLOR,
                 down: row.expanded,
             });
+        }
+        if let Some(naming) = field {
+            push_tree_field_text(list, fonts, face, &g, naming, marks.caret, scale);
+            field_drawn = true;
+            continue;
         }
         // A name longer than the column is cut at its edge rather than run on into
         // whatever is beside it. The pane to the right does paint over an overhang,
@@ -1746,16 +1880,30 @@ pub(crate) fn push_tree(
         list.push(clip_text_x(
             text_cmd(
                 face,
-                content_x + marker_w,
-                top + text_offset,
-                text_right,
+                g.name_x,
+                g.baseline,
+                g.name_right,
                 TREE_TEXT_COLOR,
                 row.name.clone(),
                 m,
             ),
             rect.x,
-            text_right,
+            g.name_right,
         ));
+    }
+    if marks.drop == Some(TreeDrop::Root) {
+        let inset = grid.tree_pad / 2;
+        push_ring(
+            list,
+            Rect {
+                x: view.x + inset,
+                y: view.y + inset,
+                w: (view.w - 2 * inset).max(0),
+                h: (view.h - 2 * inset).max(0),
+            },
+            scale.px(TREE_FIELD_BORDER_W).max(1),
+            TREE_FIELD_BORDER,
+        );
     }
     // The sidebar's own scrollbar, over the rows it scrolls (never over the footer,
     // which is pinned below them).
@@ -1769,6 +1917,326 @@ pub(crate) fn push_tree(
         scale,
     );
     push_tree_footer(list, fonts, &col, tree, scale, size);
+    field_drawn
+}
+
+/// The outline of the row a name is typed into: a ring in the accent color (the
+/// error color while the name is refused) around the sidebar's own background.
+fn push_tree_field_outline(list: &mut DisplayList, g: &TreeRowGeom, refused: bool, scale: Scale) {
+    let border = scale.px(TREE_FIELD_BORDER_W).max(1);
+    let radius = scale.px(TREE_ROW_RADIUS);
+    list.push(DrawCmd::RoundRect {
+        rect: g.pill,
+        color: if refused {
+            TREE_FIELD_ERROR_BORDER
+        } else {
+            TREE_FIELD_BORDER
+        },
+        radius,
+        corners: display::RoundedCorners::ALL,
+    });
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: g.pill.x + border,
+            y: g.pill.y + border,
+            w: (g.pill.w - 2 * border).max(0),
+            h: (g.pill.h - 2 * border).max(0),
+        },
+        color: TREE_BG,
+        radius: (radius - border).max(0),
+        corners: display::RoundedCorners::ALL,
+    });
+}
+
+/// The name field's text where the row's name would be, scrolled by the field's
+/// own offset and cut at the name column's edges, with its selection behind it and
+/// its caret over it.
+fn push_tree_field_text(
+    list: &mut DisplayList,
+    fonts: &Fonts,
+    face: FaceKey,
+    g: &TreeRowGeom,
+    naming: &Naming,
+    caret: bool,
+    scale: Scale,
+) {
+    let m = fonts.metrics(face.size());
+    let measure = fonts.face(face.size(), FontStyle::Regular);
+    let text = naming.field.text();
+    let origin = g.name_x - naming.scroll_x;
+    let x_at = |at: usize| origin + shape::text_advance(measure, &text[..at]).round() as i32;
+    let ink_top = g.baseline - m.ascent;
+    let ink_h = m.ascent + m.descent;
+    if let Some((start, end)) = naming.field.selection() {
+        let x0 = x_at(start).max(g.name_x);
+        let x1 = x_at(end).min(g.name_right);
+        if x1 > x0 {
+            list.push(DrawCmd::Fill {
+                rect: Rect {
+                    x: x0,
+                    y: ink_top,
+                    w: x1 - x0,
+                    h: ink_h,
+                },
+                color: PANEL_SELECTION_COLOR,
+            });
+        }
+    }
+    if !text.is_empty() {
+        list.push(clip_text_x(
+            text_cmd(
+                face,
+                origin,
+                g.baseline,
+                x_at(text.len()),
+                FOREGROUND,
+                text.to_string(),
+                m,
+            ),
+            g.name_x,
+            g.name_right,
+        ));
+    }
+    if caret {
+        list.push(DrawCmd::Fill {
+            rect: Rect {
+                x: x_at(naming.field.caret()),
+                y: ink_top,
+                w: scale.px(CARET_WIDTH),
+                h: ink_h,
+            },
+            color: CARET_COLOR,
+        });
+    }
+}
+
+/// Scroll the name field so its caret stays inside the name column, and so no
+/// more of the column is left empty past the text than the caret needs. Run before
+/// painting, after whatever moved the caret.
+pub(crate) fn measure_tree_field(
+    tree: &mut TreePane,
+    fonts: &Fonts,
+    column: Rect,
+    body_size: u32,
+    scale: Scale,
+) {
+    let size = tree_font_size(body_size);
+    let m = fonts.metrics(size);
+    let grid = TreeGrid::new(column, m, scale, tree.scroll_y);
+    let Some(naming) = &mut tree.naming else {
+        return;
+    };
+    let Some(depth) = naming.row(&tree.tree).map(|i| tree.tree.rows()[i].depth) else {
+        return;
+    };
+    let g = grid.row(0, depth);
+    let face = fonts.face(size, FontStyle::Regular);
+    let text = naming.field.text();
+    let advance = |s: &str| shape::text_advance(face, s).round() as i32;
+    naming.scroll_x = field_scroll(
+        naming.scroll_x,
+        advance(&text[..naming.field.caret()]),
+        advance(text),
+        g.name_right - g.name_x - scale.px(CARET_WIDTH),
+    );
+}
+
+/// The scroll that keeps a caret caret_x into a text text_w wide inside a field
+/// width wide, moving from scroll only as far as it must.
+fn field_scroll(scroll: i32, caret_x: i32, text_w: i32, width: i32) -> i32 {
+    let width = width.max(0);
+    let scroll = scroll.min((text_w - width).max(0));
+    if caret_x < scroll {
+        caret_x
+    } else if caret_x > scroll + width {
+        caret_x - width
+    } else {
+        scroll
+    }
+}
+
+/// The text offset in the name field nearest window x px, for a press or a drag in
+/// the field. None when no name is being typed or its row is not listed.
+pub(crate) fn tree_field_offset_at(
+    tree: &TreePane,
+    fonts: &Fonts,
+    column: Rect,
+    body_size: u32,
+    scale: Scale,
+    px: f32,
+) -> Option<usize> {
+    let naming = tree.naming.as_ref()?;
+    let depth = tree.tree.rows()[naming.row(&tree.tree)?].depth;
+    let size = tree_font_size(body_size);
+    let grid = TreeGrid::new(column, fonts.metrics(size), scale, tree.scroll_y);
+    let x = px - (grid.row(0, depth).name_x - naming.scroll_x) as f32;
+    let face = fonts.face(size, FontStyle::Regular);
+    let text = naming.field.text();
+    let mut best = (0, f32::INFINITY);
+    for at in grapheme::graphemes(text)
+        .map(|(at, _)| at)
+        .chain(std::iter::once(text.len()))
+    {
+        let d = (shape::text_advance(face, &text[..at]) - x).abs();
+        if d < best.1 {
+            best = (at, d);
+        }
+    }
+    Some(best.0)
+}
+
+/// A thin outline of rect, t thick, inside its edges.
+fn push_ring(list: &mut DisplayList, rect: Rect, t: i32, color: u32) {
+    let edges = [
+        Rect { h: t, ..rect },
+        Rect {
+            y: rect.y + rect.h - t,
+            h: t,
+            ..rect
+        },
+        Rect { w: t, ..rect },
+        Rect {
+            x: rect.x + rect.w - t,
+            w: t,
+            ..rect
+        },
+    ];
+    for rect in edges {
+        list.push(DrawCmd::Fill { rect, color });
+    }
+}
+
+/// Why something done in the tree did not happen, in a note just under the row it
+/// concerns: a refused name under its field, or a refused move under the entry
+/// that stayed put. It floats over the rows below and may reach past the sidebar
+/// into the pane beside it, so it is pushed after the panes.
+pub(crate) fn push_tree_note(
+    list: &mut DisplayList,
+    fonts: &Fonts,
+    tree: &TreePane,
+    column: Rect,
+    scale: Scale,
+    body_size: u32,
+) {
+    let note = match (&tree.naming, &tree.notice) {
+        (Some(naming), _) => naming.error.as_deref().zip(naming.row(&tree.tree)),
+        (None, Some(notice)) => Some(notice.text.as_str()).zip(tree.tree.index_of(&notice.path)),
+        (None, None) => None,
+    };
+    let Some((error, at)) = note else {
+        return;
+    };
+    let size = tree_font_size(body_size);
+    let m = fonts.metrics(size);
+    let grid = TreeGrid::new(column, m, scale, tree.scroll_y);
+    let g = grid.row(at, tree.tree.rows()[at].depth);
+    if !grid.shows(g.top) {
+        return;
+    }
+    let face = FaceKey::Prose {
+        size,
+        style: FontStyle::Regular,
+    };
+    let text_w = shape::text_advance(fonts.face(size, FontStyle::Regular), error).ceil() as i32;
+    let (pad_x, pad_y) = (
+        scale.px(TREE_FIELD_NOTE_PAD_X),
+        scale.px(TREE_FIELD_NOTE_PAD_Y),
+    );
+    let border = scale.px(TREE_FIELD_BORDER_W).max(1);
+    let radius = scale.px(TREE_ROW_RADIUS);
+    let note = Rect {
+        x: g.pill.x,
+        y: g.pill.y + g.pill.h + scale.px(TREE_FIELD_NOTE_GAP),
+        w: text_w + 2 * pad_x,
+        h: m.ascent + m.descent + 2 * pad_y,
+    };
+    list.push(DrawCmd::RoundRect {
+        rect: note,
+        color: TREE_FIELD_ERROR_BORDER,
+        radius,
+        corners: display::RoundedCorners::ALL,
+    });
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: note.x + border,
+            y: note.y + border,
+            w: note.w - 2 * border,
+            h: note.h - 2 * border,
+        },
+        color: MENU_BG,
+        radius: (radius - border).max(0),
+        corners: display::RoundedCorners::ALL,
+    });
+    let x = note.x + pad_x;
+    list.push(text_cmd(
+        face,
+        x,
+        note.y + pad_y + m.ascent,
+        x + text_w,
+        PALETTE_TEXT,
+        error.to_string(),
+        m,
+    ));
+}
+
+/// The name of a tree entry being dragged, in a small panel that follows the
+/// pointer from just below and to its right, so it never hides the row the
+/// pointer is over.
+pub(crate) fn push_tree_drag_label(
+    list: &mut DisplayList,
+    fonts: &Fonts,
+    name: &str,
+    pointer: (f32, f32),
+    scale: Scale,
+    body_size: u32,
+) {
+    let size = tree_font_size(body_size);
+    let m = fonts.metrics(size);
+    let face = FaceKey::Prose {
+        size,
+        style: FontStyle::Regular,
+    };
+    let text_w = shape::text_advance(fonts.face(size, FontStyle::Regular), name).ceil() as i32;
+    let (pad_x, pad_y) = (
+        scale.px(TREE_FIELD_NOTE_PAD_X),
+        scale.px(TREE_FIELD_NOTE_PAD_Y),
+    );
+    let border = scale.px(MENU_BORDER_W).max(1);
+    let radius = scale.px(TREE_ROW_RADIUS);
+    let offset = scale.px(TREE_DRAG_LABEL_OFFSET);
+    let panel = Rect {
+        x: pointer.0.round() as i32 + offset,
+        y: pointer.1.round() as i32 + offset,
+        w: text_w + 2 * pad_x,
+        h: m.ascent + m.descent + 2 * pad_y,
+    };
+    list.push(DrawCmd::RoundRect {
+        rect: panel,
+        color: MENU_BORDER,
+        radius,
+        corners: display::RoundedCorners::ALL,
+    });
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: panel.x + border,
+            y: panel.y + border,
+            w: panel.w - 2 * border,
+            h: panel.h - 2 * border,
+        },
+        color: MENU_BG,
+        radius: (radius - border).max(0),
+        corners: display::RoundedCorners::ALL,
+    });
+    let x = panel.x + pad_x;
+    list.push(text_cmd(
+        face,
+        x,
+        panel.y + pad_y + m.ascent,
+        x + text_w,
+        MENU_TEXT,
+        name.to_string(),
+        m,
+    ));
 }
 
 /// The sidebar footer's toggle: whether the tree lists folders that hold no note
@@ -3232,7 +3700,7 @@ fn visible_byte_range(fonts: &Fonts, layout: &Layout, scroll_y: i32, view: Rect)
 
 /// Append the find bar: a rounded panel floating at the top-right of the pane with
 /// the query (its tail, when it overflows, since the end is where editing happens), a
-/// steady caret after it, and a match counter. Drawn from plain display-list
+/// caret after it, and a match counter. Drawn from plain display-list
 /// commands, so damage tracking and clipped repaints treat it like any other
 /// content.
 fn push_find_bar(
@@ -3319,9 +3787,8 @@ fn push_find_bar(
         corners: display::RoundedCorners::ALL,
     });
 
-    // A steady caret (no blink) after the focused field's text: it marks where
-    // typing goes while the bar holds the keyboard, so an unfocused window draws
-    // none.
+    // The caret after the focused field's text, drawn on the shown half of its
+    // blink while the bar holds the keyboard.
     let caret_after = |list: &mut DisplayList, pen: i32, baseline: i32| {
         if !find.caret {
             return;
@@ -3995,7 +4462,7 @@ mod tests {
         let mut list: DisplayList = Vec::new();
         push_palette(&mut list, &ctx, &p, &layout, true);
 
-        // The steady caret is the one CARET_COLOR fill; it must stay within the field
+        // The caret is the one CARET_COLOR fill; it must stay within the field
         // rather than running off past the panel's edge with the text.
         let caret = list
             .iter()
@@ -5569,6 +6036,9 @@ mod tests {
             hovered: None,
             selected,
             filter_hovered: false,
+            naming: None,
+            clicks: crate::pane::ClickChain::new(),
+            notice: None,
         }
     }
 
@@ -5604,6 +6074,7 @@ mod tests {
             rect,
             Scale::ONE,
             FONT_SIZE,
+            TreeMarks::default(),
         );
         let sizes: Vec<u32> = list
             .iter()
@@ -5632,7 +6103,15 @@ mod tests {
             h: 400,
         };
         let mut list = DisplayList::new();
-        push_tree(&mut list, &fonts, &tree, rect, Scale::ONE, FONT_SIZE);
+        push_tree(
+            &mut list,
+            &fonts,
+            &tree,
+            rect,
+            Scale::ONE,
+            FONT_SIZE,
+            TreeMarks::default(),
+        );
 
         // The active pill is a rounded rect in the hover gray, inset from both
         // column edges so background frames it left and right.
@@ -5723,7 +6202,15 @@ mod tests {
             let mut tree = tree_pane(&fx.0, selected);
             tree.hovered = hovered;
             let mut list = DisplayList::new();
-            push_tree(&mut list, &fonts, &tree, rect, Scale::ONE, FONT_SIZE);
+            push_tree(
+                &mut list,
+                &fonts,
+                &tree,
+                rect,
+                Scale::ONE,
+                FONT_SIZE,
+                TreeMarks::default(),
+            );
             list.iter()
                 .filter_map(|c| match c {
                     DrawCmd::RoundRect { rect, color, .. } if *color == TREE_HOVER_BG => {
@@ -5791,7 +6278,15 @@ mod tests {
             tree.tree.set_show_empty_dirs(show_empty);
             tree.filter_hovered = hovered;
             let mut list = DisplayList::new();
-            push_tree(&mut list, &fonts, &tree, rect, Scale::ONE, FONT_SIZE);
+            push_tree(
+                &mut list,
+                &fonts,
+                &tree,
+                rect,
+                Scale::ONE,
+                FONT_SIZE,
+                TreeMarks::default(),
+            );
             list
         };
         let col = tree_column(rect, tree_metrics(&fonts, FONT_SIZE), Scale::ONE);
@@ -5850,6 +6345,41 @@ mod tests {
             on.iter()
                 .all(|c| !matches!(c, DrawCmd::RoundRect { color, .. } if *color == TREE_HOVER_BG)),
             "no pill without the pointer"
+        );
+    }
+
+    #[test]
+    fn a_row_added_since_the_last_frame_is_revealed_whole() {
+        let fx = TreeDir::new("reveal_new");
+        for i in 0..20 {
+            std::fs::write(fx.0.join(format!("n{i:02}.md")), b"n").expect("write a note");
+        }
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let m = tree_metrics(&fonts, FONT_SIZE);
+        let column = Rect {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 240,
+        };
+        let mut tree = tree_pane(&fx.0, None);
+        measure_tree(&mut tree, column, m, Scale::ONE);
+        // A note that sorts last, made after the frame measured the rows.
+        let path = crate::tree::EntryEdit::NewNote { dir: fx.0.clone() }
+            .apply("zzz")
+            .expect("make zzz");
+        tree.tree.reveal(&path, false);
+        tree.selected = tree.tree.index_of(&path);
+        assert!(reveal_tree_row(&mut tree, column, m, Scale::ONE));
+
+        let row_h = tree_row_height(m, Scale::ONE);
+        let view = tree_column(column, m, Scale::ONE).rows;
+        let top = Scale::ONE.px(TREE_PAD) + tree.selected.expect("zzz has a row") as i32 * row_h
+            - tree.scroll_y;
+        assert!(
+            top >= 0 && top + row_h <= view.h,
+            "row at {top} in a {} viewport",
+            view.h
         );
     }
 

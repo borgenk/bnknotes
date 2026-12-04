@@ -17,10 +17,11 @@ use crate::platform::geom::Rect;
 use crate::platform::shape;
 use crate::scale::Scale;
 use crate::theme::{MENU_ITEM_PAD_X, MENU_ITEM_VPAD, MENU_PAD};
+use crate::tree::EntryEdit;
 
 /// What a menu item does when it is clicked. The action names its subject, so a
 /// menu holds everything needed to act on the thing it was opened over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     /// Save rail vault `i` into the config file, so it is a vault at every launch.
     SaveVault(usize),
@@ -45,6 +46,9 @@ pub enum MenuAction {
     CopyImage { pane: usize, line: usize },
     /// Put the filesystem path of that picture's file on the clipboard, as text.
     CopyImagePath { pane: usize, line: usize },
+    /// Ask for the name a new note, a new folder, or a rename in the file tree
+    /// takes.
+    EditEntry(EntryEdit),
 }
 
 /// One row of a menu: what it says, and what it does. The label is owned because a
@@ -96,7 +100,7 @@ impl Menu {
 
     /// The action of item `i`, if there is one there.
     pub fn action(&self, i: usize) -> Option<MenuAction> {
-        self.items.get(i).map(|item| item.action)
+        self.items.get(i).map(|item| item.action.clone())
     }
 
     /// Where the menu lands in a `window`-sized window: the panel at the click

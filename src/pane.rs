@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::CaretConfig;
+use crate::field::TextField;
 use crate::file::{self, FileFormat};
 use crate::find::FindState;
 use crate::fold::{self, FoldMap, Folds};
@@ -57,7 +58,7 @@ pub(crate) struct ClickChain {
 }
 
 impl ClickChain {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             last: None,
             last_pos: (0.0, 0.0),
@@ -231,33 +232,54 @@ pub(crate) struct CaretFrame {
 /// How long the caret stays shown, then hidden, while idle. Activity resets it to
 /// shown, so it never blinks out mid-keystroke.
 const CARET_BLINK: Duration = Duration::from_millis(500);
-/// How many toggles a blink run lasts before the caret rests shown, about ten
-/// seconds at the cadence above. Resting takes an untouched focused window to no
-/// timers at all, so it stops waking the loop, and a solid caret still marks where
-/// typing goes.
-const CARET_BLINK_TOGGLES: u32 = 20;
+/// How many toggles a blink run lasts, about ten seconds at the cadence above. The
+/// count is odd, so the last toggle hides the caret. Resting takes an untouched
+/// focused window to no timers at all, so it stops waking the loop.
+const CARET_BLINK_TOGGLES: u32 = 21;
 
-/// The window's blink clock: whether the window holds keyboard focus, whether the
-/// caret shows this frame, when it next toggles, and how many toggles the run has
-/// left. A run is spent by the toggles alone, so an untouched window ends up solid
-/// and timerless; any caret activity starts a fresh one. A window without keyboard
-/// focus draws no caret and arms nothing, whatever else moves the clock meanwhile.
+/// What holds the keyboard and so draws the window's one caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaretOwner {
+    /// The document of editor pane i.
+    Editor(usize),
+    /// The find bar of editor pane i.
+    Find(usize),
+    Palette,
+    /// The name field in a file tree row.
+    TreeField,
+}
+
+/// The window's blink clock: whether the window holds keyboard focus, which caret
+/// it drives, whether that caret shows this frame, when it next toggles, and how
+/// many toggles the run has left. A run is spent by the toggles alone, so an
+/// untouched window ends up dark and timerless; any caret activity starts a fresh
+/// one. A caret with nothing to draw it parks, armed for nothing, and starts a run
+/// the moment it can be seen again, so a caret coming back never sits solid or
+/// dark without blinking.
 ///
 /// ```text
-///   focus_in ──▶ blinking ──20 toggles──▶ rested (shown, no deadline)
-///                  ▲                          │
-///                  └───── caret activity ◀────┘
+///   focus_in, new owner ──▶ blinking ──21 toggles──▶ rested (hidden, no deadline)
+///                             ▲  ▲                        │
+///                             │  └──── caret activity ◀───┘
+///                             │
+///   no owner, out of view ──▶ parked (nothing armed) ──back in view
 ///
 ///   focus_out ──▶ unfocused (nothing drawn, nothing armed) ──focus_in──▶ blinking
 /// ```
 pub(crate) struct CaretBlink {
     /// Whether the window holds keyboard focus, from wl_keyboard enter to leave.
     window_focused: bool,
+    /// The caret the clock drives, or None while the keyboard goes to something
+    /// without one.
+    owner: Option<CaretOwner>,
+    /// Whether the caret is drawn nowhere right now. A parked clock arms no timer
+    /// and starts a fresh run when the caret is back in view.
+    parked: bool,
     /// Whether the blink is on its shown half.
     shown: bool,
-    /// When the next toggle is due, or None while rested or unfocused.
+    /// When the next toggle is due, or None while rested, parked or unfocused.
     at: Option<Instant>,
-    /// Toggles left in this run; zero means rested, and nothing is armed.
+    /// Toggles left in this run; zero means rested or parked, and nothing is armed.
     left: u32,
 }
 
@@ -266,15 +288,18 @@ impl CaretBlink {
     pub(crate) fn new() -> Self {
         Self {
             window_focused: false,
+            owner: None,
+            parked: true,
             shown: true,
             at: None,
             left: 0,
         }
     }
 
-    /// Whether the caret is drawn this frame.
-    pub(crate) fn visible(&self) -> bool {
-        self.window_focused && self.shown
+    /// Whether owner's caret is drawn this frame. Only the clock's own owner ever
+    /// is, so two carets never show at once.
+    pub(crate) fn shows(&self, owner: CaretOwner) -> bool {
+        self.window_focused && self.shown && self.owner == Some(owner)
     }
 
     /// Whether the window holds keyboard focus.
@@ -297,25 +322,53 @@ impl CaretBlink {
     /// The window lost keyboard focus: no caret and no timer until it returns.
     pub(crate) fn focus_out(&mut self) {
         self.window_focused = false;
-        self.rest();
+        self.park();
     }
 
-    /// Activity moved the caret: show it and start a fresh run, so it is visible at
-    /// once rather than caught mid-blink. An unfocused window arms nothing, so a
-    /// pointer event or a reload there leaves no deadline to wake the loop.
+    /// Activity moved the caret: show it and start a fresh run, so it is visible the
+    /// moment it moves. An unfocused window, or one whose keyboard goes to something
+    /// without a caret, arms nothing, so a pointer event or a reload there leaves no
+    /// deadline to wake the loop.
     pub(crate) fn bump(&mut self, now: Instant) {
-        if !self.window_focused {
+        if !self.window_focused || self.owner.is_none() {
             return;
         }
+        self.parked = false;
         self.shown = true;
         self.at = Some(now + CARET_BLINK);
         self.left = CARET_BLINK_TOGGLES;
     }
 
-    /// Nothing draws the caret right now (focus is on the tree or a diff tab, or the
-    /// cursor scrolled out of the painted band): rest it shown and armed for nothing,
-    /// so no frame is rebuilt for a caret that is not there and it comes back solid.
-    pub(crate) fn rest(&mut self) {
+    /// Drive owner's caret. A new owner shows its caret at once with a fresh run,
+    /// and no owner parks the clock.
+    pub(crate) fn follow(&mut self, owner: Option<CaretOwner>, now: Instant) {
+        if self.owner == owner {
+            return;
+        }
+        self.owner = owner;
+        if owner.is_some() {
+            self.bump(now);
+        } else {
+            self.park();
+        }
+    }
+
+    /// Whether the owner's caret can be seen this frame. One that cannot (its
+    /// cursor scrolled out of the painted band, a picture selected in its place)
+    /// parks, and one that can again starts a fresh run.
+    pub(crate) fn set_in_view(&mut self, in_view: bool, now: Instant) {
+        if !in_view {
+            self.park();
+        } else if self.parked {
+            self.bump(now);
+        }
+    }
+
+    /// Nothing draws the caret: arm nothing, so no frame is rebuilt for a caret that
+    /// is not there. It is held shown, so a frame drawn in the moment it comes back
+    /// matches the fresh run that starts then.
+    fn park(&mut self) {
+        self.parked = true;
         self.shown = true;
         self.at = None;
         self.left = 0;
@@ -326,7 +379,7 @@ impl CaretBlink {
     /// holds the caret shown and re-runs the cycle, so it never blinks out mid-motion
     /// and gets a full run once it settles.
     pub(crate) fn tick(&mut self, now: Instant, in_flight: bool) -> bool {
-        if !self.window_focused {
+        if !self.window_focused || self.parked {
             return false;
         }
         if in_flight {
@@ -342,9 +395,9 @@ impl CaretBlink {
                 self.left -= 1;
                 let was = self.shown;
                 if self.left == 0 {
-                    // The run is spent: rest shown, so the caret settles solid rather
-                    // than on whichever half the last toggle landed.
-                    self.shown = true;
+                    // The run is spent: rest hidden, whichever half the count
+                    // would have landed on.
+                    self.shown = false;
                     self.at = None;
                 } else {
                     self.shown = !self.shown;
@@ -866,6 +919,7 @@ impl PaneLayout {
 /// region. The vault rail is checked first (it is full height, so it wins beside
 /// the bar as well as beside the columns), then the top bar (it sits above every
 /// remaining column), then splitters (they sit in the gaps between columns).
+#[derive(PartialEq)]
 pub(crate) enum Hit {
     /// A row of the open palette, by its position in the palette's matches: go there.
     PaletteRow(usize),
@@ -1299,6 +1353,32 @@ impl EditorPane {
             self.conflict = Some(DiskConflict::Changed);
         }
         true
+    }
+
+    /// Follow a rename or move on disk from from to to, when this document is from
+    /// or inside it. The buffer, its edits and its disk snapshot stay as they are: a
+    /// rename moves the file without touching it, so the next check against disk
+    /// finds it unchanged.
+    pub(crate) fn relocate(&mut self, from: &Path, to: &Path) {
+        let Some(path) = self
+            .path
+            .as_deref()
+            .and_then(|p| tree::renamed_path(p, from, to))
+        else {
+            return;
+        };
+        let dir = path.parent().map(Path::to_path_buf);
+        if from.parent() != to.parent() {
+            // The entry moved to another folder, so a relative picture path may now
+            // name a different file, or none. The next layout looks each one up
+            // again and re-measures.
+            self.images.follow_move(dir);
+            self.index_key = None;
+            self.layout_key = None;
+        } else {
+            self.images.follow_rename(dir);
+        }
+        self.path = Some(path);
     }
 
     /// The tab's label: the file's name without its .md suffix (matching the
@@ -3302,6 +3382,14 @@ impl PaneGroup {
         self.tabs.iter().filter_map(Tab::as_doc)
     }
 
+    /// Follow a rename or move on disk: every document at from, or inside it when
+    /// it is a folder, moves to the matching path under to.
+    pub(crate) fn relocate(&mut self, from: &Path, to: &Path) {
+        for doc in self.docs_mut() {
+            doc.relocate(from, to);
+        }
+    }
+
     /// Re-check every open document tab against its file on disk, reloading clean
     /// buffers and flagging conflicts on dirty ones. Returns whether any tab changed.
     pub(crate) fn recheck_disk(&mut self) -> bool {
@@ -3502,6 +3590,64 @@ pub(crate) struct TreePane {
     /// Whether the pointer is over the footer's folder-filter toggle, which lights
     /// up under it.
     pub(crate) filter_hovered: bool,
+    /// The name being typed into a row, while a new entry or a rename waits on it.
+    pub(crate) naming: Option<Naming>,
+    /// Click chaining for the name field, where a double-click selects a word.
+    pub(crate) clicks: ClickChain,
+    /// Why the last move or rename of an entry was refused, under the entry's row
+    /// until the next press or key.
+    pub(crate) notice: Option<TreeNotice>,
+}
+
+/// A short note under a tree row, saying why something done to it did not happen.
+pub(crate) struct TreeNotice {
+    /// The row it sits under.
+    pub(crate) path: PathBuf,
+    pub(crate) text: String,
+}
+
+/// A name being typed into a tree row: the change it finishes, the text so far, why
+/// the last try was refused, and how far the text is scrolled to keep the caret in
+/// the row.
+pub(crate) struct Naming {
+    pub(crate) edit: tree::EntryEdit,
+    pub(crate) field: TextField,
+    /// Why the name was refused, shown under the row until the next edit.
+    pub(crate) error: Option<String>,
+    /// How far the text is scrolled left, in device pixels.
+    pub(crate) scroll_x: i32,
+    /// A press on the field is held, so moving the pointer selects.
+    pub(crate) dragging: bool,
+    /// The row that was active before naming started, active again if it is
+    /// cancelled.
+    pub(crate) return_to: Option<PathBuf>,
+}
+
+impl Naming {
+    /// Start naming for edit: a rename opens on the entry's current name, wholly
+    /// selected, and a new entry on an empty field.
+    pub(crate) fn new(edit: tree::EntryEdit, return_to: Option<PathBuf>) -> Self {
+        let field = TextField::selected(edit.current_name().unwrap_or(""));
+        Self {
+            edit,
+            field,
+            error: None,
+            scroll_x: 0,
+            dragging: false,
+            return_to,
+        }
+    }
+
+    /// The row the name is typed in: the renamed entry's own row, or the pending row
+    /// of a new one.
+    pub(crate) fn row(&self, tree: &tree::Tree) -> Option<usize> {
+        match &self.edit {
+            tree::EntryEdit::Rename { path, .. } => tree.index_of(path),
+            tree::EntryEdit::NewNote { .. } | tree::EntryEdit::NewFolder { .. } => {
+                tree.pending_index()
+            }
+        }
+    }
 }
 
 /// Build a pane from its saved tabs, restoring each file's caret and scroll and
@@ -5517,6 +5663,207 @@ ran the numbers
     }
 
     #[test]
+    fn a_renamed_folder_carries_its_open_notes_along() {
+        let root = std::env::temp_dir().join(format!("bnknotes_relocate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("notes/sub")).expect("mkdir notes/sub");
+        std::fs::create_dir_all(root.join("notes2")).expect("mkdir notes2");
+        let (a, b, c) = (
+            root.join("notes/a.md"),
+            root.join("notes/sub/b.md"),
+            root.join("notes2/c.md"),
+        );
+        for p in [&a, &b, &c] {
+            std::fs::write(p, b"text\n").expect("write a note");
+        }
+        for pic in ["pic.png", "later.png"] {
+            std::fs::write(
+                root.join("notes").join(pic),
+                include_bytes!("../testdata/images/tiny.png"),
+            )
+            .expect("write a picture");
+        }
+
+        let mut group = PaneGroup::empty();
+        for p in [&a, &b, &c] {
+            group.open_or_focus(p).expect("open");
+        }
+        // The note carries an unsaved edit and a decoded picture across the rename.
+        group.open_or_focus(&a).expect("focus a");
+        group.active_doc_mut().text.insert_str("edit ");
+        group.active_doc_mut().images.ensure("pic.png");
+
+        let from = root.join("notes");
+        let to = tree::EntryEdit::Rename {
+            path: from.clone(),
+            is_dir: true,
+        }
+        .apply("journal")
+        .expect("rename the folder");
+        group.relocate(&from, &to);
+
+        // Every tab inside the folder follows it; notes2 only shares a prefix.
+        let paths: Vec<PathBuf> = group.paths().map(Path::to_path_buf).collect();
+        assert_eq!(paths, [to.join("a.md"), to.join("sub/b.md"), c.clone()]);
+        // Each file is where its tab says, untouched, so a check against disk finds
+        // nothing to reload or flag.
+        assert!(!group.recheck_disk());
+        assert!(group.docs().all(|d| d.conflict.is_none()));
+        // The edit saves into the new folder and does not bring the old one back.
+        assert!(matches!(group.active_doc_mut().save(), Ok(Saved::Written)));
+        assert_eq!(
+            std::fs::read_to_string(to.join("a.md")).expect("read a"),
+            "edit text\n"
+        );
+        assert!(!from.exists());
+        // The picture on screen still draws with no rescan, and one first asked for
+        // after the rename resolves in the folder's new place.
+        let doc = group.active_doc_mut();
+        assert!(doc.images.get("pic.png").is_some());
+        doc.images.ensure("later.png");
+        assert!(doc.images.get("later.png").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_renamed_note_keeps_its_tab_under_the_new_name() {
+        let dir = std::env::temp_dir().join(format!("bnknotes_rename_tab_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let a = dir.join("draft.md");
+        std::fs::write(&a, b"alpha").expect("write draft");
+
+        let mut group = PaneGroup::empty();
+        group.open_or_focus(&a).expect("open draft");
+        let to = tree::EntryEdit::Rename {
+            path: a.clone(),
+            is_dir: false,
+        }
+        .apply("final")
+        .expect("rename the note");
+        group.relocate(&a, &to);
+
+        assert_eq!(tab_labels(&group), vec!["final"]);
+        assert_eq!(group.active_doc_mut().path.as_deref(), Some(to.as_path()));
+        assert!(!group.recheck_disk());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_moved_alone_measures_the_pictures_of_its_new_folder() {
+        let root = std::env::temp_dir().join(format!("bnknotes_move_pics_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["notes", "journal", "empty"] {
+            std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let a = root.join("notes/a.md");
+        std::fs::write(&a, b"![](pic.png)\n").expect("write a");
+        // The same relative name is a different picture in each folder.
+        std::fs::write(
+            root.join("notes/pic.png"),
+            include_bytes!("../testdata/images/tiny.png"),
+        )
+        .expect("write the 2x2 picture");
+        std::fs::write(
+            root.join("journal/pic.png"),
+            include_bytes!("../testdata/images/tiny.jpg"),
+        )
+        .expect("write the 16x16 picture");
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        let fresh_height = |path: &Path| {
+            let mut group = PaneGroup::empty();
+            group.open_or_focus(path).expect("open fresh");
+            let doc = group.active_doc_mut();
+            doc.ensure_index(&fonts, rect);
+            doc.content_height
+        };
+
+        let mut group = PaneGroup::empty();
+        group.open_or_focus(&a).expect("open a");
+        group.active_doc_mut().ensure_index(&fonts, rect);
+        let before = group.active_doc_mut().content_height;
+
+        // Moved alone, the note draws the picture its new folder holds, measured as
+        // a fresh open there would measure it.
+        let moved = tree::move_entry(&a, &root.join("journal")).expect("move a");
+        group.relocate(&a, &moved);
+        let doc = group.active_doc_mut();
+        doc.ensure_index(&fonts, rect);
+        assert_eq!(doc.images.dimensions("pic.png"), Some((16, 16)));
+        assert_ne!(doc.content_height, before);
+        assert_eq!(doc.content_height, fresh_height(&moved));
+
+        // Into a folder without one, the picture is missing.
+        let again = tree::move_entry(&moved, &root.join("empty")).expect("move a again");
+        group.relocate(&moved, &again);
+        let doc = group.active_doc_mut();
+        doc.ensure_index(&fonts, rect);
+        assert!(doc.images.get("pic.png").is_none());
+        assert_eq!(doc.images.source_path("pic.png"), None);
+        assert_eq!(doc.content_height, fresh_height(&again));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_note_in_a_moved_folder_looks_its_pictures_up_again() {
+        let root = std::env::temp_dir().join(format!("bnknotes_move_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["notes/a", "journal"] {
+            std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        }
+        let n = root.join("notes/a/n.md");
+        std::fs::write(&n, b"![](../pic.png)\n\n![](in.png)\n").expect("write n");
+        // One picture moves with the folder. The other sits in the folder above,
+        // which holds a different picture under that name in each place.
+        let tiny = include_bytes!("../testdata/images/tiny.png");
+        std::fs::write(root.join("notes/a/in.png"), tiny).expect("write the inner picture");
+        std::fs::write(root.join("notes/pic.png"), tiny).expect("write the 2x2 picture");
+        std::fs::write(
+            root.join("journal/pic.png"),
+            include_bytes!("../testdata/images/tiny.jpg"),
+        )
+        .expect("write the 16x16 picture");
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+
+        let mut group = PaneGroup::empty();
+        group.open_or_focus(&n).expect("open n");
+        let doc = group.active_doc_mut();
+        doc.ensure_index(&fonts, rect);
+        assert_eq!(doc.images.dimensions("../pic.png"), Some((2, 2)));
+
+        let from = root.join("notes/a");
+        let to = tree::move_entry(&from, &root.join("journal")).expect("move the folder");
+        group.relocate(&from, &to);
+        let doc = group.active_doc_mut();
+        doc.ensure_index(&fonts, rect);
+        assert_eq!(doc.images.dimensions("../pic.png"), Some((16, 16)));
+        assert_eq!(doc.images.dimensions("in.png"), Some((2, 2)));
+        let moved_height = doc.content_height;
+        let mut fresh = PaneGroup::empty();
+        fresh.open_or_focus(&to.join("n.md")).expect("open fresh");
+        let doc = fresh.active_doc_mut();
+        doc.ensure_index(&fonts, rect);
+        assert_eq!(moved_height, doc.content_height);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_pinned_blank_tab_is_not_replaced_by_an_open() {
         let dir = std::env::temp_dir().join(format!("bnknotes_pinblank_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5852,33 +6199,41 @@ ran the numbers
         b.tick(*t, false)
     }
 
+    const DOC: CaretOwner = CaretOwner::Editor(0);
+
+    /// A focused window whose keyboard goes to pane 0's document.
+    fn doc_blink(t: Instant) -> CaretBlink {
+        let mut b = CaretBlink::new();
+        b.focus_in(t);
+        b.follow(Some(DOC), t);
+        b
+    }
+
     #[test]
     fn blink_toggles_on_the_interval() {
         let mut t = Instant::now();
-        let mut b = CaretBlink::new();
-        b.focus_in(t);
-        assert!(b.visible(), "activity shows the caret");
+        let mut b = doc_blink(t);
+        assert!(b.shows(DOC), "activity shows the caret");
         // Short of the deadline nothing moves; past it the caret toggles and asks
         // for the repaint.
         t += CARET_BLINK / 2;
         assert!(!b.tick(t, false));
-        assert!(b.visible());
+        assert!(b.shows(DOC));
         assert!(blink_step(&mut b, &mut t), "a toggle repaints");
-        assert!(!b.visible(), "the caret blinks off");
+        assert!(!b.shows(DOC), "the caret blinks off");
         assert!(blink_step(&mut b, &mut t));
-        assert!(b.visible(), "and back on");
+        assert!(b.shows(DOC), "and back on");
     }
 
     #[test]
     fn blink_holds_the_caret_shown_while_it_eases() {
         let mut t = Instant::now();
-        let mut b = CaretBlink::new();
-        b.focus_in(t);
+        let mut b = doc_blink(t);
         // Long enough to be several toggles overdue: an easing caret must not blink
         // out mid-motion, and it comes out of the ease with a full run.
         t += CARET_BLINK * 3;
         assert!(!b.tick(t, true), "already shown, so nothing repaints");
-        assert!(b.visible());
+        assert!(b.shows(DOC));
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
         for _ in 0..(CARET_BLINK_TOGGLES - 1) {
             blink_step(&mut b, &mut t);
@@ -5887,60 +6242,57 @@ ran the numbers
     }
 
     #[test]
-    fn blink_rests_shown_and_timerless_after_its_run() {
+    fn blink_rests_hidden_and_timerless_after_its_run() {
         let mut t = Instant::now();
-        let mut b = CaretBlink::new();
-        b.focus_in(t);
+        let mut b = doc_blink(t);
         for _ in 0..CARET_BLINK_TOGGLES {
             blink_step(&mut b, &mut t);
         }
-        assert!(
-            b.visible(),
-            "an untouched caret rests shown, not blinked off"
-        );
+        assert!(!b.shows(DOC), "an untouched caret rests hidden, not solid");
         assert_eq!(b.wake_at(), None, "a rested caret arms no timer");
-        // Later ticks stay quiet: this is the state that takes an idle focused
-        // window to zero wake-ups.
+        // Later ticks stay quiet, and so does a frame that still has the caret in
+        // view: this is the state that takes an idle focused window to zero
+        // wake-ups.
+        b.set_in_view(true, t);
         assert!(!blink_step(&mut b, &mut t));
         assert!(!blink_step(&mut b, &mut t));
-        assert!(b.visible());
+        assert!(!b.shows(DOC));
         assert_eq!(b.wake_at(), None);
     }
 
     #[test]
     fn blink_resumes_on_activity_after_resting() {
         let mut t = Instant::now();
-        let mut b = CaretBlink::new();
-        b.focus_in(t);
+        let mut b = doc_blink(t);
         for _ in 0..CARET_BLINK_TOGGLES {
             blink_step(&mut b, &mut t);
         }
         assert_eq!(b.wake_at(), None);
         b.bump(t);
+        assert!(b.shows(DOC), "typing shows the caret at once");
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
-        assert!(blink_step(&mut b, &mut t), "typing starts a fresh run");
-        assert!(!b.visible());
+        assert!(blink_step(&mut b, &mut t), "and starts a fresh run");
+        assert!(!b.shows(DOC));
     }
 
     #[test]
     fn blink_unfocused_window_shows_nothing_and_arms_nothing() {
         let mut t = Instant::now();
         let mut b = CaretBlink::new();
-        assert!(!b.visible(), "no caret before the compositor sends enter");
+        b.follow(Some(DOC), t);
+        assert!(!b.shows(DOC), "no caret before the compositor sends enter");
+        assert_eq!(b.wake_at(), None);
         b.focus_in(t);
         blink_step(&mut b, &mut t);
         b.focus_out();
-        assert!(!b.visible());
+        assert!(!b.shows(DOC));
         assert_eq!(b.wake_at(), None);
-        // The loop rests the clock on every pass while nothing draws a caret, and
-        // pointer events or reloads bump it: neither brings the caret back or arms
-        // a deadline until focus returns.
-        b.rest();
+        // Every frame reports the caret in view, and pointer events or reloads bump
+        // the clock: neither brings the caret back or arms a deadline until focus
+        // returns.
+        b.set_in_view(true, t);
         b.bump(t);
-        assert!(
-            !b.visible(),
-            "a rested or bumped clock stays dark unfocused"
-        );
+        assert!(!b.shows(DOC), "a bumped clock stays dark unfocused");
         assert_eq!(b.wake_at(), None);
         assert!(
             !b.tick(t, true),
@@ -5950,48 +6302,89 @@ ran the numbers
             !blink_step(&mut b, &mut t),
             "an unfocused window never toggles"
         );
-        assert!(!b.visible());
+        assert!(!b.shows(DOC));
         b.focus_in(t);
-        assert!(b.visible(), "focus back shows the caret at once");
+        assert!(b.shows(DOC), "focus back shows the caret at once");
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
     }
 
     #[test]
-    fn blink_rest_brings_the_caret_back_shown() {
+    fn blink_parks_out_of_view_and_comes_back_with_a_fresh_run() {
         let mut t = Instant::now();
-        let mut b = CaretBlink::new();
-        b.focus_in(t);
+        let mut b = doc_blink(t);
         blink_step(&mut b, &mut t);
-        assert!(!b.visible(), "caught on the blinked-off half");
-        // Focus moves to the tree: the caret rests shown, so it is solid when the
-        // editor takes focus back rather than invisible for half a cycle.
-        b.rest();
-        assert!(b.visible());
+        assert!(!b.shows(DOC), "caught on the blinked-off half");
+        // The cursor scrolls out of the painted band: nothing to toggle.
+        b.set_in_view(false, t);
         assert_eq!(b.wake_at(), None);
+        assert!(!blink_step(&mut b, &mut t));
+        // Scrolled back, it shows at once and blinks a fresh run with no key
+        // pressed.
+        b.set_in_view(true, t);
+        assert!(b.shows(DOC));
+        assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
+        assert!(blink_step(&mut b, &mut t));
+    }
+
+    #[test]
+    fn only_the_keyboard_owner_draws_a_caret() {
+        let mut t = Instant::now();
+        let mut b = doc_blink(t);
+        blink_step(&mut b, &mut t);
+        // The palette takes the keyboard on the document's hidden half: its caret
+        // shows at once with a fresh run, and the document's stays off.
+        b.follow(Some(CaretOwner::Palette), t);
+        assert!(b.shows(CaretOwner::Palette));
+        assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
+        // Through a whole run and after it, the document draws nothing.
+        for _ in 0..CARET_BLINK_TOGGLES {
+            blink_step(&mut b, &mut t);
+            assert!(!b.shows(DOC));
+            assert!(!b.shows(CaretOwner::Editor(1)));
+            assert!(!b.shows(CaretOwner::Find(0)));
+        }
+        assert!(
+            !b.shows(CaretOwner::Palette),
+            "the field's run rests hidden too"
+        );
+        // Handing the keyboard back starts the document's caret afresh.
+        b.follow(Some(DOC), t);
+        assert!(b.shows(DOC));
+        assert!(!b.shows(CaretOwner::Palette));
+        assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
+    }
+
+    #[test]
+    fn no_owner_parks_the_clock() {
+        let mut t = Instant::now();
+        let mut b = doc_blink(t);
+        // The keyboard goes to the tree's rows, which have no caret.
+        b.follow(None, t);
+        assert_eq!(b.wake_at(), None);
+        b.bump(t);
+        assert_eq!(b.wake_at(), None, "activity there arms nothing");
+        assert!(!blink_step(&mut b, &mut t));
+        assert!(!b.shows(DOC));
     }
 
     #[test]
     fn blink_reports_a_repaint_only_when_the_caret_changed() {
         let mut t = Instant::now();
-        let mut b = CaretBlink::new();
-        b.focus_in(t);
+        let mut b = doc_blink(t);
         // The tick that only arms, and every tick short of the deadline, changes
         // nothing: a blink must not rebuild a frame that comes out identical.
         assert!(!b.tick(t, false));
         t += CARET_BLINK / 4;
         assert!(!b.tick(t, false));
         assert!(blink_step(&mut b, &mut t));
-        // The last toggle of a run lands on shown, which is a change only when the
-        // caret was off.
-        let mut spent = CaretBlink::new();
         let mut u = Instant::now();
-        spent.focus_in(u);
+        let mut spent = doc_blink(u);
         let changes = (0..CARET_BLINK_TOGGLES)
             .filter(|_| blink_step(&mut spent, &mut u))
             .count();
         assert_eq!(
             changes as u32, CARET_BLINK_TOGGLES,
-            "every toggle of a run flips the caret"
+            "every toggle of a run flips the caret, the last one off"
         );
     }
 

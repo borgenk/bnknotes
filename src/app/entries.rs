@@ -44,12 +44,13 @@ fn tree_menu(row: Option<&Row>, root: &Path) -> Vec<MenuItem> {
 impl State {
     /// What a right-click in the file tree at window y py offers. A row under the
     /// pointer becomes the active one, so the tree marks what the menu acts on.
+    /// With no vault open there is nowhere to make an entry, and it offers nothing.
     pub(super) fn tree_menu_items(&mut self, rect: Rect, py: f32) -> Vec<MenuItem> {
+        let Some(root) = self.tree.root() else {
+            return Vec::new();
+        };
         let idx = self.tree_row_at(rect, py);
-        let items = tree_menu(
-            idx.and_then(|i| self.tree.tree.rows().get(i)),
-            self.tree.tree.root(),
-        );
+        let items = tree_menu(idx.and_then(|i| self.tree.rows().get(i)), root);
         if idx.is_some() {
             self.tree.selected = idx;
         }
@@ -65,9 +66,8 @@ impl State {
     /// Show a note under the entry's row saying it could not be renamed or moved,
     /// and why. verb names the action: rename or move.
     pub(super) fn refuse_tree_entry(&mut self, path: &Path, verb: &str, why: &EntryError) {
-        let rows = self.tree.tree.rows();
+        let rows = self.tree.rows();
         let name = self
-            .tree
             .tree
             .index_of(path)
             .and_then(|i| rows.get(i))
@@ -84,7 +84,11 @@ impl State {
     /// entry's own row, or a pending row at the top of the folder a new entry goes
     /// in. The tree takes the keyboard, and the row becomes the active one. A rename
     /// of a folder that is or holds a vault is refused here, before a field opens.
+    /// With no vault open there is no tree to name an entry in.
     pub(super) fn open_tree_field(&mut self, edit: EntryEdit) {
+        if self.tree.tree.is_none() {
+            return;
+        }
         if let EntryEdit::Rename { path, .. } = &edit
             && let Some(why) = self.entry_pinned(path)
         {
@@ -95,15 +99,14 @@ impl State {
         let return_to = self
             .tree
             .selected
-            .and_then(|i| self.tree.tree.rows().get(i))
+            .and_then(|i| self.tree.rows().get(i))
             .map(|row| row.path.clone());
         if let Some(pending) = edit.pending() {
-            self.tree.tree.set_pending(Some(pending));
+            self.tree.set_pending(Some(pending));
         }
-        let naming = Naming::new(edit, return_to);
-        self.tree.selected = naming.row(&self.tree.tree);
+        self.tree.naming = Some(Naming::new(edit, return_to));
+        self.tree.selected = self.tree.naming_row();
         self.tree.hovered = None;
-        self.tree.naming = Some(naming);
         self.focus = Focus::Tree;
         self.reveal_tree_selection();
         self.update_cursor_shape();
@@ -242,13 +245,13 @@ impl State {
 
     /// Whether window point (px, py) is on the row a name is being typed into.
     pub(super) fn on_tree_field(&self, px: f32, py: f32) -> bool {
-        let Some(naming) = &self.tree.naming else {
+        if self.tree.naming.is_none() {
             return false;
-        };
+        }
         match self.hit_test(px, py) {
             Hit::Tree(rect) => {
                 let at = self.tree_row_at(rect, py);
-                at.is_some() && at == naming.row(&self.tree.tree)
+                at.is_some() && at == self.tree.naming_row()
             }
             _ => false,
         }
@@ -329,17 +332,17 @@ impl State {
         self.close_tree_field();
         match &edit {
             EntryEdit::NewNote { .. } => {
-                self.tree.tree.reveal(&path, false);
+                self.tree.reveal(&path, false);
                 self.select_tree_path(&path);
                 self.open_file(&path);
             }
             EntryEdit::NewFolder { .. } => {
-                self.tree.tree.reveal(&path, true);
+                self.tree.reveal(&path, true);
                 self.select_tree_path(&path);
                 self.save_session();
             }
             EntryEdit::Rename { path: from, .. } => {
-                self.tree.tree.renamed(from, &path);
+                self.tree.renamed(from, &path);
                 for group in &mut self.editors {
                     group.relocate(from, &path);
                 }
@@ -358,9 +361,7 @@ impl State {
         let Some(naming) = self.close_tree_field() else {
             return;
         };
-        self.tree.selected = naming
-            .return_to
-            .and_then(|path| self.tree.tree.index_of(&path));
+        self.tree.selected = naming.return_to.and_then(|path| self.tree.index_of(&path));
         self.dirty = true;
     }
 
@@ -369,7 +370,7 @@ impl State {
     fn close_tree_field(&mut self) -> Option<Naming> {
         let naming = self.tree.naming.take()?;
         if naming.edit.pending().is_some() {
-            self.tree.tree.set_pending(None);
+            self.tree.set_pending(None);
         }
         self.update_cursor_shape();
         Some(naming)
@@ -377,7 +378,7 @@ impl State {
 
     /// Make the row showing path the tree's active one and scroll it into view.
     fn select_tree_path(&mut self, path: &Path) {
-        self.tree.selected = self.tree.tree.index_of(path);
+        self.tree.selected = self.tree.index_of(path);
         self.tree.hovered = None;
         self.reveal_tree_selection();
     }

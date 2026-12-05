@@ -43,6 +43,7 @@ use crate::platform::scroll::Scrollbar;
 use crate::render::image::{Image, ImageStore};
 use crate::rope::Rope;
 use crate::scale::Scale;
+use crate::search;
 use crate::text::TextBuffer;
 use crate::theme::{FONT_SIZE, MARGIN};
 
@@ -654,13 +655,13 @@ pub fn run_lab(args: &[String]) -> Result<()> {
         .unwrap_or(LAB_DEFAULT_MIB)
         .clamp(1, LAB_MAX_MIB);
     let target = size_mib * 1024 * 1024;
-    let selected = select_corpora(args);
+    let (selected, vault) = select_corpora(args);
 
     let (fonts, wrap, images) = boot()?;
     eprintln!(
         "bnknotes perf-lab: {} MiB/corpus, {} corpus/corpora{}",
         size_mib,
-        selected.len(),
+        selected.len() + usize::from(vault),
         if alloc::ENABLED {
             ""
         } else {
@@ -768,27 +769,99 @@ pub fn run_lab(args: &[String]) -> Result<()> {
             rss,
         );
     }
+    // The rows already timed are kept even when a vault run fails.
+    let vault_run = if vault {
+        run_vault_lab(&mut history, &commit, ts)
+    } else {
+        Ok(())
+    };
 
     append_history(&history)?;
     println!(
         "\nAppended {} rows to {HISTORY_PATH} (commit {commit}).",
         history.len()
     );
-    Ok(())
+    vault_run
 }
 
-/// The corpora to run: any named on the command line, else all of them.
-fn select_corpora(args: &[String]) -> Vec<&'static str> {
+/// The corpora to run: any named on the command line, else all of them. The vault
+/// search runs are one more corpus, VAULT_CORPUS, reported in the flag.
+fn select_corpora(args: &[String]) -> (Vec<&'static str>, bool) {
     let named: Vec<&'static str> = corpus::NAMES
         .iter()
         .copied()
         .filter(|n| args.iter().any(|a| a == n))
         .collect();
-    if named.is_empty() {
-        corpus::NAMES.to_vec()
+    let vault = args.iter().any(|a| a == VAULT_CORPUS);
+    if named.is_empty() && !vault {
+        (corpus::NAMES.to_vec(), true)
     } else {
-        named
+        (named, vault)
     }
+}
+
+/// The name that selects the vault search runs, and the corpus their history rows
+/// carry.
+const VAULT_CORPUS: &str = "vault";
+
+/// The query the vault search runs time. It matches nothing, so every note is read
+/// and scanned to its end, the most a first query can cost per note.
+const VAULT_QUERY: &str = "zq";
+
+/// The vault search runs: (scenario, folders, notes, chain), the chain being folders
+/// nested one in the next past the walk's depth limit. The first fits inside the
+/// walk's budget; the second spends the note budget and the third the folder budget,
+/// the shapes of a large notes tree and of a home folder.
+const VAULT_RUNS: &[(&str, usize, usize, usize)] = &[
+    ("search_small", 400, 3_500, 0),
+    ("search_notes", 8_000, 60_000, 40),
+    ("search_dirs", 60_000, 600, 40),
+];
+
+/// Time the palette search's first query, a full walk within search::Budget::VAULT,
+/// over generated vaults on disk, warm, and add the numbers to history. A vault that
+/// cannot be written is removed before the error returns.
+fn run_vault_lab(history: &mut Vec<String>, commit: &str, ts: u64) -> Result<()> {
+    let budget = search::Budget::VAULT;
+    println!(
+        "\ncorpus {VAULT_CORPUS}  (query {VAULT_QUERY:?}, budget depth {} folders {} notes {})",
+        budget.depth, budget.dirs, budget.notes
+    );
+    println!(
+        "  {:<14} {:>8} {:>8} {:>12} {:>10}",
+        "scenario", "folders", "notes", "time", "scanned"
+    );
+    for &(name, folders, notes, chain) in VAULT_RUNS {
+        let root =
+            std::env::temp_dir().join(format!("bnknotes-perf-vault-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        if let Err(e) = corpus::write_vault(&root, folders, notes, chain) {
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(Error::msg(format!("write {}: {e}", root.display())));
+        }
+        let open = search::OpenNotes { notes: &[] };
+        let run = || search::search(&root, VAULT_QUERY, &open, search::Narrow::Vault(budget));
+        let scanned = run().cut;
+        let result = lab(name, LAB_REPS, false, run);
+        let _ = std::fs::remove_dir_all(&root);
+        println!(
+            "  {:<14} {:>8} {:>8} {:>12} {:>10}",
+            name,
+            folders,
+            notes,
+            human_time(result.ns),
+            scanned.map_or_else(|| "all".to_string(), |n| n.to_string())
+        );
+        history.push(json_row(
+            commit,
+            ts,
+            VAULT_CORPUS,
+            name,
+            "time_ns",
+            result.ns as f64,
+        ));
+    }
+    Ok(())
 }
 
 /// Parse `--size <MiB>` or `--size=<MiB>` from the arguments.
@@ -1348,12 +1421,12 @@ mod tests {
 
     #[test]
     fn select_corpora_defaults_to_all_then_filters() {
-        assert_eq!(
-            select_corpora(&["--perf-lab".into()]).len(),
-            corpus::NAMES.len()
-        );
+        let (all, vault) = select_corpora(&["--perf-lab".into()]);
+        assert_eq!((all.len(), vault), (corpus::NAMES.len(), true));
         let one = select_corpora(&["--perf-lab".into(), "emoji".into()]);
-        assert_eq!(one, vec!["emoji"]);
+        assert_eq!(one, (vec!["emoji"], false));
+        let searches = select_corpora(&["--perf-lab".into(), VAULT_CORPUS.into()]);
+        assert_eq!(searches, (vec![], true));
     }
 
     #[test]

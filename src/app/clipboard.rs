@@ -393,7 +393,11 @@ impl State {
     fn write_attachment(&mut self, bytes: &[u8]) -> Result<String> {
         let ext = image::extension(bytes)
             .ok_or_else(|| Error::msg("the clipboard's image is not a PNG or a JPEG"))?;
-        let dir = image::attachment_dir(self.tree.tree.root());
+        let root = self
+            .tree
+            .root()
+            .ok_or_else(|| Error::msg("no vault is open to file the image in"))?;
+        let dir = image::attachment_dir(root);
         std::fs::create_dir_all(&dir)?;
         let stamp = timestamp()?;
         let (name, path) = free_attachment_name(&dir, &stamp, ext)

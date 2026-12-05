@@ -4,6 +4,11 @@
 //! inline parsing). Deterministic by construction (a fixed-seed SplitMix64, no
 //! `rand` crate, no clock), so a lab run is reproducible and a regression is real
 //! rather than a different random document.
+//!
+//! The vault search runs read a tree of folders and notes on disk, which
+//! write_vault builds.
+
+use std::path::{Path, PathBuf};
 
 /// A corpus generator: builds a document of roughly the requested byte size.
 type Generator = fn(usize) -> String;
@@ -261,6 +266,37 @@ fn markdown(target: usize) -> String {
         out.push_str(" quoted text\n\n```\nfn code() { let x = 42; }\n```\n\n---\n\n");
     }
     out
+}
+
+/// How many folders each folder of a generated vault holds.
+const VAULT_FANOUT: usize = 8;
+
+/// The size of each note in a generated vault.
+const VAULT_NOTE_BYTES: usize = 2048;
+
+/// Write a vault under root for the lab's search runs: folders folders in a tree
+/// that fans out VAULT_FANOUT to a level, chain more folders nested one in the next,
+/// and notes notes dealt round-robin over all of them. Every note holds the same
+/// text from the markdown corpus, so a scan costs the same per note.
+pub fn write_vault(root: &Path, folders: usize, notes: usize, chain: usize) -> std::io::Result<()> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(1 + folders + chain);
+    dirs.push(root.to_path_buf());
+    for i in 1..=folders {
+        let dir = dirs[(i - 1) / VAULT_FANOUT].join(format!("f{i}"));
+        std::fs::create_dir_all(&dir)?;
+        dirs.push(dir);
+    }
+    let mut nested = root.to_path_buf();
+    for _ in 0..chain {
+        nested.push("deep");
+        std::fs::create_dir_all(&nested)?;
+        dirs.push(nested.clone());
+    }
+    let text = markdown(VAULT_NOTE_BYTES);
+    for j in 0..notes {
+        std::fs::write(dirs[j % dirs.len()].join(format!("n{j}.md")), &text)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

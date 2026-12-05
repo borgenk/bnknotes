@@ -3575,7 +3575,9 @@ impl DerefMut for PaneGroup {
 /// The file-tree sidebar: the directory model plus its own scroll and the row
 /// the pointer last hovered (for highlight). Rows come from [`tree::Tree`].
 pub(crate) struct TreePane {
-    pub(crate) tree: tree::Tree,
+    /// The active vault's tree, rooted at the vault. None when no vault is open, and
+    /// then the sidebar has no rows and says how to open one.
+    pub(crate) tree: Option<tree::Tree>,
     pub(crate) scroll_y: i32,
     pub(crate) content_height: i32,
     /// The sidebar's overlay scrollbar, lit while the rows scroll and grabbable when
@@ -3597,6 +3599,60 @@ pub(crate) struct TreePane {
     /// Why the last move or rename of an entry was refused, under the entry's row
     /// until the next press or key.
     pub(crate) notice: Option<TreeNotice>,
+}
+
+impl TreePane {
+    /// The active vault's root, None when no vault is open.
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.tree.as_ref().map(tree::Tree::root)
+    }
+
+    /// The visible rows, none when no vault is open.
+    pub(crate) fn rows(&self) -> &[tree::Row] {
+        self.tree.as_ref().map_or(&[], tree::Tree::rows)
+    }
+
+    /// The row showing path, if one is visible.
+    pub(crate) fn index_of(&self, path: &Path) -> Option<usize> {
+        self.tree.as_ref()?.index_of(path)
+    }
+
+    /// The row a name is being typed into, None when no name is or its row is not
+    /// listed.
+    pub(crate) fn naming_row(&self) -> Option<usize> {
+        self.naming.as_ref()?.row(self.tree.as_ref()?)
+    }
+
+    // The changes below act on rows, and with no vault open there are none, so each
+    // does nothing then.
+
+    /// Open or close the folder at path.
+    pub(crate) fn toggle(&mut self, path: &Path) {
+        if let Some(tree) = &mut self.tree {
+            tree.toggle(path);
+        }
+    }
+
+    /// Give path a row, as tree::Tree::reveal does.
+    pub(crate) fn reveal(&mut self, path: &Path, made: bool) {
+        if let Some(tree) = &mut self.tree {
+            tree.reveal(path, made);
+        }
+    }
+
+    /// Follow a rename on disk, as tree::Tree::renamed does.
+    pub(crate) fn renamed(&mut self, from: &Path, to: &Path) {
+        if let Some(tree) = &mut self.tree {
+            tree.renamed(from, to);
+        }
+    }
+
+    /// Show or take away the row a new entry is named in.
+    pub(crate) fn set_pending(&mut self, pending: Option<tree::Pending>) {
+        if let Some(tree) = &mut self.tree {
+            tree.set_pending(pending);
+        }
+    }
 }
 
 /// A short note under a tree row, saying why something done to it did not happen.

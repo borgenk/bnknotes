@@ -501,8 +501,8 @@ impl Default for Config {
             code_glyph_coverage_gamma: 1.0,
             line_height_scale: 1.5,
             caret: CaretConfig::default(),
-            // No vault until the config names one. Without one the window opens on
-            // the directory it was launched from, as a temporary vault the rail can
+            // No vault until the config names one. Without one, a window opens a
+            // vault only when started with a path, as a temporary vault the rail can
             // save.
             vaults: Vec::new(),
             ai: AiConfig::default(),
@@ -619,8 +619,8 @@ mod tests {
 
     #[test]
     fn default_config_names_no_vault() {
-        // A built-in vault would shadow the launch directory with a folder the user
-        // never chose, and one that may not exist.
+        // A built-in vault would open a folder the user never chose, and one that
+        // may not exist.
         assert!(Config::default().vaults.is_empty());
     }
 

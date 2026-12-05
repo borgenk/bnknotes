@@ -1659,7 +1659,7 @@ fn tree_content_height(rows: usize, m: Metrics, scale: Scale) -> i32 {
 /// footer. The app runs this before it paints, so the tree's scroll, its scrollbar, and
 /// what [`push_tree`] draws all agree on how tall the tree is.
 pub(crate) fn measure_tree(tree: &mut TreePane, rect: Rect, m: Metrics, scale: Scale) {
-    let rows = tree.tree.rows().len();
+    let rows = tree.rows().len();
     tree.content_height = tree_content_height(rows, m, scale);
     let view = tree_column(rect, m, scale).rows;
     tree.scroll_y = scroll::clamp(tree.scroll_y, tree.content_height, view.h);
@@ -1673,7 +1673,7 @@ pub(crate) fn reveal_tree_row(tree: &mut TreePane, column: Rect, m: Metrics, sca
     let Some(sel) = tree.selected else {
         return false;
     };
-    tree.content_height = tree_content_height(tree.tree.rows().len(), m, scale);
+    tree.content_height = tree_content_height(tree.rows().len(), m, scale);
     let row_h = tree_row_height(m, scale);
     let pad = scale.px(TREE_PAD);
     let view = tree_column(column, m, scale).rows;
@@ -1797,6 +1797,8 @@ pub(crate) enum TreeDrop {
 /// typed into is drawn as a field, and the folder a dragged entry would land in is
 /// lit (the whole rows area, ringed, for the top level). Returns whether the field
 /// was drawn, since a field scrolled out of the rows has no caret on screen.
+///
+/// A sidebar with no vault open draws nothing here; push_no_vault draws it.
 pub(crate) fn push_tree(
     list: &mut DisplayList,
     fonts: &Fonts,
@@ -1806,6 +1808,9 @@ pub(crate) fn push_tree(
     body_size: u32,
     marks: TreeMarks,
 ) -> bool {
+    let Some(model) = &tree.tree else {
+        return false;
+    };
     list.push(DrawCmd::Fill {
         rect,
         color: TREE_BG,
@@ -1815,15 +1820,12 @@ pub(crate) fn push_tree(
     let col = tree_column(rect, m, scale);
     let view = col.rows;
     let grid = TreeGrid::new(rect, m, scale, tree.scroll_y);
-    let rows = tree.tree.rows();
+    let rows = tree.rows();
     let face = FaceKey::Prose {
         size,
         style: FontStyle::Regular,
     };
-    let naming = tree
-        .naming
-        .as_ref()
-        .and_then(|n| Some((n, n.row(&tree.tree)?)));
+    let naming = tree.naming.as_ref().zip(tree.naming_row());
     let mut field_drawn = false;
     for (i, row) in rows.iter().enumerate() {
         let g = grid.row(i, row.depth);
@@ -1916,8 +1918,45 @@ pub(crate) fn push_tree(
         TREE_BG,
         scale,
     );
-    push_tree_footer(list, fonts, &col, tree, scale, size);
+    let filter = (model.show_empty_dirs(), tree.filter_hovered);
+    push_tree_footer(list, fonts, &col, filter, scale, size);
     field_drawn
+}
+
+/// What the sidebar says with no vault open.
+const NO_VAULT_LABEL: &str = "No vault open";
+
+/// Draw the sidebar of a window with no vault open into its column rect: the
+/// sidebar's background and NO_VAULT_LABEL where the first row would sit, cut short
+/// with an ellipsis when the column is too narrow for it.
+pub(crate) fn push_no_vault(
+    list: &mut DisplayList,
+    fonts: &Fonts,
+    rect: Rect,
+    scale: Scale,
+    body_size: u32,
+) {
+    list.push(DrawCmd::Fill {
+        rect,
+        color: TREE_BG,
+    });
+    let size = tree_font_size(body_size);
+    let m = fonts.metrics(size);
+    let face = fonts.face(size, FontStyle::Regular);
+    let pad = scale.px(TREE_PAD) + scale.px(TREE_ROW_PAD);
+    let (left, right) = (rect.x + pad, rect.x + rect.w - pad);
+    list.push(text_cmd(
+        FaceKey::Prose {
+            size,
+            style: FontStyle::Regular,
+        },
+        left,
+        rect.y + pad + m.ascent,
+        right,
+        TREE_TEXT_COLOR,
+        fit_label(face, NO_VAULT_LABEL, (right - left).max(0)).into_owned(),
+        m,
+    ));
 }
 
 /// The outline of the row a name is typed into: a ring in the accent color (the
@@ -2023,10 +2062,10 @@ pub(crate) fn measure_tree_field(
     let size = tree_font_size(body_size);
     let m = fonts.metrics(size);
     let grid = TreeGrid::new(column, m, scale, tree.scroll_y);
-    let Some(naming) = &mut tree.naming else {
+    let Some(depth) = tree.naming_row().map(|i| tree.rows()[i].depth) else {
         return;
     };
-    let Some(depth) = naming.row(&tree.tree).map(|i| tree.tree.rows()[i].depth) else {
+    let Some(naming) = &mut tree.naming else {
         return;
     };
     let g = grid.row(0, depth);
@@ -2066,7 +2105,7 @@ pub(crate) fn tree_field_offset_at(
     px: f32,
 ) -> Option<usize> {
     let naming = tree.naming.as_ref()?;
-    let depth = tree.tree.rows()[naming.row(&tree.tree)?].depth;
+    let depth = tree.rows()[tree.naming_row()?].depth;
     let size = tree_font_size(body_size);
     let grid = TreeGrid::new(column, fonts.metrics(size), scale, tree.scroll_y);
     let x = px - (grid.row(0, depth).name_x - naming.scroll_x) as f32;
@@ -2119,8 +2158,8 @@ pub(crate) fn push_tree_note(
     body_size: u32,
 ) {
     let note = match (&tree.naming, &tree.notice) {
-        (Some(naming), _) => naming.error.as_deref().zip(naming.row(&tree.tree)),
-        (None, Some(notice)) => Some(notice.text.as_str()).zip(tree.tree.index_of(&notice.path)),
+        (Some(naming), _) => naming.error.as_deref().zip(tree.naming_row()),
+        (None, Some(notice)) => Some(notice.text.as_str()).zip(tree.index_of(&notice.path)),
         (None, None) => None,
     };
     let Some((error, at)) = note else {
@@ -2129,7 +2168,7 @@ pub(crate) fn push_tree_note(
     let size = tree_font_size(body_size);
     let m = fonts.metrics(size);
     let grid = TreeGrid::new(column, m, scale, tree.scroll_y);
-    let g = grid.row(at, tree.tree.rows()[at].depth);
+    let g = grid.row(at, tree.rows()[at].depth);
     if !grid.shows(g.top) {
         return;
     }
@@ -2245,19 +2284,19 @@ pub(crate) fn push_tree_drag_label(
 const TREE_FILTER_LABEL: &str = "Show folders without notes";
 
 /// Draw the sidebar footer: a divider across its top, then the folder-filter
-/// toggle, a checkbox and label that brighten under the pointer. The strip is
-/// filled first, so a row scrolled beneath it is covered rather than showing
-/// through.
+/// toggle, a checkbox and label that brighten under the pointer. filter is whether
+/// the box is checked and whether the pointer is over it. The strip is filled first,
+/// so it hides a row scrolled beneath it.
 fn push_tree_footer(
     list: &mut DisplayList,
     fonts: &Fonts,
     col: &TreeColumn,
-    tree: &TreePane,
+    filter: (bool, bool),
     scale: Scale,
     size: u32,
 ) {
     let m = fonts.metrics(size);
-    let hovered = tree.filter_hovered;
+    let (checked, hovered) = filter;
     list.push(DrawCmd::Fill {
         rect: col.footer,
         color: TREE_BG,
@@ -2288,7 +2327,7 @@ fn push_tree_footer(
         w: side,
         h: side,
     };
-    push_checkbox(list, box_, tree.tree.show_empty_dirs(), behind);
+    push_checkbox(list, box_, checked, behind);
     let x = box_.x + box_.w + scale.px(TREE_FOOTER_GAP);
     let right = col.button.x + col.button.w - scale.px(TREE_ROW_PAD);
     let face = fonts.face(size, FontStyle::Regular);
@@ -6029,7 +6068,11 @@ mod tests {
     /// every folder (the first-run filter).
     fn tree_pane(root: &std::path::Path, selected: Option<usize>) -> TreePane {
         TreePane {
-            tree: crate::tree::Tree::new(root.to_path_buf(), Default::default(), true),
+            tree: Some(crate::tree::Tree::new(
+                root.to_path_buf(),
+                Default::default(),
+                true,
+            )),
             scroll_y: 0,
             content_height: 0,
             scrollbar: scroll::Scrollbar::hidden(),
@@ -6262,6 +6305,45 @@ mod tests {
     }
 
     #[test]
+    fn a_sidebar_with_no_vault_says_so_and_draws_no_tree() {
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 320,
+            h: 400,
+        };
+        let mut list = DisplayList::new();
+        push_no_vault(&mut list, &fonts, rect, Scale::ONE, FONT_SIZE);
+        let said: Vec<&str> = list
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, ["No vault open"]);
+
+        // The tree's own painter draws no rows and no footer with no vault open, so
+        // the footer's filter toggle has nothing on screen to be hit.
+        let fx = TreeDir::new("no_vault");
+        let mut tree = tree_pane(&fx.0, None);
+        tree.tree = None;
+        let mut list = DisplayList::new();
+        let field = push_tree(
+            &mut list,
+            &fonts,
+            &tree,
+            rect,
+            Scale::ONE,
+            FONT_SIZE,
+            TreeMarks::default(),
+        );
+        assert!(!field);
+        assert!(list.is_empty(), "{:?}", list.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
     fn the_footer_filter_draws_its_state_and_lights_up_when_hovered() {
         let fx = TreeDir::new("footer");
         let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
@@ -6275,7 +6357,10 @@ mod tests {
         };
         let paint = |show_empty: bool, hovered: bool| {
             let mut tree = tree_pane(&fx.0, None);
-            tree.tree.set_show_empty_dirs(show_empty);
+            tree.tree
+                .as_mut()
+                .expect("a vault")
+                .set_show_empty_dirs(show_empty);
             tree.filter_hovered = hovered;
             let mut list = DisplayList::new();
             push_tree(
@@ -6368,8 +6453,8 @@ mod tests {
         let path = crate::tree::EntryEdit::NewNote { dir: fx.0.clone() }
             .apply("zzz")
             .expect("make zzz");
-        tree.tree.reveal(&path, false);
-        tree.selected = tree.tree.index_of(&path);
+        tree.reveal(&path, false);
+        tree.selected = tree.index_of(&path);
         assert!(reveal_tree_row(&mut tree, column, m, Scale::ONE));
 
         let row_h = tree_row_height(m, Scale::ONE);

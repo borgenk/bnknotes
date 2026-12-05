@@ -1084,7 +1084,8 @@ impl State {
             && x < r.x + r.w
         {
             let col = self.tree_column(r);
-            if py as i32 >= col.footer.y {
+            // With no vault open the sidebar draws no footer, so nothing there to hit.
+            if self.tree.tree.is_some() && py as i32 >= col.footer.y {
                 return if col.button.contains(px, py) {
                     Hit::TreeFilter
                 } else {
@@ -1405,7 +1406,7 @@ impl State {
             return None;
         }
         let idx = (y / row_h) as usize;
-        (idx < self.tree.tree.rows().len()).then_some(idx)
+        (idx < self.tree.rows().len()).then_some(idx)
     }
 
     /// Scroll the tree column by `delta`, clamped, repainting if it moved.
@@ -1474,7 +1475,7 @@ impl State {
     /// collapse/expand a folder, Enter toggles a folder or opens a file into the
     /// last-focused editor.
     pub(super) fn tree_key(&mut self, action: KeyAction) {
-        let n = self.tree.tree.rows().len();
+        let n = self.tree.rows().len();
         if n == 0 {
             return;
         }
@@ -1485,7 +1486,7 @@ impl State {
             KeyAction::Up => self.tree.selected = Some(sel.saturating_sub(1)),
             KeyAction::Down => self.tree.selected = Some((sel + 1).min(last)),
             KeyAction::Left | KeyAction::Right | KeyAction::Enter => {
-                let row = &self.tree.tree.rows()[sel];
+                let row = &self.tree.rows()[sel];
                 let (is_dir, expanded, path) = (row.is_dir, row.expanded, row.path.clone());
                 if matches!(action, KeyAction::Enter) && !is_dir {
                     self.open_file(&path);
@@ -1500,7 +1501,7 @@ impl State {
                 if !toggle {
                     return;
                 }
-                self.tree.tree.toggle(&path);
+                self.tree.toggle(&path);
                 self.save_session();
             }
             _ => return,
@@ -2022,14 +2023,16 @@ impl State {
         let selected = self
             .tree
             .selected
-            .and_then(|i| self.tree.tree.rows().get(i))
+            .and_then(|i| self.tree.rows().get(i))
             .map(|row| row.path.clone());
-        let show = !self.tree.tree.show_empty_dirs();
-        self.tree.tree.set_show_empty_dirs(show);
-        self.tree.selected = selected.and_then(|path| self.tree.tree.index_of(&path));
+        let Some(tree) = &mut self.tree.tree else {
+            return;
+        };
+        let show = !tree.show_empty_dirs();
+        tree.set_show_empty_dirs(show);
+        self.vault_prefs.set_show_empty_dirs(tree.root(), show);
+        self.tree.selected = selected.and_then(|path| self.tree.index_of(&path));
         self.tree.hovered = None;
-        self.vault_prefs
-            .set_show_empty_dirs(self.tree.tree.root(), show);
         self.reveal_tree_selection();
         self.dirty = true;
         self.save_session();
@@ -2044,10 +2047,9 @@ impl State {
         let Some(idx) = self.tree_row_at(rect, py) else {
             return;
         };
-        let Some(row) = self.tree.tree.rows().get(idx) else {
+        let Some(row) = self.tree.rows().get(idx) else {
             return;
         };
-        self.tree.selected = Some(idx);
         self.drags.tree = Some(TreeDrag {
             path: row.path.clone(),
             name: row.name.clone(),
@@ -2055,6 +2057,7 @@ impl State {
             moved: false,
             target: None,
         });
+        self.tree.selected = Some(idx);
     }
 
     /// A tree row pressed and let go without moving: toggle a folder's expansion,
@@ -2063,14 +2066,13 @@ impl State {
     fn tree_click(&mut self, path: &Path) {
         let Some(row) = self
             .tree
-            .tree
             .index_of(path)
-            .and_then(|i| self.tree.tree.rows().get(i))
+            .and_then(|i| self.tree.rows().get(i))
         else {
             return;
         };
         if row.is_dir {
-            self.tree.tree.toggle(path);
+            self.tree.toggle(path);
             self.dirty = true;
             self.save_session();
         } else {
@@ -2106,8 +2108,10 @@ impl State {
             Hit::Tree(rect) => {
                 let row = self
                     .tree_row_at(rect, py)
-                    .and_then(|i| self.tree.tree.rows().get(i));
-                tree::drop_dir(&drag.path, row, self.tree.tree.root())
+                    .and_then(|i| self.tree.rows().get(i));
+                self.tree
+                    .root()
+                    .and_then(|root| tree::drop_dir(&drag.path, row, root))
             }
             _ => None,
         };
@@ -2141,13 +2145,13 @@ impl State {
                 return;
             }
         };
-        self.tree.tree.renamed(from, &to);
-        self.tree.tree.reveal(&to, false);
+        self.tree.renamed(from, &to);
+        self.tree.reveal(&to, false);
         for group in &mut self.editors {
             group.relocate(from, &to);
         }
         self.refresh_title();
-        self.tree.selected = self.tree.tree.index_of(&to);
+        self.tree.selected = self.tree.index_of(&to);
         self.reveal_tree_selection();
         self.save_session();
         self.dirty = true;

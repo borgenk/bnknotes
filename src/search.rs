@@ -6,9 +6,11 @@
 //!
 //! The scan is synchronous, on the frame thread, because it is cheap enough to be:
 //! a 176-note vault walks, reads, and scans in about 10ms, and one twenty times that
-//! size in about 30ms. What keeps it there as a query grows is [`Narrow`]: a longer
-//! query can only match inside the files its prefix already matched, so the second
-//! keystroke onward rescans a handful of files rather than the vault.
+//! size in about 30ms. Narrow keeps it there as a query grows: a longer query can
+//! only match inside the files its prefix already matched, so from the second
+//! keystroke on it rescans a handful of files. Budget keeps it there on a root that
+//! is not a notes folder (a home folder, a large checkout): the walk stops at a
+//! fixed depth, folder count, and note count, and the result says it stopped.
 //!
 //! Matching folds ASCII letters and is byte-exact otherwise, the same asymmetry (and
 //! the same reason) as [`crate::find`]: a full Unicode fold changes byte lengths, and
@@ -19,6 +21,7 @@
 //! the reasoning that a query which is a note's heading usually names the note the
 //! user is reaching for.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 /// Extension a vault's notes carry. Everything else in a vault (a picture, an
@@ -52,26 +55,52 @@ pub struct Hit {
     pub text: String,
 }
 
-/// What a scan answered: the hits, whether the cap cut them off, and the notes they
-/// came from (which is what narrows the next, longer query).
+/// How far a vault walk goes before it stops: how many folder levels below the root
+/// it descends, how many folders it reads, and how many notes it collects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub depth: usize,
+    pub dirs: usize,
+    pub notes: usize,
+}
+
+impl Budget {
+    /// The palette search's walk. Warm, reading 20,000 folders takes about 45ms and
+    /// reading and scanning 10,000 notes of 2 KiB about 45ms, so a first query that
+    /// spends both stays under about 100ms.
+    pub const VAULT: Budget = Budget {
+        depth: 32,
+        dirs: 20_000,
+        notes: 10_000,
+    };
+}
+
+/// What a scan answered: the hits, whether the cap cut them off, how much of the
+/// vault the scan covered, and the notes the hits came from (which is what narrows the
+/// next, longer query).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Results {
     pub hits: Vec<Hit>,
     /// The cap stopped collection, so there are matching lines the rows do not show.
     pub truncated: bool,
-    /// The notes that held a hit, in walk order.
+    /// The walk's budget stopped it after this many notes, so notes past them were
+    /// never scanned. None when the walk reached every note. A result narrowed from a
+    /// cut one carries the same count, since it covers the same notes.
+    pub cut: Option<usize>,
+    /// The notes that held a hit, in path order.
     pub files: Vec<PathBuf>,
     /// The query these answer, so the next one knows whether it can narrow.
     pub query: String,
 }
 
-/// The files a query may restrict itself to: the notes a shorter query already
-/// matched. A query that grew can only match inside them, so the walk is skipped.
+/// Where a query's notes come from: a walk of the vault, or the notes a shorter
+/// query already matched. A query that grew can only match inside those, so the walk
+/// is skipped.
 pub enum Narrow<'a> {
-    /// Walk the vault.
-    Vault,
-    /// Scan only these notes.
-    Files(&'a [PathBuf]),
+    /// Walk the vault within this budget.
+    Vault(Budget),
+    /// Scan only the notes this earlier result matched.
+    Prior(&'a Results),
 }
 
 /// The notes open in the editor, whose buffers may differ from their files. A path
@@ -105,12 +134,16 @@ pub fn search(root: &Path, query: &str, open: &OpenNotes, narrow: Narrow) -> Res
     if query.chars().count() < MIN_QUERY {
         return out;
     }
-    let mut files = Vec::new();
+    let walked: Walk;
     let scanned: &[PathBuf] = match narrow {
-        Narrow::Files(f) => f,
-        Narrow::Vault => {
-            walk(root, &mut files);
-            &files
+        Narrow::Prior(prior) => {
+            out.cut = prior.cut;
+            &prior.files
+        }
+        Narrow::Vault(budget) => {
+            walked = walk(root, budget);
+            out.cut = walked.cut.then_some(walked.notes.len());
+            &walked.notes
         }
     };
     for path in scanned {
@@ -131,9 +164,9 @@ pub fn search(root: &Path, query: &str, open: &OpenNotes, narrow: Narrow) -> Res
     }
     // Heading lines weigh more: a query that is a note's heading is likely the note
     // wanted, so a heading match ranks above a body match, and a shallower heading
-    // above a deeper one (# above ##). The sort is stable, so walk order (note order,
+    // above a deeper one (# above ##). The sort is stable, so path order (note order,
     // then line order) still decides between lines of the same rank. The narrowing
-    // file list is built above in walk order and untouched by this.
+    // file list is built above in path order and untouched by this.
     out.hits.sort_by_key(|hit| hit.heading.unwrap_or(u8::MAX));
     out
 }
@@ -150,41 +183,63 @@ impl Results {
     }
 }
 
-/// Every note under `root`, depth first. A directory that cannot be read is skipped
-/// rather than failing the walk.
-fn walk(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
+/// The notes a walk collected, and whether its budget stopped it short of the rest.
+struct Walk {
+    notes: Vec<PathBuf>,
+    cut: bool,
+}
+
+/// Every note under root the budget reaches, in path order.
+///
+/// Breadth first, so a walk the budget stops keeps the notes nearest the root. The
+/// note list and the folder queue never grow past the budget, and the notes are sorted
+/// once at the end, so a vault's hits come back in the same order whatever the
+/// filesystem hands back. A folder that cannot be read is skipped, and the walk goes
+/// on. Symbolic links are not followed, so a link cycle cannot loop it.
+fn walk(root: &Path, budget: Budget) -> Walk {
+    let mut notes = Vec::new();
+    let mut cut = false;
+    // Each queued folder with its level below the root. A folder is queued only while
+    // the folders read and queued stay inside the budget.
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0)]);
+    let mut read = 0;
+    'walk: while let Some((dir, level)) = queue.pop_front() {
+        read += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        // What the sidebar hides, search skips: a dot-entry (.git, and the vault trash,
-        // .trash / .Trash), so a search never turns up a note the tree will not show. A
-        // name that is not UTF-8 is skipped too, as the tree does.
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_none_or(crate::tree::is_hidden)
-        {
-            continue;
-        }
-        if kind.is_dir() {
-            dirs.push(path);
-        } else if path.extension().is_some_and(|e| e == NOTE_EXT) {
-            out.push(path);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            // What the sidebar hides, search skips: a dot-entry (.git, and the vault
+            // trash, .trash / .Trash), so a search never turns up a note the tree will
+            // not show. A name that is not UTF-8 is skipped too, as the tree does.
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(crate::tree::is_hidden)
+            {
+                continue;
+            }
+            if kind.is_dir() {
+                if level < budget.depth && read + queue.len() < budget.dirs {
+                    queue.push_back((path, level + 1));
+                } else {
+                    cut = true;
+                }
+            } else if path.extension().is_some_and(|e| e == NOTE_EXT) {
+                if notes.len() == budget.notes {
+                    cut = true;
+                    break 'walk;
+                }
+                notes.push(path);
+            }
         }
     }
-    // Sorted so a vault's hits come back in the same order every time, whatever the
-    // filesystem hands back.
-    dirs.sort();
-    out.sort();
-    for dir in dirs {
-        walk(&dir, out);
-    }
+    notes.sort();
+    Walk { notes, cut }
 }
 
 /// Append `text`'s matching lines for `query` to `out`, and report whether it held
@@ -291,6 +346,14 @@ mod tests {
         OpenNotes { notes: &[] }
     }
 
+    /// The notes that held a hit, relative to the vault.
+    fn files(r: &Results, root: &Path) -> Vec<String> {
+        r.files
+            .iter()
+            .map(|f| relative(f, root).display().to_string())
+            .collect()
+    }
+
     /// The hits as "relative/path:line" plus the line's text, which is what a row says.
     fn rows(r: &Results, root: &Path) -> Vec<String> {
         r.hits
@@ -312,7 +375,7 @@ mod tests {
             "basic",
             &[("a.md", "alpha beta\ngamma delta\nbeta again\n")],
         );
-        let r = search(&root, "beta", &none(), Narrow::Vault);
+        let r = search(&root, "beta", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(rows(&r, &root), ["a.md:1 alpha beta", "a.md:3 beta again"]);
         assert!(!r.truncated);
     }
@@ -322,7 +385,7 @@ mod tests {
         // The offset is what the caret lands on, so it has to index the match itself.
         let text = "alpha beta\ngamma\n";
         let root = vault("offset", &[("a.md", text)]);
-        let r = search(&root, "gamma", &none(), Narrow::Vault);
+        let r = search(&root, "gamma", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(r.hits.len(), 1);
         let at = r.hits[0].offset;
         assert_eq!(&text[at..at + 5], "gamma");
@@ -333,7 +396,7 @@ mod tests {
         // A naive char count would place the caret short of the match.
         let text = "æøå hello\nworld\n";
         let root = vault("utf8", &[("a.md", text)]);
-        let r = search(&root, "hello", &none(), Narrow::Vault);
+        let r = search(&root, "hello", &none(), Narrow::Vault(Budget::VAULT));
         let at = r.hits[0].offset;
         assert_eq!(&text[at..at + 5], "hello");
     }
@@ -344,10 +407,30 @@ mod tests {
         // hits an upper-case note and the reverse, so the search never depends on
         // matching the case the note happens to use.
         let root = vault("case", &[("a.md", "Alpha BETA\n")]);
-        assert_eq!(search(&root, "beta", &none(), Narrow::Vault).hits.len(), 1);
-        assert_eq!(search(&root, "BETA", &none(), Narrow::Vault).hits.len(), 1);
-        assert_eq!(search(&root, "alpha", &none(), Narrow::Vault).hits.len(), 1);
-        assert_eq!(search(&root, "ALPHA", &none(), Narrow::Vault).hits.len(), 1);
+        assert_eq!(
+            search(&root, "beta", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            search(&root, "BETA", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            search(&root, "alpha", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            search(&root, "ALPHA", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -364,13 +447,8 @@ mod tests {
                 ("sub/.trash/deep.md", "target\n"),
             ],
         );
-        let r = search(&root, "target", &none(), Narrow::Vault);
-        let files: Vec<String> = r
-            .files
-            .iter()
-            .map(|f| relative(f, &root).display().to_string())
-            .collect();
-        assert_eq!(files, ["keep.md"]);
+        let r = search(&root, "target", &none(), Narrow::Vault(Budget::VAULT));
+        assert_eq!(files(&r, &root), ["keep.md"]);
     }
 
     #[test]
@@ -380,7 +458,7 @@ mod tests {
             "hiddennote",
             &[("keep.md", "target\n"), (".secret.md", "target\n")],
         );
-        let r = search(&root, "target", &none(), Narrow::Vault);
+        let r = search(&root, "target", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(r.files.len(), 1);
         assert_eq!(relative(&r.files[0], &root), Path::new("keep.md"));
     }
@@ -396,7 +474,7 @@ mod tests {
                 ("z-heading.md", "# Gamma\n\nsome body\n"),
             ],
         );
-        let r = search(&root, "gamma", &none(), Narrow::Vault);
+        let r = search(&root, "gamma", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(
             rows(&r, &root),
             [
@@ -416,7 +494,7 @@ mod tests {
                 ("c.md", "### Deep gamma\n"),
             ],
         );
-        let r = search(&root, "gamma", &none(), Narrow::Vault);
+        let r = search(&root, "gamma", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(
             rows(&r, &root),
             [
@@ -438,7 +516,7 @@ mod tests {
                 ("b.md", "gamma three\n"),
             ],
         );
-        let r = search(&root, "gamma", &none(), Narrow::Vault);
+        let r = search(&root, "gamma", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(
             rows(&r, &root),
             ["a.md:1 gamma one", "a.md:2 gamma two", "b.md:1 gamma three"]
@@ -456,7 +534,7 @@ mod tests {
                 ("b.md", "# gamma heading\n"),
             ],
         );
-        let r = search(&root, "gamma", &none(), Narrow::Vault);
+        let r = search(&root, "gamma", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(
             rows(&r, &root),
             [
@@ -471,9 +549,14 @@ mod tests {
         // The fold is ASCII-only, so an accented letter is not its plain twin. Nothing
         // here may split a character or mis-place an offset.
         let root = vault("fold", &[("a.md", "Ærlig\n")]);
-        assert_eq!(search(&root, "Ærlig", &none(), Narrow::Vault).hits.len(), 1);
+        assert_eq!(
+            search(&root, "Ærlig", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .len(),
+            1
+        );
         assert!(
-            search(&root, "aerlig", &none(), Narrow::Vault)
+            search(&root, "aerlig", &none(), Narrow::Vault(Budget::VAULT))
                 .hits
                 .is_empty()
         );
@@ -487,7 +570,7 @@ mod tests {
             "perline",
             &[("a.md", "ckeditor and rich-text-editor\nplain\n")],
         );
-        let r = search(&root, "editor", &none(), Narrow::Vault);
+        let r = search(&root, "editor", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(r.hits.len(), 1);
         assert_eq!(r.hits[0].line, 1);
         assert_eq!(r.hits[0].offset, 2, "the caret goes to the first match");
@@ -496,7 +579,7 @@ mod tests {
     #[test]
     fn every_matching_line_of_a_note_gets_its_own_row() {
         let root = vault("lines", &[("a.md", "target one\nno\ntarget two\n")]);
-        let r = search(&root, "target", &none(), Narrow::Vault);
+        let r = search(&root, "target", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(rows(&r, &root), ["a.md:1 target one", "a.md:3 target two"]);
     }
 
@@ -504,7 +587,7 @@ mod tests {
     fn an_overlapping_match_does_not_double_count_a_line() {
         // "aa" in "aaaa" is one line, so one row, whatever the scan's stride.
         let root = vault("overlap", &[("a.md", "aaaa\n")]);
-        let r = search(&root, "aa", &none(), Narrow::Vault);
+        let r = search(&root, "aa", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(r.hits.len(), 1);
         assert_eq!(r.hits[0].offset, 0);
     }
@@ -514,9 +597,22 @@ mod tests {
         // One letter matches most of a vault: rows nobody can navigate, for a scan
         // nobody wanted.
         let root = vault("min", &[("a.md", "alpha\n")]);
-        assert!(search(&root, "a", &none(), Narrow::Vault).hits.is_empty());
-        assert!(search(&root, "", &none(), Narrow::Vault).hits.is_empty());
-        assert_eq!(search(&root, "al", &none(), Narrow::Vault).hits.len(), 1);
+        assert!(
+            search(&root, "a", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .is_empty()
+        );
+        assert!(
+            search(&root, "", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            search(&root, "al", &none(), Narrow::Vault(Budget::VAULT))
+                .hits
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -531,13 +627,8 @@ mod tests {
                 ("notes.md.bak", "target\n"),
             ],
         );
-        let r = search(&root, "target", &none(), Narrow::Vault);
-        let files: Vec<String> = r
-            .files
-            .iter()
-            .map(|f| relative(f, &root).display().to_string())
-            .collect();
-        assert_eq!(files, ["a.md", "sub/b.md", "sub/deep/c.md"]);
+        let r = search(&root, "target", &none(), Narrow::Vault(Budget::VAULT));
+        assert_eq!(files(&r, &root), ["a.md", "sub/b.md", "sub/deep/c.md"]);
     }
 
     #[test]
@@ -552,10 +643,10 @@ mod tests {
         let open = OpenNotes { notes: &buffers };
 
         // What is in the buffer is found; what is only in the file is not.
-        let r = search(&root, "typed", &open, Narrow::Vault);
+        let r = search(&root, "typed", &open, Narrow::Vault(Budget::VAULT));
         assert_eq!(rows(&r, &root), ["a.md:1 typed but not saved"]);
         assert!(
-            search(&root, "on disk", &open, Narrow::Vault)
+            search(&root, "on disk", &open, Narrow::Vault(Budget::VAULT))
                 .hits
                 .is_empty()
         );
@@ -569,7 +660,7 @@ mod tests {
             &root,
             "target",
             &OpenNotes { notes: &buffers },
-            Narrow::Vault,
+            Narrow::Vault(Budget::VAULT),
         );
         assert_eq!(
             rows(&r, &root),
@@ -581,7 +672,7 @@ mod tests {
     fn the_cap_stops_collection_and_says_so() {
         let line = "x aa\n".repeat(MAX_HITS + 50);
         let root = vault("cap", &[("a.md", &line)]);
-        let r = search(&root, "aa", &none(), Narrow::Vault);
+        let r = search(&root, "aa", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(r.hits.len(), MAX_HITS);
         assert!(r.truncated, "the rows are not the whole answer, so say so");
     }
@@ -589,13 +680,13 @@ mod tests {
     #[test]
     fn a_query_that_grew_can_narrow_to_the_files_that_already_matched() {
         let root = vault("narrow", &[("a.md", "gamma\n"), ("b.md", "gap\n")]);
-        let wide = search(&root, "ga", &none(), Narrow::Vault);
+        let wide = search(&root, "ga", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(wide.files.len(), 2);
         assert!(wide.can_narrow("gam"));
 
         // Scanning only the files "ga" matched finds what a full walk would.
-        let narrow = search(&root, "gamm", &none(), Narrow::Files(&wide.files));
-        let full = search(&root, "gamm", &none(), Narrow::Vault);
+        let narrow = search(&root, "gamm", &none(), Narrow::Prior(&wide));
+        let full = search(&root, "gamm", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(narrow.hits, full.hits);
         assert_eq!(rows(&narrow, &root), ["a.md:1 gamma"]);
     }
@@ -603,7 +694,7 @@ mod tests {
     #[test]
     fn a_query_that_did_not_grow_cannot_narrow() {
         let root = vault("nonarrow", &[("a.md", "gamma\n")]);
-        let wide = search(&root, "gam", &none(), Narrow::Vault);
+        let wide = search(&root, "gam", &none(), Narrow::Vault(Budget::VAULT));
         // Backspaced: the shorter query can match files the longer one never did.
         assert!(!wide.can_narrow("ga"));
         // Retyped the same: nothing to narrow, and no scan to save.
@@ -624,20 +715,15 @@ mod tests {
             "trunc",
             &[("a.md", &"aa\n".repeat(MAX_HITS + 10)), ("b.md", "aab\n")],
         );
-        let wide = search(&root, "aa", &none(), Narrow::Vault);
+        let wide = search(&root, "aa", &none(), Narrow::Vault(Budget::VAULT));
         assert!(wide.truncated, "the cap should have bitten");
         // b.md matched, though the cap was long spent by the time the walk reached it.
-        let files: Vec<String> = wide
-            .files
-            .iter()
-            .map(|f| relative(f, &root).display().to_string())
-            .collect();
-        assert_eq!(files, ["a.md", "b.md"]);
+        assert_eq!(files(&wide, &root), ["a.md", "b.md"]);
 
         // So narrowing to them finds exactly what a full walk would.
         assert!(wide.can_narrow("aab"));
-        let narrowed = search(&root, "aab", &none(), Narrow::Files(&wide.files));
-        let full = search(&root, "aab", &none(), Narrow::Vault);
+        let narrowed = search(&root, "aab", &none(), Narrow::Prior(&wide));
+        let full = search(&root, "aab", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(narrowed.hits, full.hits);
         assert_eq!(rows(&narrowed, &root), ["b.md:1 aab"]);
     }
@@ -645,21 +731,21 @@ mod tests {
     #[test]
     fn a_rows_text_is_the_matched_line_trimmed() {
         let root = vault("trim", &[("a.md", "    indented target here   \n")]);
-        let r = search(&root, "target", &none(), Narrow::Vault);
+        let r = search(&root, "target", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(r.hits[0].text, "indented target here");
     }
 
     #[test]
     fn a_match_on_the_last_line_without_a_newline_still_reads() {
         let root = vault("noeol", &[("a.md", "first\nlast target")]);
-        let r = search(&root, "target", &none(), Narrow::Vault);
+        let r = search(&root, "target", &none(), Narrow::Vault(Budget::VAULT));
         assert_eq!(rows(&r, &root), ["a.md:2 last target"]);
     }
 
     #[test]
     fn an_empty_vault_answers_nothing_rather_than_failing() {
         let root = vault("empty", &[]);
-        let r = search(&root, "target", &none(), Narrow::Vault);
+        let r = search(&root, "target", &none(), Narrow::Vault(Budget::VAULT));
         assert!(r.hits.is_empty());
         assert!(!r.truncated);
     }
@@ -669,9 +755,121 @@ mod tests {
         let root = std::env::temp_dir().join("bnknotes-search-nonexistent-xyz");
         let _ = std::fs::remove_dir_all(&root);
         assert!(
-            search(&root, "target", &none(), Narrow::Vault)
+            search(&root, "target", &none(), Narrow::Vault(Budget::VAULT))
                 .hits
                 .is_empty()
         );
+    }
+
+    /// A budget far past anything a test vault holds, with one limit set by the test.
+    const ROOMY: Budget = Budget {
+        depth: 64,
+        dirs: 1_000,
+        notes: 1_000,
+    };
+
+    #[test]
+    fn an_uncut_walk_lists_notes_in_path_order_across_levels() {
+        // The walk reads the root before the folders in it, but the hits come back in
+        // path order, so a folder's notes sort with the root's by name.
+        let root = vault(
+            "order",
+            &[
+                ("z.md", "target\n"),
+                ("a/x.md", "target\n"),
+                ("m.md", "target\n"),
+            ],
+        );
+        let r = search(&root, "target", &none(), Narrow::Vault(ROOMY));
+        assert_eq!(files(&r, &root), ["a/x.md", "m.md", "z.md"]);
+        assert_eq!(r.cut, None);
+    }
+
+    #[test]
+    fn a_note_past_the_depth_limit_is_not_searched_and_the_result_says_so() {
+        let root = vault(
+            "depthcut",
+            &[
+                ("a.md", "target\n"),
+                ("x/b.md", "target\n"),
+                ("x/y/c.md", "target\n"),
+                ("x/y/z/d.md", "target\n"),
+            ],
+        );
+        let budget = Budget { depth: 2, ..ROOMY };
+        let r = search(&root, "target", &none(), Narrow::Vault(budget));
+        assert_eq!(files(&r, &root), ["a.md", "x/b.md", "x/y/c.md"]);
+        assert_eq!(r.cut, Some(3));
+    }
+
+    #[test]
+    fn the_folder_budget_stops_the_walk_and_says_so() {
+        // The root counts as a folder read, so two folders are the root and a.
+        let root = vault(
+            "dircut",
+            &[
+                ("r.md", "target\n"),
+                ("a/a.md", "target\n"),
+                ("a/b/b.md", "target\n"),
+            ],
+        );
+        let budget = Budget { dirs: 2, ..ROOMY };
+        let r = search(&root, "target", &none(), Narrow::Vault(budget));
+        assert_eq!(files(&r, &root), ["a/a.md", "r.md"]);
+        assert_eq!(r.cut, Some(2));
+    }
+
+    #[test]
+    fn the_note_budget_keeps_the_notes_nearest_the_root_and_says_so() {
+        // In path order a/deep.md comes first, but the root's own notes are nearer, and
+        // a budget that runs out keeps those.
+        let root = vault(
+            "notecut",
+            &[
+                ("b.md", "target\n"),
+                ("c.md", "target\n"),
+                ("a/deep.md", "target\n"),
+            ],
+        );
+        let budget = Budget { notes: 2, ..ROOMY };
+        let r = search(&root, "target", &none(), Narrow::Vault(budget));
+        assert_eq!(files(&r, &root), ["b.md", "c.md"]);
+        assert_eq!(r.cut, Some(2));
+    }
+
+    #[test]
+    fn a_walk_that_exactly_spends_its_budget_is_not_cut() {
+        // Two folders (the root and sub), one level deep, two notes: every limit is
+        // met and none is passed, so nothing went unscanned.
+        let root = vault("exact", &[("a.md", "target\n"), ("sub/b.md", "target\n")]);
+        let budget = Budget {
+            depth: 1,
+            dirs: 2,
+            notes: 2,
+        };
+        let r = search(&root, "target", &none(), Narrow::Vault(budget));
+        assert_eq!(files(&r, &root), ["a.md", "sub/b.md"]);
+        assert_eq!(r.cut, None);
+    }
+
+    #[test]
+    fn narrowing_after_a_cut_stays_inside_the_walked_notes() {
+        let root = vault(
+            "cutnarrow",
+            &[
+                ("a.md", "target\n"),
+                ("b.md", "target\n"),
+                ("sub/c.md", "target\n"),
+            ],
+        );
+        let budget = Budget { notes: 2, ..ROOMY };
+        let wide = search(&root, "targ", &none(), Narrow::Vault(budget));
+        assert_eq!(wide.cut, Some(2));
+        assert!(wide.can_narrow("target"));
+        // The longer query rescans the two notes the walk reached and still says how
+        // far that was, so the corner does not start reading as the whole vault.
+        let narrowed = search(&root, "target", &none(), Narrow::Prior(&wide));
+        assert_eq!(files(&narrowed, &root), ["a.md", "b.md"]);
+        assert_eq!(narrowed.cut, Some(2));
     }
 }

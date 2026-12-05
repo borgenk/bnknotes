@@ -25,8 +25,8 @@ use crate::paint::{
     BarCtx, CaretPaint, PaintParams, RailDragView, RailView, TabStrip, TreeDrop, TreeMarks,
     build_display_list_into, build_find_paint, conflict_banner_layout, diff_columns, font_sizes,
     measure_tree, measure_tree_field, push_ai_preview, push_conflict_banner, push_diff_view,
-    push_image_view, push_menu, push_palette, push_rail, push_splitter, push_top_bar, push_tree,
-    push_tree_drag_label, push_tree_note, top_bar_height, tree_metrics,
+    push_image_view, push_menu, push_no_vault, push_palette, push_rail, push_splitter,
+    push_top_bar, push_tree, push_tree_drag_label, push_tree_note, top_bar_height, tree_metrics,
 };
 use crate::palette::{Palette, PaletteAction, PaletteRow, Rows};
 use crate::pane::{
@@ -583,10 +583,10 @@ struct State {
     /// click moves focus (and, on a splitter, starts a drag).
     editors: [PaneGroup; 2],
     tree: TreePane,
-    /// The vaults in the order the rail stacks their chips: the config's, then the
-    /// temporary one this window was launched in when the config does not name it
-    /// (see [`rail_vaults`]). Which one is active is not held here: it is the file
-    /// tree's root, so the two can never disagree.
+    /// The vaults in the order the rail stacks their chips: the config's, then a
+    /// temporary one for the directory this window was started with when the config
+    /// does not name it (rail_vaults). Which one is active is not held here: it is
+    /// the file tree's root, so the two can never disagree.
     vaults: Vec<Vault>,
     /// Which vault chip the pointer is over, for the rail's hover lift; `None` when
     /// off every chip.
@@ -791,45 +791,42 @@ fn tick_scrollbar(bar: &mut Scrollbar, content_height: i32, view_h: i32, now: In
 /// saved session vault, the configured vaults, and the directory the editor was
 /// launched from. A directory argument is the vault and opens no file. A file
 /// argument opens the file, rooted at the configured vault that contains it, else
-/// the file's own parent. No argument restores the remembered session vault only
-/// when it is still configured, else the first configured vault (rooted there even
-/// when it does not yet exist), else the launch directory. A remembered vault the
-/// config no longer names would otherwise outrank the ones it does.
+/// the file's own parent, else the launch directory for a bare file name. No
+/// argument restores the remembered session vault only when it is still configured,
+/// else the first configured vault (rooted there even when it does not yet exist). A
+/// remembered vault the config no longer names would otherwise outrank the ones it
+/// does.
+///
+/// None when there is no argument and no configured vault: a vault is opened only
+/// when one is asked for, never assumed.
 fn resolve_vault(
     arg: Option<&Path>,
     session_root: Option<&Path>,
     vaults: &[Vault],
     launch_dir: &Path,
-) -> (PathBuf, Option<PathBuf>) {
-    let default = || {
-        vaults
-            .first()
-            .map_or_else(|| launch_dir.to_path_buf(), |v| v.path.clone())
-    };
+) -> Option<(PathBuf, Option<PathBuf>)> {
     match arg {
-        Some(p) if p.is_dir() => (p.to_path_buf(), None),
+        Some(p) if p.is_dir() => Some((p.to_path_buf(), None)),
         Some(p) => {
             let root = vault_containing(p, vaults).unwrap_or_else(|| {
                 p.parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
                     .map_or_else(|| launch_dir.to_path_buf(), Path::to_path_buf)
             });
-            (root, Some(p.to_path_buf()))
+            Some((root, Some(p.to_path_buf())))
         }
-        None => (
-            session_root
-                .filter(|r| vaults.iter().any(|v| v.path.as_path() == *r))
-                .map(Path::to_path_buf)
-                .unwrap_or_else(default),
-            None,
-        ),
+        None => {
+            let remembered = session_root.filter(|r| vaults.iter().any(|v| v.path == *r));
+            let root = remembered.or_else(|| vaults.first().map(|v| v.path.as_path()))?;
+            Some((root.to_path_buf(), None))
+        }
     }
 }
 
 /// The directory the editor was launched from, given the process's working
-/// directory and HOME. A desktop launcher usually starts it in the home folder. A
-/// working directory removed before launch has no path, so home stands in for it,
-/// then the filesystem root.
+/// directory and HOME, which a bare file name argument roots at. A working directory
+/// removed before launch has no path, so home stands in for it, then the filesystem
+/// root.
 fn launch_dir(cwd: std::io::Result<PathBuf>, home: Option<OsString>) -> PathBuf {
     cwd.ok()
         .or_else(|| home.filter(|h| !h.is_empty()).map(PathBuf::from))
@@ -919,20 +916,34 @@ fn search_rows(results: &search::Results, root: &Path) -> Vec<PaletteRow> {
 }
 
 /// What a search's rows cost, for the field's right-hand corner: how many matches
-/// there are, and whether the cap stopped the count short of them. A query too short
-/// to scan says what it is waiting for; one that found nothing says that, since an
-/// empty panel alone does not distinguish "no matches" from "not looking yet".
+/// there are, whether the cap stopped the count short of them, and whether the walk
+/// stopped short of the vault. A query too short to scan says what it is waiting for;
+/// one that found nothing says that, since an empty panel alone does not distinguish
+/// "no matches" from "not looking yet".
 fn search_note(results: &search::Results, query: &str) -> String {
     if query.chars().count() < search::MIN_QUERY {
         return format!("type {} characters", search::MIN_QUERY);
     }
-    match (results.hits.len(), results.truncated) {
-        (0, _) => "no matches".to_string(),
+    // The rows are the first n of more than n when the cap stopped them, and the
+    // notes are the first n of more when the walk's budget did. The note says which,
+    // so a partial answer never reads as whole.
+    if results.hits.is_empty() {
+        return match results.cut {
+            None => "no matches".to_string(),
+            Some(0) => "no notes within the search limits".to_string(),
+            Some(1) => "no matches in the first note".to_string(),
+            Some(notes) => format!("no matches in the first {notes} notes"),
+        };
+    }
+    let lines = match (results.hits.len(), results.truncated) {
         (1, false) => "1 line".to_string(),
         (n, false) => format!("{n} lines"),
-        // The rows are the first `n` of more than `n`: say so rather than let the list
-        // read as the whole answer.
         (n, true) => format!("first {n} lines"),
+    };
+    match results.cut {
+        None => lines,
+        Some(1) => format!("first note, {lines}"),
+        Some(notes) => format!("first {notes} notes, {lines}"),
     }
 }
 
@@ -949,8 +960,12 @@ fn search_note(results: &search::Results, query: &str) -> String {
 /// config still adds and removes vaults, and neither undoes the other.
 ///
 /// A temporary vault is always last and is never stored: it belongs to this window's
-/// launch, not to the rail's arrangement.
-fn rail_vaults(configured: Vec<Vault>, stored: &[store::RailVault], root: &Path) -> Vec<Vault> {
+/// launch, not to the rail's arrangement. With no root (no vault open) there is none.
+fn rail_vaults(
+    configured: Vec<Vault>,
+    stored: &[store::RailVault],
+    root: Option<&Path>,
+) -> Vec<Vault> {
     let mut taken: Vec<u32> = Vec::new();
     let mut arranged: Vec<Vault> = Vec::new();
     // The stored order first, keeping only the chips the config still names, and only
@@ -974,7 +989,9 @@ fn rail_vaults(configured: Vec<Vault>, stored: &[store::RailVault], root: &Path)
         taken.push(color);
         arranged.push(Vault::new(vault.path.clone(), color, VaultKind::Saved));
     }
-    if !arranged.iter().any(|v| v.path == root) {
+    if let Some(root) = root
+        && !arranged.iter().any(|v| v.path == root)
+    {
         let color = config::deal_color(&taken, arranged.len());
         arranged.push(Vault::new(root.to_path_buf(), color, VaultKind::Temporary));
     }
@@ -1097,19 +1114,25 @@ impl State {
             session.active_vault.as_deref(),
             &config.vaults,
             &launch_dir(std::env::current_dir(), std::env::var_os("HOME")),
-        );
+        )
+        .map_or((None, None), |(root, file)| (Some(root), file));
         // The rail as it was last left, plus a temporary vault for a root the config
         // does not name, so the rail shows where the window actually is.
-        let vaults = rail_vaults(config.vaults, &session.rail, &root);
+        let vaults = rail_vaults(config.vaults, &session.rail, root.as_deref());
 
         // Tabs and expanded folders travel with the vault, not the window: restore
         // the resolved vault's own layout, defaulting to a first-run one (no tabs,
-        // nothing expanded) for a vault seen for the first time.
-        let layout = session
-            .vaults
-            .get(&root)
-            .cloned()
-            .unwrap_or_else(|| store::VaultSession::new(root.clone()));
+        // nothing expanded) for a vault seen for the first time. With no vault there
+        // is no layout, and both panes open empty.
+        let layout = root.as_ref().map(|root| {
+            session
+                .vaults
+                .get(root)
+                .cloned()
+                .unwrap_or_else(|| store::VaultSession::new(root.clone()))
+        });
+        let panes: [store::PaneGroupSession; 2] =
+            layout.as_ref().map(|l| l.panes.clone()).unwrap_or_default();
 
         // Editor A: a file argument opens as a single tab; otherwise restore the
         // vault's pane A tabs. Editor B always restores from the vault (one blank
@@ -1121,30 +1144,23 @@ impl State {
                     ..Default::default()
                 }],
                 0,
-                Some(root.as_path()),
+                root.as_deref(),
                 0,
             ),
-            None => restore_group(
-                &layout.panes[0].tabs,
-                layout.panes[0].active as usize,
-                Some(root.as_path()),
-                0,
-            ),
+            None => restore_group(&panes[0].tabs, panes[0].active as usize, root.as_deref(), 0),
         };
-        let editor_b = restore_group(
-            &layout.panes[1].tabs,
-            layout.panes[1].active as usize,
-            Some(root.as_path()),
-            1,
-        );
+        let editor_b = restore_group(&panes[1].tabs, panes[1].active as usize, root.as_deref(), 1);
 
-        let expanded: BTreeSet<PathBuf> = layout.expanded.iter().cloned().collect();
         // The folder filter belongs to the vault, not the window: each vault reopens
         // showing what it showed last, and a vault seen for the first time lists
         // every folder.
-        let show_empty_dirs = session.vaults.show_empty_dirs(&root);
+        let model = layout.map(|layout| {
+            let show_empty_dirs = session.vaults.show_empty_dirs(&layout.root);
+            let expanded: BTreeSet<PathBuf> = layout.expanded.into_iter().collect();
+            tree::Tree::new(layout.root, expanded, show_empty_dirs)
+        });
         let tree = TreePane {
-            tree: tree::Tree::new(root, expanded, show_empty_dirs),
+            tree: model,
             scroll_y: 0,
             content_height: 0,
             scrollbar: Scrollbar::default(),
@@ -1159,8 +1175,9 @@ impl State {
             tree_width: session.tree_width as i32,
             split_ratio: session.split_ratio,
             // Opening a file from the CLI still shows the sidebar, so its folder
-            // (the file's parent) is there to browse, even if it was last hidden.
-            tree_visible: session.tree_visible || cli_file.is_some(),
+            // (the file's parent) is there to browse, even if it was last hidden. With
+            // no vault the sidebar is where the window says how to open one.
+            tree_visible: session.tree_visible || cli_file.is_some() || root.is_none(),
             second_open: session.second_open,
         };
         let focus = initial_focus(
@@ -1286,12 +1303,11 @@ impl State {
         })
     }
 
-    /// Which vault in the rail the file tree is rooted at. Every root reaches the
-    /// rail, a directory argument the config does not name as a temporary vault, so
-    /// this resolves in practice; it stays an option rather than an assumption the
-    /// rail's marker would have to trust.
+    /// Which vault in the rail the file tree is rooted at, None when no vault is open.
+    /// rail_vaults gives every root a chip, an unnamed one as a temporary vault, so
+    /// with a vault open this resolves; the rail's marker still checks.
     fn active_vault(&self) -> Option<usize> {
-        let root = self.tree.tree.root();
+        let root = self.tree.root()?;
         self.vaults.iter().position(|v| v.path == root)
     }
 
@@ -1578,7 +1594,7 @@ impl State {
             tree_visible: self.panes.tree_visible,
             second_open: self.panes.second_open,
             focus,
-            active_vault: Some(self.tree.tree.root().to_path_buf()),
+            active_vault: self.tree.root().map(Path::to_path_buf),
             vaults: self.vault_prefs.clone(),
             rail: rail_session(&self.vaults),
         }
@@ -1590,16 +1606,19 @@ impl State {
     /// every other vault's alone.
     ///
     /// Only the active vault's entry reaches the file: a save merges into what is
-    /// already there (see [`crate::store::save`]), which is what keeps an instance
+    /// already there (crate::store::save), which is what keeps an instance
     /// on one vault from writing its stale idea of another vault over an instance
     /// live on that one. So a vault's state has to be saved while it is still the
-    /// active one, which is why [`Self::switch_vault`] saves on the way out.
+    /// active one, which is why switch_vault saves on the way out. With no
+    /// vault open there is no vault entry to fold in, and only the window is saved.
     fn save_session(&mut self) {
-        self.vault_prefs.set_layout(
-            self.tree.tree.root(),
-            self.tree.tree.expanded_dirs(),
-            [self.editors[0].to_session(), self.editors[1].to_session()],
-        );
+        if let Some(tree) = &self.tree.tree {
+            self.vault_prefs.set_layout(
+                tree.root(),
+                tree.expanded_dirs(),
+                [self.editors[0].to_session(), self.editors[1].to_session()],
+            );
+        }
         if let Err(e) = store::save(&self.current_session()) {
             eprintln!("bnknotes: could not save layout: {e}");
         }
@@ -1614,11 +1633,11 @@ impl State {
         let Some(root) = self.vaults.get(i).map(|v| v.path.clone()) else {
             return;
         };
-        if root == self.tree.tree.root() {
+        if self.tree.root() == Some(root.as_path()) {
             return;
         }
         // Where the window is leaving, for the palette to offer coming back to.
-        self.last_vault = Some(self.tree.tree.root().to_path_buf());
+        self.last_vault = self.tree.root().map(Path::to_path_buf);
         // Switching replaces both panes' documents wholesale, so the outgoing vault's
         // notes are written before its tabs are let go of.
         self.save_all();
@@ -1641,11 +1660,11 @@ impl State {
             // knows its scale, so the new tabs take it now.
             self.editors[g].set_scale(scale, body_size);
         }
-        self.tree.tree = tree::Tree::new(
+        self.tree.tree = Some(tree::Tree::new(
             root,
             layout.expanded.iter().cloned().collect(),
             show_empty_dirs,
-        );
+        ));
         self.tree.scroll_y = 0;
         self.tree.selected = None;
         self.tree.hovered = None;
@@ -1924,9 +1943,9 @@ impl State {
 
     /// Open the palette on the active vault's contents, or close an open one:
     /// Ctrl+Shift+F. It opens with no rows, since a search with no query has no
-    /// answer.
+    /// answer. With no vault open there is nothing to search, and it opens nothing.
     pub(super) fn toggle_search(&mut self) {
-        if self.close_palette() {
+        if self.close_palette() || self.tree.tree.is_none() {
             return;
         }
         self.search = search::Results::default();
@@ -1937,14 +1956,15 @@ impl State {
     /// Answer the search palette's query again, after it changed.
     ///
     /// The scan is synchronous: a vault of a few hundred notes reads and scans in
-    /// about a frame, and a query that only grew narrows to the notes its prefix
-    /// already matched, so every keystroke after the first scans a handful of files.
+    /// about a frame, a query that only grew narrows to the notes its prefix already
+    /// matched, so every keystroke after the first scans a handful of files, and the
+    /// walk's budget bounds the first scan of a root that is not a notes folder.
     pub(super) fn refresh_search(&mut self) {
-        let Some(palette) = &self.palette else {
+        let (Some(palette), Some(root)) = (&self.palette, self.tree.root()) else {
             return;
         };
         let query = palette.query().to_string();
-        let root = self.tree.tree.root().to_path_buf();
+        let root = root.to_path_buf();
         // A tab's buffer is what is on screen, so a hit in a note with unsaved edits
         // has to come from the buffer, not from the file those edits have not reached.
         let open: Vec<(PathBuf, String)> = self
@@ -1956,9 +1976,9 @@ impl State {
             .collect();
         let notes = search::OpenNotes { notes: &open };
         let narrow = if self.search.can_narrow(&query) {
-            search::Narrow::Files(&self.search.files)
+            search::Narrow::Prior(&self.search)
         } else {
-            search::Narrow::Vault
+            search::Narrow::Vault(search::Budget::VAULT)
         };
         let results = search::search(&root, &query, &notes, narrow);
         let rows = search_rows(&results, &root);
@@ -2579,7 +2599,11 @@ impl State {
             },
         );
         let mut tree_field_drawn = false;
-        if let Some(rect) = cols.tree {
+        if let Some(rect) = cols.tree
+            && self.tree.tree.is_none()
+        {
+            push_no_vault(&mut list, &self.fonts, rect, self.scale(), self.body_size);
+        } else if let Some(rect) = cols.tree {
             let (scale, body_size) = (self.scale(), self.body_size);
             let m = tree_metrics(&self.fonts, body_size);
             // Measure before painting, so the tree's scroll clamp and its scrollbar
@@ -2757,16 +2781,16 @@ impl State {
             let dividers: Vec<Rect> = splitter_rects.into_iter().flatten().collect();
             let ctx = BarCtx::new(&self.fonts, scale, self.body_size);
             // The vault label sits above the sidebar, sharing the tree column's
-            // x-span; when the sidebar is hidden there is no vault region.
-            let name = vault_name(self.tree.tree.root());
-            let vault = cols.tree.map(|t| {
+            // x-span; when the sidebar is hidden, or no vault is open, there is no
+            // vault region.
+            let vault = cols.tree.zip(self.tree.root()).map(|(t, root)| {
                 let region = Rect {
                     x: t.x,
                     y: 0,
                     w: t.w,
                     h: top,
                 };
-                (region, name)
+                (region, vault_name(root))
             });
             push_top_bar(&mut list, &ctx, bar, vault, [strip(0), strip(1)], &dividers);
         }
@@ -2915,10 +2939,10 @@ impl State {
             .filter(|d| d.moved)?
             .target
             .as_ref()?;
-        if dir == self.tree.tree.root() {
+        if Some(dir.as_path()) == self.tree.root() {
             Some(TreeDrop::Root)
         } else {
-            self.tree.tree.index_of(dir).map(TreeDrop::Row)
+            self.tree.index_of(dir).map(TreeDrop::Row)
         }
     }
 
@@ -3913,7 +3937,8 @@ mod tests {
     fn resolve_vault_prefers_a_directory_argument() {
         let dir = std::env::temp_dir();
         let vs = vaults(&["/vault"]);
-        let (root, file) = resolve_vault(Some(&dir), None, &vs, Path::new("/launch"));
+        let (root, file) =
+            resolve_vault(Some(&dir), None, &vs, Path::new("/launch")).expect("a vault");
         assert_eq!(root, dir);
         assert_eq!(file, None);
     }
@@ -4045,6 +4070,47 @@ mod tests {
     }
 
     #[test]
+    fn the_search_note_says_when_the_walk_stopped_short_of_the_vault() {
+        // Notes past the walk's budget were never scanned, so neither a count nor "no
+        // matches" may read as the answer for the whole vault.
+        let cut = |n, truncated| search::Results {
+            cut: Some(5000),
+            ..results(n, truncated)
+        };
+        assert_eq!(
+            search_note(&cut(12, false), "gamma"),
+            "first 5000 notes, 12 lines"
+        );
+        assert_eq!(
+            search_note(&cut(1, false), "gamma"),
+            "first 5000 notes, 1 line"
+        );
+        assert_eq!(
+            search_note(&cut(2000, true), "the"),
+            "first 5000 notes, first 2000 lines"
+        );
+        assert_eq!(
+            search_note(&cut(0, false), "gamma"),
+            "no matches in the first 5000 notes"
+        );
+        // A walk can spend its folder budget on a tree with one note or none, as a
+        // filesystem root does.
+        let few = |notes, hits| search::Results {
+            cut: Some(notes),
+            ..results(hits, false)
+        };
+        assert_eq!(
+            search_note(&few(0, 0), "gamma"),
+            "no notes within the search limits"
+        );
+        assert_eq!(
+            search_note(&few(1, 0), "gamma"),
+            "no matches in the first note"
+        );
+        assert_eq!(search_note(&few(1, 3), "gamma"), "first note, 3 lines");
+    }
+
+    #[test]
     fn the_search_note_tells_a_short_query_what_it_is_waiting_for() {
         // An empty panel cannot say the difference between "nothing matched" and
         // "not scanning yet" on its own.
@@ -4106,7 +4172,7 @@ mod tests {
         let rail = rail_vaults(
             vaults(&["/home/user/notes"]),
             &[],
-            Path::new("/tmp/scratch"),
+            Some(Path::new("/tmp/scratch")),
         );
         assert_eq!(rail.len(), 2);
         assert_eq!(rail[1].path, Path::new("/tmp/scratch"));
@@ -4121,7 +4187,7 @@ mod tests {
         // Launching in a directory that is already a vault activates that chip rather
         // than adding a second one for the same place.
         let vs = vaults(&["/home/user/notes", "/home/user/work"]);
-        let rail = rail_vaults(vs.clone(), &[], Path::new("/home/user/work"));
+        let rail = rail_vaults(vs.clone(), &[], Some(Path::new("/home/user/work")));
         assert_eq!(rail, vs);
     }
 
@@ -4132,7 +4198,7 @@ mod tests {
         let rail = rail_vaults(
             vaults(&["/home/user/notes", "/home/user/work"]),
             &[],
-            Path::new("/home/user/notes"),
+            Some(Path::new("/home/user/notes")),
         );
         assert_eq!(names(&rail), ["notes", "work"]);
         assert_ne!(rail[0].color, rail[1].color);
@@ -4145,7 +4211,7 @@ mod tests {
         let rail = rail_vaults(
             vaults(&["/home/user/notes", "/home/user/work"]),
             &stored(&[("work", VAULT_COLORS[1]), ("notes", VAULT_COLORS[0])]),
-            Path::new("/home/user/notes"),
+            Some(Path::new("/home/user/notes")),
         );
         assert_eq!(names(&rail), ["work", "notes"]);
     }
@@ -4157,7 +4223,7 @@ mod tests {
         let rail = rail_vaults(
             vaults(&["/home/user/notes", "/home/user/work"]),
             &stored(&[("work", VAULT_COLORS[1]), ("notes", VAULT_COLORS[0])]),
-            Path::new("/home/user/notes"),
+            Some(Path::new("/home/user/notes")),
         );
         assert_eq!(rail[0].color, VAULT_COLORS[1], "work kept its color");
         assert_eq!(rail[1].color, VAULT_COLORS[0], "so did notes");
@@ -4170,7 +4236,7 @@ mod tests {
         let rail = rail_vaults(
             vaults(&["/home/user/notes", "/home/user/work"]),
             &stored(&[("work", VAULT_COLORS[1])]),
-            Path::new("/home/user/work"),
+            Some(Path::new("/home/user/work")),
         );
         assert_eq!(names(&rail), ["work", "notes"]);
         assert_ne!(rail[1].color, VAULT_COLORS[1]);
@@ -4183,7 +4249,7 @@ mod tests {
         let rail = rail_vaults(
             vaults(&["/home/user/notes"]),
             &stored(&[("work", VAULT_COLORS[1]), ("notes", VAULT_COLORS[0])]),
-            Path::new("/home/user/notes"),
+            Some(Path::new("/home/user/notes")),
         );
         assert_eq!(names(&rail), ["notes"]);
     }
@@ -4195,7 +4261,7 @@ mod tests {
         let rail = rail_vaults(
             vaults(&["/home/user/notes"]),
             &[],
-            Path::new("/tmp/scratch"),
+            Some(Path::new("/tmp/scratch")),
         );
         let session = rail_session(&rail);
         assert_eq!(session.len(), 1);
@@ -4203,16 +4269,24 @@ mod tests {
     }
 
     #[test]
+    fn a_window_with_no_vault_open_has_no_chip_at_all() {
+        // Nothing configured and nothing asked for: no temporary chip stands in for a
+        // vault, and a remembered chip the config no longer names stays gone.
+        let rail = rail_vaults(Vec::new(), &stored(&[("notes", VAULT_COLORS[0])]), None);
+        assert!(rail.is_empty());
+    }
+
+    #[test]
     fn the_remembered_rail_round_trips_through_an_arrangement() {
         // Save the rail, reopen with it, and the chips are where they were left,
         // wearing what they wore. The arrangement's whole contract, in one pass.
         let configured = vaults(&["/home/user/notes", "/home/user/work"]);
-        let mut rail = rail_vaults(configured.clone(), &[], Path::new("/home/user/notes"));
+        let mut rail = rail_vaults(configured.clone(), &[], Some(Path::new("/home/user/notes")));
         rail.swap(0, 1);
         let reopened = rail_vaults(
             configured,
             &rail_session(&rail),
-            Path::new("/home/user/notes"),
+            Some(Path::new("/home/user/notes")),
         );
         assert_eq!(names(&reopened), names(&rail));
         assert_eq!(reopened[0].color, rail[0].color);
@@ -4225,7 +4299,8 @@ mod tests {
         // the note's own folder, so its embeds resolve vault-wide.
         let vs = vaults(&["/home/user/notes"]);
         let arg = Path::new("/home/user/notes/journal/day.md");
-        let (root, opened) = resolve_vault(Some(arg), None, &vs, Path::new("/launch"));
+        let (root, opened) =
+            resolve_vault(Some(arg), None, &vs, Path::new("/launch")).expect("a vault");
         assert_eq!(root, Path::new("/home/user/notes"));
         assert_eq!(opened.as_deref(), Some(arg));
     }
@@ -4235,7 +4310,7 @@ mod tests {
         // Nested vaults: the note belongs to the innermost one that holds it.
         let vs = vaults(&["/home/user/notes", "/home/user/notes/work"]);
         let arg = Path::new("/home/user/notes/work/plan.md");
-        let (root, _) = resolve_vault(Some(arg), None, &vs, Path::new("/launch"));
+        let (root, _) = resolve_vault(Some(arg), None, &vs, Path::new("/launch")).expect("a vault");
         assert_eq!(root, Path::new("/home/user/notes/work"));
     }
 
@@ -4243,7 +4318,8 @@ mod tests {
     fn resolve_vault_roots_a_file_outside_any_vault_at_its_parent() {
         let vs = vaults(&["/home/user/notes"]);
         let arg = Path::new("/tmp/scratch/note.md");
-        let (root, opened) = resolve_vault(Some(arg), None, &vs, Path::new("/launch"));
+        let (root, opened) =
+            resolve_vault(Some(arg), None, &vs, Path::new("/launch")).expect("a vault");
         assert_eq!(root, Path::new("/tmp/scratch"));
         assert_eq!(opened.as_deref(), Some(arg));
     }
@@ -4258,7 +4334,8 @@ mod tests {
             Some(Path::new("/home/user/other")),
             &vs,
             Path::new("/launch"),
-        );
+        )
+        .expect("a vault");
         assert_eq!(root, Path::new("/home/user/other"));
         assert_eq!(file, None);
     }
@@ -4270,7 +4347,8 @@ mod tests {
         // though it exists on disk.
         let vs = vaults(&["/home/user/notes", "/home/user/other"]);
         let stale = std::env::temp_dir();
-        let (root, file) = resolve_vault(None, Some(&stale), &vs, Path::new("/launch"));
+        let (root, file) =
+            resolve_vault(None, Some(&stale), &vs, Path::new("/launch")).expect("a vault");
         assert_eq!(root, Path::new("/home/user/notes"));
         assert_eq!(file, None);
     }
@@ -4278,19 +4356,19 @@ mod tests {
     #[test]
     fn resolve_vault_with_no_argument_or_session_uses_the_first_vault() {
         let vs = vaults(&["/home/user/notes", "/home/user/other"]);
-        let (root, file) = resolve_vault(None, None, &vs, Path::new("/launch"));
+        let (root, file) = resolve_vault(None, None, &vs, Path::new("/launch")).expect("a vault");
         assert_eq!(root, Path::new("/home/user/notes"));
         assert_eq!(file, None);
     }
 
     #[test]
-    fn resolve_vault_with_no_configured_vault_opens_the_launch_dir() {
-        // The last session's root is not configured either, so it does not come back.
+    fn resolve_vault_with_no_argument_and_no_configured_vault_opens_none() {
+        // A vault is a choice: the launch directory is not assumed, and the last
+        // session's root, not configured either, does not come back.
         let last = std::env::temp_dir();
         for session in [None, Some(last.as_path())] {
-            let (root, file) = resolve_vault(None, session, &[], Path::new("/launch"));
-            assert_eq!(root, Path::new("/launch"), "{session:?}");
-            assert_eq!(file, None);
+            let resolved = resolve_vault(None, session, &[], Path::new("/launch"));
+            assert_eq!(resolved, None, "{session:?}");
         }
     }
 
@@ -4299,7 +4377,8 @@ mod tests {
         // A relative name with no folder part, outside every vault, roots at an
         // absolute directory, not at "." as a vault of its own.
         let arg = Path::new("draft.md");
-        let (root, opened) = resolve_vault(Some(arg), None, &[], Path::new("/launch"));
+        let (root, opened) =
+            resolve_vault(Some(arg), None, &[], Path::new("/launch")).expect("a vault");
         assert_eq!(root, Path::new("/launch"));
         assert_eq!(opened.as_deref(), Some(arg));
     }

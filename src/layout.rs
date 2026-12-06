@@ -2353,9 +2353,12 @@ fn lay_line(
     if carry.fence.is_none() && !frontmatter {
         // A table renders as a grid of widget rows: its delimiter row draws
         // nothing, and every other row is one table widget line. A table ends any
-        // open list. Detection is by rope scan (`TableMemo::locate`), so no table
-        // state threads the carry.
-        if let Some((span, role)) = tables.locate(ctx.rope, line_no) {
+        // open list. TableMemo::locate finds the table by scanning the rope, so no
+        // table state threads the carry. Every row of a table carries an unescaped
+        // pipe, so the text in hand rules a line out before the rope is read again.
+        if markdown::is_table_row(&line)
+            && let Some((span, role)) = tables.locate(ctx.rope, line_no)
+        {
             carry.list_depth = None;
             // A table cell wraps against its source, so a row's height is the same
             // revealed or not and there is nothing for a reveal to reflow.

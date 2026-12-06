@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bnknotes perf-lab history</title>
+</head>
+<body>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  :root {
+    /* Cool-biased slate neutrals: picked toward the blue accent, not inherited gray. */
+    --bg: #eef1f4;
+    --surface: #ffffff;
+    --surface-2: #f7f9fb;
+    --ink: #10171e;
+    --ink-2: #4a5763;
+    --muted: #8492a0;
+    --line: #dde4ea;
+    --grid: #eaeef2;
+    --accent: #2a78d6;
+    --good: #0a8a0a;
+    --bad: #d03b3b;
+    /* Validated categorical slots (light): blue, aqua, yellow, green. */
+    --s-rope_build: #2a78d6;
+    --s-layout: #1baf7a;
+    --s-paint: #eda100;
+    --s-find: #008300;
+    --s-corpus: #2a78d6;
+
+    --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Menlo", "Consolas", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1215;
+      --surface: #151c22;
+      --surface-2: #10161b;
+      --ink: #eaf1f6;
+      --ink-2: #a4b3be;
+      --muted: #6c7c88;
+      --line: #232d35;
+      --grid: #1b242b;
+      --accent: #3987e5;
+      --good: #14b014;
+      --bad: #e66767;
+      --s-rope_build: #3987e5;
+      --s-layout: #199e70;
+      --s-paint: #c98500;
+      --s-find: #1f9d1f;
+      --s-corpus: #3987e5;
+    }
+  }
+  /* The viewer's toggle stamps data-theme on the root; it must win over the media query both ways. */
+  :root[data-theme="light"] {
+    --bg: #eef1f4; --surface: #ffffff; --surface-2: #f7f9fb;
+    --ink: #10171e; --ink-2: #4a5763; --muted: #8492a0;
+    --line: #dde4ea; --grid: #eaeef2; --accent: #2a78d6;
+    --good: #0a8a0a; --bad: #d03b3b;
+    --s-rope_build: #2a78d6; --s-layout: #1baf7a; --s-paint: #eda100; --s-find: #008300; --s-corpus: #2a78d6;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d1215; --surface: #151c22; --surface-2: #10161b;
+    --ink: #eaf1f6; --ink-2: #a4b3be; --muted: #6c7c88;
+    --line: #232d35; --grid: #1b242b; --accent: #3987e5;
+    --good: #14b014; --bad: #e66767;
+    --s-rope_build: #3987e5; --s-layout: #199e70; --s-paint: #c98500; --s-find: #1f9d1f; --s-corpus: #3987e5;
+  }
+
+  /* The whole viewport carries the themed ground, so no default-white shows behind
+     the content, and the page fills the screen even when the content is short. */
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-ui);
+    -webkit-font-smoothing: antialiased;
+  }
+  .lab {
+    color: var(--ink);
+    background: var(--bg);
+    line-height: 1.5;
+    min-height: 100vh;
+    padding: 28px clamp(14px, 4vw, 44px) 64px;
+  }
+
+  .lab__wrap { max-width: 1180px; margin: 0 auto; }
+
+  .lab__head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; margin-bottom: 4px; }
+  .lab__title { font-size: 21px; font-weight: 650; letter-spacing: -0.01em; margin: 0; }
+  .lab__title b { color: var(--accent); font-weight: 650; }
+  .lab__sub { color: var(--ink-2); font-size: 13.5px; margin: 2px 0 0; max-width: 62ch; }
+  .lab__eyebrow {
+    font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--muted); display: block; margin-bottom: 8px;
+  }
+
+  .lab__controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    margin: 20px 0 18px; padding: 12px 14px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  }
+  .ctl-group { display: flex; align-items: center; gap: 8px; }
+  .ctl-label {
+    font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--muted);
+  }
+  .seg { display: inline-flex; gap: 2px; padding: 2px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 9px; flex-wrap: wrap; }
+  .seg button {
+    font-family: var(--font-mono); font-size: 12px; color: var(--ink-2);
+    background: transparent; border: 0; border-radius: 7px; padding: 5px 11px; cursor: pointer;
+    transition: background .12s, color .12s;
+  }
+  .seg button:hover { color: var(--ink); }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  .seg button:focus-visible, .btn:focus-visible, .filebtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .btn {
+    font-family: var(--font-ui); font-size: 12.5px; color: var(--ink-2);
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 6px 12px; cursor: pointer;
+  }
+  .btn:hover { color: var(--ink); border-color: var(--muted); }
+  .btn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+  .spacer { flex: 1 1 auto; }
+  .filebtn {
+    font-family: var(--font-ui); font-size: 12.5px; color: #fff; background: var(--accent);
+    border: 0; border-radius: 8px; padding: 7px 13px; cursor: pointer;
+  }
+  .filebtn:hover { filter: brightness(1.06); }
+  .src-note { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
+
+  /* Summary tiles: the headline of the latest run, before the plots. */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 22px; }
+  .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 13px 15px; }
+  .tile__k { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .tile__v { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 21px; font-weight: 600; margin-top: 5px; letter-spacing: -0.01em; }
+  .tile__d { font-family: var(--font-mono); font-size: 11.5px; margin-top: 3px; display: inline-flex; align-items: center; gap: 4px; }
+  .tile__d.good { color: var(--good); }
+  .tile__d.bad { color: var(--bad); }
+  .tile__d.flat { color: var(--muted); }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 14px 10px; }
+  .panel__head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 2px; }
+  .panel__title { font-size: 13.5px; font-weight: 620; margin: 0; }
+  .panel__better { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+  .panel__plot { position: relative; margin-top: 6px; }
+  .panel__plot svg { display: block; width: 100%; height: auto; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--grid); }
+  .legend span { font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+
+  /* Recessive grid/axis; text on text tokens, never the series color. */
+  .ax { fill: var(--muted); font-family: var(--font-mono); font-size: 10px; }
+  .axline { stroke: var(--grid); stroke-width: 1; }
+  .zeroline { stroke: var(--line); stroke-width: 1; }
+  .trace { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .endlabel { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; }
+  .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0; }
+  .hit { fill: transparent; }
+
+  .tip {
+    position: absolute; pointer-events: none; z-index: 5; opacity: 0; transform: translate(-50%, -100%);
+    background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px;
+    font-family: var(--font-mono); font-size: 11px; color: var(--ink); min-width: 130px;
+    box-shadow: 0 6px 22px rgba(8, 15, 22, 0.16); transition: opacity .08s;
+  }
+  .tip__hd { color: var(--muted); font-size: 10px; letter-spacing: 0.05em; margin-bottom: 5px; }
+  .tip__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .tip__row i { width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; display: inline-block; }
+  .tip__row b { font-variant-numeric: tabular-nums; font-weight: 600; }
+
+  .tablewrap { margin-top: 20px; overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+  table.data { border-collapse: collapse; width: 100%; font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
+  table.data th, table.data td { text-align: right; padding: 7px 12px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  table.data th:first-child, table.data td:first-child { text-align: left; }
+  table.data thead th { color: var(--muted); font-weight: 600; letter-spacing: 0.04em; position: sticky; top: 0; background: var(--surface); }
+  table.data tbody tr:hover { background: var(--surface-2); }
+
+  .empty { text-align: center; padding: 60px 20px; color: var(--ink-2); }
+  .empty h2 { font-size: 16px; margin: 0 0 6px; color: var(--ink); }
+  .empty p { margin: 0 auto; max-width: 46ch; font-size: 13.5px; }
+  .empty code { font-family: var(--font-mono); background: var(--surface-2); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; }
+  .hidden { display: none !important; }
+
+  .lab__foot { margin-top: 34px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+  .lab__foot code { font-family: var(--font-mono); }
+  .drop-hint { position: fixed; inset: 0; z-index: 30; display: none; align-items: center; justify-content: center; background: rgba(42,120,214,0.10); border: 3px dashed var(--accent); border-radius: 16px; margin: 12px; font-family: var(--font-mono); color: var(--accent); font-size: 18px; }
+  .drop-hint.on { display: flex; }
+  @media (prefers-reduced-motion: reduce) { .lab * { transition: none !important; } }
+</style>
+
+<div class="lab" id="lab">
+  <div class="drop-hint" id="drop">drop perf/history.jsonl</div>
+  <div class="lab__wrap">
+    <header class="lab__head" style="flex-direction:column; align-items:flex-start;">
+      <span class="lab__eyebrow">bnknotes · performance lab</span>
+      <h1 class="lab__title"><b>perf-lab</b> history</h1>
+      <p class="lab__sub">Every <code style="font-family:var(--font-mono)">make perf-lab</code> run over the stress corpora, plotted across commits. Lower is better everywhere except throughput. Load your own <code style="font-family:var(--font-mono)">perf/history.jsonl</code> to see your machine's numbers.</p>
+    </header>
+
+    <div class="lab__controls" id="controls">
+      <div class="ctl-group">
+        <span class="ctl-label">corpus</span>
+        <div class="seg" id="corpusSeg"></div>
+      </div>
+      <div class="ctl-group">
+        <span class="ctl-label">y-scale</span>
+        <button class="btn" id="logBtn" aria-pressed="true">log</button>
+      </div>
+      <button class="btn" id="tableBtn" aria-pressed="false">table</button>
+      <div class="spacer"></div>
+      <span class="src-note" id="srcNote"></span>
+      <button class="filebtn" id="loadBtn">Load history.jsonl</button>
+      <input type="file" id="fileInput" accept=".jsonl,.json,.txt,application/json" class="hidden" />
+    </div>
+
+    <div id="tiles" class="tiles"></div>
+    <div id="grid" class="grid"></div>
+    <div id="tableHost" class="hidden"></div>
+
+    <div id="empty" class="empty hidden">
+      <h2>No runs loaded</h2>
+      <p>Run <code>make perf-lab</code>, then load the <code>perf/history.jsonl</code> it appends. Use the button below, drag the file anywhere onto this page, or paste its contents.</p>
+      <button class="filebtn" id="emptyLoadBtn" style="margin-top: 18px;">Load history.jsonl</button>
+    </div>
+
+    <footer class="lab__foot">
+      Read directly in the browser, no server. Data stays on your machine. Each row is one scenario metric from one run, keyed by git commit.
+    </footer>
+  </div>
+  <div class="tip" id="tip"></div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // Rows embedded at publish time so the page renders immediately; loading a file
+  // replaces them. Shape mirrors perf/history.jsonl exactly.
+  const EMBEDDED = [];
+
+  const SCENARIO_ORDER = ["rope_build", "layout", "paint", "find"];
+  const METRICS = [
+    { id: "time_ns",   title: "Scenario time",     better: "lower",  group: "scenario", log: true,  fmt: fmtTime,  tick: fmtTime },
+    { id: "allocs",    title: "Allocations / op",  better: "lower",  group: "scenario", log: true,  fmt: fmtCount, tick: fmtCountShort },
+    { id: "mbps",      title: "Throughput",        better: "higher", group: "scenario", log: false, fmt: v => fmtNum(v) + " MB/s", tick: fmtNum },
+    { id: "cpu_ns",    title: "CPU time / run",    better: "lower",  group: "single",   log: false, fmt: fmtTime,  tick: fmtTime },
+    { id: "rss_bytes", title: "Resident memory",   better: "lower",  group: "single",   log: false, fmt: fmtBytes, tick: fmtBytes },
+  ];
+
+  let ROWS = EMBEDDED.slice();
+  let selectedCorpus = null;
+  let useLog = true;
+  let showTable = false;
+
+  const $ = (id) => document.getElementById(id);
+  const tip = $("tip");
+
+  // ---- formatting ---------------------------------------------------------
+  function fmtTime(ns) {
+    if (ns < 1e3) return round(ns) + " ns";
+    if (ns < 1e6) return fmtNum(ns / 1e3) + " µs";
+    if (ns < 1e9) return fmtNum(ns / 1e6) + " ms";
+    return fmtNum(ns / 1e9) + " s";
+  }
+  function fmtBytes(b) {
+    if (b < 1024) return round(b) + " B";
+    if (b < 1048576) return fmtNum(b / 1024) + " KiB";
+    if (b < 1073741824) return fmtNum(b / 1048576) + " MiB";
+    return fmtNum(b / 1073741824) + " GiB";
+  }
+  function fmtNum(v) {
+    if (v === 0) return "0";
+    const a = Math.abs(v);
+    if (a >= 100) return round(v).toLocaleString();
+    if (a >= 10) return v.toFixed(1);
+    return v.toFixed(2);
+  }
+  function fmtCount(v) { return round(v).toLocaleString(); }
+  function fmtCountShort(v) {
+    if (v >= 1e6) return fmtNum(v / 1e6) + "M";
+    if (v >= 1e3) return fmtNum(v / 1e3) + "k";
+    return round(v).toString();
+  }
+  function round(v) { return Math.round(v); }
+  function shortCommit(c) { return (c || "").slice(0, 7); }
+
+  // ---- data ---------------------------------------------------------------
+  function parseJsonl(text) {
+    const out = [];
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (!line) continue;
+      let o;
+      try { o = JSON.parse(line); } catch (e) { continue; }
+      if (o && typeof o.value === "number" && o.corpus && o.metric && o.scenario) {
+        out.push({
+          commit: String(o.commit || "unknown"),
+          ts: Number(o.ts) || 0,
+          corpus: String(o.corpus),
+          scenario: String(o.scenario),
+          metric: String(o.metric),
+          value: Number(o.value),
+        });
+      }
+    }
+    return out;
+  }
+
+  function corpora() {
+    const seen = [];
+    for (const r of ROWS) if (!seen.includes(r.corpus)) seen.push(r.corpus);
+    return seen;
+  }
+
+  // Distinct runs (commit+ts), ordered by time then first appearance.
+  function runsFor(corpus) {
+    const map = new Map();
+    let order = 0;
+    for (const r of ROWS) {
+      if (r.corpus !== corpus) continue;
+      const key = r.commit + "@" + r.ts;
+      if (!map.has(key)) map.set(key, { key, commit: r.commit, ts: r.ts, ord: order++ });
+    }
+    return [...map.values()].sort((a, b) => (a.ts - b.ts) || (a.ord - b.ord));
+  }
+
+  // value(corpus, metric, scenario, runKey) -> number | undefined
+  function valueIndex(corpus) {
+    const idx = new Map();
+    for (const r of ROWS) {
+      if (r.corpus !== corpus) continue;
+      idx.set(r.metric + "|" + r.scenario + "|" + r.commit + "@" + r.ts, r.value);
+    }
+    return idx;
+  }
+
+  function seriesFor(metric, corpus) {
+    if (metric.group === "single") return ["corpus"];
+    const present = new Set(ROWS.filter(r => r.corpus === corpus && r.metric === metric.id).map(r => r.scenario));
+    return SCENARIO_ORDER.filter(s => present.has(s));
+  }
+  // SVG presentation attributes (fill/stroke) do not resolve var(), so charts read
+  // the concrete color for the active theme from the custom property on :root.
+  function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || ""; }
+  function seriesColor(name) { return cssVar("--s-" + name) || "#2a78d6"; }
+
+  // ---- rendering ----------------------------------------------------------
+  function render() {
+    const cs = corpora();
+    if (!ROWS.length || !cs.length) {
+      $("empty").classList.remove("hidden");
+      $("tiles").innerHTML = ""; $("grid").innerHTML = ""; $("tableHost").innerHTML = "";
+      $("controls").classList.add("hidden");
+      $("srcNote").textContent = "";
+      return;
+    }
+    $("empty").classList.add("hidden");
+    $("controls").classList.remove("hidden");
+    if (!selectedCorpus || !cs.includes(selectedCorpus)) selectedCorpus = cs[0];
+
+    renderCorpusSeg(cs);
+    renderTiles();
+    renderPanels();
+    renderTable();
+    $("tableHost").classList.toggle("hidden", !showTable);
+  }
+
+  function renderCorpusSeg(cs) {
+    const seg = $("corpusSeg");
+    seg.innerHTML = "";
+    for (const c of cs) {
+      const b = document.createElement("button");
+      b.textContent = c;
+      b.setAttribute("aria-pressed", String(c === selectedCorpus));
+      b.onclick = () => { selectedCorpus = c; render(); };
+      seg.appendChild(b);
+    }
+  }
+
+  function latestTwo(corpus) {
+    const runs = runsFor(corpus);
+    return { runs, last: runs[runs.length - 1], prev: runs[runs.length - 2] };
+  }
+
+  function renderTiles() {
+    const host = $("tiles");
+    host.innerHTML = "";
+    const { last, prev } = latestTwo(selectedCorpus);
+    if (!last) return;
+    const idx = valueIndex(selectedCorpus);
+    const get = (metric, scenario, run) => run ? idx.get(metric + "|" + scenario + "|" + run.key) : undefined;
+
+    const specs = [
+      { k: "layout time",    metric: "time_ns",   scenario: "layout",  better: "lower",  fmt: fmtTime },
+      { k: "layout allocs",  metric: "allocs",    scenario: "layout",  better: "lower",  fmt: fmtCount },
+      { k: "layout MB/s",    metric: "mbps",      scenario: "layout",  better: "higher", fmt: v => fmtNum(v) + " MB/s" },
+      { k: "cpu / run",      metric: "cpu_ns",    scenario: "corpus",  better: "lower",  fmt: fmtTime },
+      { k: "resident mem",   metric: "rss_bytes", scenario: "corpus",  better: "lower",  fmt: fmtBytes },
+    ];
+    for (const s of specs) {
+      const cur = get(s.metric, s.scenario, last);
+      if (cur === undefined) continue;
+      const before = get(s.metric, s.scenario, prev);
+      host.appendChild(tile(s.k, s.fmt(cur), before, cur, s.better));
+    }
+  }
+
+  function tile(k, valStr, before, cur, better) {
+    const el = document.createElement("div");
+    el.className = "tile";
+    let delta = "";
+    if (before !== undefined && before !== 0) {
+      const pct = (cur / before - 1) * 100;
+      const improved = better === "lower" ? pct < 0 : pct > 0;
+      const flat = Math.abs(pct) < 0.05;
+      const cls = flat ? "flat" : (improved ? "good" : "bad");
+      const arrow = flat ? "→" : (pct > 0 ? "↑" : "↓");
+      delta = `<div class="tile__d ${cls}">${arrow} ${pct >= 0 ? "+" : ""}${pct.toFixed(1)}% vs prev</div>`;
+    } else {
+      delta = `<div class="tile__d flat">first run</div>`;
+    }
+    el.innerHTML = `<div class="tile__k">${k}</div><div class="tile__v">${valStr}</div>${delta}`;
+    return el;
+  }
+
+  function renderPanels() {
+    const grid = $("grid");
+    grid.innerHTML = "";
+    const runs = runsFor(selectedCorpus);
+    const idx = valueIndex(selectedCorpus);
+    for (const metric of METRICS) {
+      const series = seriesFor(metric, selectedCorpus);
+      if (!series.length) continue;
+      // Any data at all?
+      const hasData = series.some(s => runs.some(r => idx.get(metric.id + "|" + s + "|" + r.key) !== undefined));
+      if (!hasData) continue;
+      grid.appendChild(panel(metric, series, runs, idx));
+    }
+  }
+
+  function panel(metric, series, runs, idx) {
+    const el = document.createElement("div");
+    el.className = "panel";
+    const betterTxt = metric.better === "lower" ? "lower is better" : "higher is better";
+    el.innerHTML =
+      `<div class="panel__head"><h3 class="panel__title">${metric.title}</h3>` +
+      `<span class="panel__better">${betterTxt}</span></div>` +
+      `<div class="panel__plot"></div>` +
+      `<div class="legend">${series.map(s =>
+        `<span><i style="background:${seriesColor(s)}"></i>${s === "corpus" ? metric.title.toLowerCase() : s}</span>`).join("")}</div>`;
+    const plot = el.querySelector(".panel__plot");
+    // Defer so the element is in the DOM and has a width to measure.
+    requestAnimationFrame(() => drawChart(plot, metric, series, runs, idx));
+    return el;
+  }
+
+  function niceMax(v) {
+    if (v <= 0) return 1;
+    const p = Math.pow(10, Math.floor(Math.log10(v)));
+    const n = v / p;
+    const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+    return step * p;
+  }
+
+  function drawChart(host, metric, series, runs, idx) {
+    const W = Math.max(260, host.clientWidth || 320);
+    const H = 210;
+    const m = { t: 12, r: 54, b: 26, l: 46 };
+    const iw = W - m.l - m.r, ih = H - m.t - m.b;
+    const logY = useLog && metric.log;
+
+    // Collect values.
+    const pts = {}; // series -> [{x,y,run,v}]
+    let vmin = Infinity, vmax = -Infinity;
+    for (const s of series) {
+      pts[s] = [];
+      runs.forEach((run, i) => {
+        const v = idx.get(metric.id + "|" + s + "|" + run.key);
+        if (v === undefined) return;
+        pts[s].push({ i, run, v });
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+      });
+    }
+    if (!isFinite(vmin)) { host.innerHTML = ""; return; }
+    const surface = cssVar("--surface") || "#ffffff";
+
+    // Y domain.
+    let y0, y1;
+    if (logY) {
+      const lo = Math.max(vmin, 1e-9);
+      y0 = Math.pow(10, Math.floor(Math.log10(lo)) - (lo === vmax ? 0.15 : 0));
+      y1 = Math.pow(10, Math.ceil(Math.log10(Math.max(vmax, lo * 1.0000001))));
+      if (y1 <= y0) y1 = y0 * 10;
+    } else {
+      y1 = niceMax(vmax);
+      y0 = 0;
+    }
+    const n = runs.length;
+    const xOf = (i) => n <= 1 ? m.l + iw / 2 : m.l + (iw * i) / (n - 1);
+    const yOf = (v) => {
+      if (logY) {
+        const t = (Math.log10(Math.max(v, 1e-9)) - Math.log10(y0)) / (Math.log10(y1) - Math.log10(y0));
+        return m.t + ih * (1 - t);
+      }
+      return m.t + ih * (1 - (v - y0) / (y1 - y0 || 1));
+    };
+
+    // Y ticks.
+    const ticks = [];
+    if (logY) {
+      const lo = Math.floor(Math.log10(y0)), hi = Math.ceil(Math.log10(y1));
+      for (let e = lo; e <= hi; e++) ticks.push(Math.pow(10, e));
+    } else {
+      for (let k = 0; k <= 4; k++) ticks.push(y0 + (y1 - y0) * k / 4);
+    }
+
+    let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${metric.title} across runs">`;
+    // Grid + y labels.
+    for (const tv of ticks) {
+      const yy = yOf(tv);
+      if (yy < m.t - 1 || yy > m.t + ih + 1) continue;
+      svg += `<line class="axline" x1="${m.l}" y1="${yy.toFixed(1)}" x2="${m.l + iw}" y2="${yy.toFixed(1)}"/>`;
+      svg += `<text class="ax" x="${m.l - 6}" y="${(yy + 3).toFixed(1)}" text-anchor="end">${metric.tick(tv)}</text>`;
+    }
+    // X labels (subsample to avoid collisions).
+    const maxLabels = Math.max(2, Math.floor(iw / 62));
+    const stepL = Math.ceil(n / maxLabels);
+    runs.forEach((run, i) => {
+      if (n > 1 && i % stepL !== 0 && i !== n - 1) return;
+      const xx = xOf(i);
+      svg += `<text class="ax" x="${xx.toFixed(1)}" y="${(m.t + ih + 16).toFixed(1)}" text-anchor="middle">${shortCommit(run.commit)}</text>`;
+    });
+
+    // Traces + endpoints + direct labels.
+    for (const s of series) {
+      const arr = pts[s];
+      if (!arr.length) continue;
+      const col = seriesColor(s);
+      if (arr.length > 1) {
+        const d = arr.map((p, k) => (k ? "L" : "M") + xOf(p.i).toFixed(1) + " " + yOf(p.v).toFixed(1)).join(" ");
+        svg += `<path class="trace" stroke="${col}" d="${d}"/>`;
+      }
+      const last = arr[arr.length - 1];
+      const lx = xOf(last.i), ly = yOf(last.v);
+      svg += `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="3.4" fill="${col}" stroke="${surface}" stroke-width="1.5"/>`;
+      const label = s === "corpus" ? "" : s;
+      if (label) svg += `<text class="endlabel" x="${(lx + 7).toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" fill="${col}">${label}</text>`;
+    }
+
+    // Hover layer.
+    svg += `<line class="crosshair" id="ch" y1="${m.t}" y2="${m.t + ih}"/>`;
+    svg += `<rect class="hit" x="${m.l}" y="${m.t}" width="${iw}" height="${ih}"/>`;
+    svg += `</svg>`;
+    host.innerHTML = svg;
+
+    attachHover(host, { metric, series, runs, pts, xOf, yOf, m, iw, ih, n });
+  }
+
+  function attachHover(host, ctx) {
+    const svg = host.querySelector("svg");
+    const ch = host.querySelector("#ch");
+    const hit = host.querySelector(".hit");
+    if (!svg || !hit) return;
+    hit.addEventListener("mousemove", (evt) => {
+      const rect = svg.getBoundingClientRect();
+      const scale = svg.viewBox.baseVal.width / rect.width;
+      const px = (evt.clientX - rect.left) * scale;
+      let bi = 0, bd = Infinity;
+      for (let i = 0; i < ctx.n; i++) {
+        const dx = Math.abs(ctx.xOf(i) - px);
+        if (dx < bd) { bd = dx; bi = i; }
+      }
+      const cx = ctx.xOf(bi);
+      ch.setAttribute("x1", cx.toFixed(1));
+      ch.setAttribute("x2", cx.toFixed(1));
+      ch.style.opacity = "1";
+      const run = ctx.runs[bi];
+      const rows = [];
+      for (const s of ctx.series) {
+        const p = ctx.pts[s].find(pp => pp.i === bi);
+        if (!p) continue;
+        rows.push(`<div class="tip__row"><span><i style="background:${seriesColor(s)}"></i>${s === "corpus" ? ctx.metric.title.toLowerCase() : s}</span><b>${ctx.metric.fmt(p.v)}</b></div>`);
+      }
+      if (!rows.length) { tip.style.opacity = "0"; return; }
+      tip.innerHTML = `<div class="tip__hd">${shortCommit(run.commit)}</div>${rows.join("")}`;
+      const labRect = $("lab").getBoundingClientRect();
+      const anchorX = rect.left - labRect.left + cx / scale;
+      const anchorY = rect.top - labRect.top + ctx.m.t;
+      tip.style.left = anchorX + "px";
+      tip.style.top = (anchorY - 8) + "px";
+      tip.style.opacity = "1";
+    });
+    hit.addEventListener("mouseleave", () => { ch.style.opacity = "0"; tip.style.opacity = "0"; });
+  }
+
+  function renderTable() {
+    const host = $("tableHost");
+    const runs = runsFor(selectedCorpus);
+    const idx = valueIndex(selectedCorpus);
+    const cols = [];
+    for (const metric of METRICS) {
+      for (const s of seriesFor(metric, selectedCorpus)) {
+        cols.push({ metric, s, key: metric.id + "|" + s });
+      }
+    }
+    let html = `<div class="tablewrap"><table class="data"><thead><tr><th>commit</th>` +
+      cols.map(c => `<th>${(c.s === "corpus" ? c.metric.title : c.s + " " + c.metric.title.split(" ")[0])}</th>`).join("") +
+      `</tr></thead><tbody>`;
+    for (const run of runs) {
+      html += `<tr><td>${shortCommit(run.commit)}</td>` + cols.map(c => {
+        const v = idx.get(c.key + "|" + run.key);
+        return `<td>${v === undefined ? "–" : c.metric.fmt(v)}</td>`;
+      }).join("") + `</tr>`;
+    }
+    html += `</tbody></table></div>`;
+    host.innerHTML = html;
+  }
+
+  // ---- data loading -------------------------------------------------------
+  function ingest(text, name) {
+    const rows = parseJsonl(text);
+    if (!rows.length) { flashSource("no valid rows in " + (name || "input")); return; }
+    ROWS = rows;
+    selectedCorpus = null;
+    flashSource((name || "loaded") + " · " + rows.length + " rows");
+    render();
+  }
+  function flashSource(msg) { $("srcNote").textContent = msg; }
+
+  $("loadBtn").onclick = () => $("fileInput").click();
+  $("emptyLoadBtn").onclick = () => $("fileInput").click();
+  $("fileInput").onchange = (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    const rd = new FileReader();
+    rd.onload = () => ingest(String(rd.result), f.name);
+    rd.readAsText(f);
+  };
+  $("logBtn").onclick = () => { useLog = !useLog; $("logBtn").setAttribute("aria-pressed", String(useLog)); $("logBtn").textContent = useLog ? "log" : "linear"; render(); };
+  $("tableBtn").onclick = () => { showTable = !showTable; $("tableBtn").setAttribute("aria-pressed", String(showTable)); $("tableHost").classList.toggle("hidden", !showTable); if (showTable) renderTable(); };
+
+  // Drag and drop anywhere.
+  const drop = $("drop");
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; drop.classList.add("on"); });
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("dragleave", (e) => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) drop.classList.remove("on"); });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault(); dragDepth = 0; drop.classList.remove("on");
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!f) return;
+    const rd = new FileReader();
+    rd.onload = () => ingest(String(rd.result), f.name);
+    rd.readAsText(f);
+  });
+  // Paste JSONL.
+  window.addEventListener("paste", (e) => {
+    const t = (e.clipboardData || window.clipboardData).getData("text");
+    if (t && t.includes("\"metric\"")) ingest(t, "pasted");
+  });
+
+  let rt;
+  window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(() => { if (ROWS.length) renderPanels(); }, 120); });
+
+  if (ROWS.length) flashSource("embedded sample · " + ROWS.length + " rows");
+  render();
+})();
+</script>
+</body>
+</html>

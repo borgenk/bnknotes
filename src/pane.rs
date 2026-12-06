@@ -24,6 +24,7 @@ use crate::store;
 use crate::text::{DragGrain, TextBuffer};
 use crate::theme::{DIFF_MARGIN, FONT_SIZE, MARGIN, RAIL_W};
 use crate::tree;
+use crate::watch::Moved;
 
 /// Largest file the editor will open, as a guard against mapping a huge file into
 /// memory on startup. Generous for a text editor; a bigger file is a clean error,
@@ -1379,6 +1380,41 @@ impl EditorPane {
             self.images.follow_rename(dir);
         }
         self.path = Some(path);
+    }
+
+    /// Follow the renames and moves made outside the editor, in order, when they
+    /// carry this document's path somewhere and its file is there now. The file has
+    /// to be the one the buffer tracks (same device and inode), so a stale event, or
+    /// another file taking the name, moves nothing. Only where the moves end is
+    /// checked, so a note renamed twice in one burst still follows. A raised Deleted
+    /// is the same file turning up again, so it clears. Returns whether the document
+    /// moved.
+    ///
+    /// A save that first renames the file to a backup (note.md to note.md~) and
+    /// writes the new contents under the old name looks like a move. The tab stays
+    /// with the name when the move changed the file's extension or the old name is
+    /// taken again, and the re-check against disk reads the new contents there.
+    pub(crate) fn follow_moves(&mut self, moves: &[Moved]) -> bool {
+        let (Some(path), Some(disk)) = (self.path.as_deref(), self.disk) else {
+            return false;
+        };
+        let end = moves.iter().fold(path.to_path_buf(), |p, m| {
+            tree::renamed_path(&p, &m.from, &m.to).unwrap_or(p)
+        });
+        if end == path
+            || end.extension() != path.extension()
+            || std::fs::symlink_metadata(path).is_ok()
+            || !file::DiskSnapshot::of(&end).is_some_and(|s| s.same_file(&disk))
+        {
+            return false;
+        }
+        for m in moves {
+            self.relocate(&m.from, &m.to);
+        }
+        if self.conflict == Some(DiskConflict::Deleted) {
+            self.conflict = None;
+        }
+        true
     }
 
     /// The tab's label: the file's name without its .md suffix (matching the
@@ -3390,6 +3426,16 @@ impl PaneGroup {
         }
     }
 
+    /// Follow the renames and moves made outside the editor: every document whose
+    /// file they carried somewhere goes with it. Returns whether any did.
+    pub(crate) fn follow_moves(&mut self, moves: &[Moved]) -> bool {
+        let mut moved = false;
+        for doc in self.docs_mut() {
+            moved |= doc.follow_moves(moves);
+        }
+        moved
+    }
+
     /// Re-check every open document tab against its file on disk, reloading clean
     /// buffers and flagging conflicts on dirty ones. Returns whether any tab changed.
     pub(crate) fn recheck_disk(&mut self) -> bool {
@@ -3645,6 +3691,64 @@ impl TreePane {
         if let Some(tree) = &mut self.tree {
             tree.renamed(from, to);
         }
+    }
+
+    /// Catch up with changes made on disk outside the editor: carry the open
+    /// folders, the active row and a name being typed across each move, then re-read
+    /// the rows. Rows that come back the same keep their highlights. Otherwise the
+    /// active row is found again, the hover is dropped for the pointer to find, and a
+    /// name whose row is gone (its entry deleted, or moved into a closed folder) is
+    /// dropped too. Returns whether the rows changed, which they do whenever an open
+    /// folder moved.
+    pub(crate) fn catch_up(&mut self, moves: &[Moved], listing: bool) -> bool {
+        let Some(tree) = &mut self.tree else {
+            return false;
+        };
+        if moves.is_empty() && !listing {
+            return false;
+        }
+        // While a name is typed its row is the active one, and it is found again
+        // through the edit; otherwise the active row is followed by its path.
+        let mut selected = self
+            .selected
+            .filter(|_| self.naming.is_none())
+            .and_then(|i| tree.rows().get(i))
+            .map(|row| row.path.clone());
+        for Moved { from, to } in moves {
+            tree.follow(from, to);
+            if let Some(path) = &mut selected
+                && let Some(moved) = tree::renamed_path(path, from, to)
+            {
+                *path = moved;
+            }
+            if let Some(naming) = &mut self.naming {
+                naming.edit.follow(from, to);
+                if let Some(path) = &mut naming.return_to
+                    && let Some(moved) = tree::renamed_path(path, from, to)
+                {
+                    *path = moved;
+                }
+            }
+        }
+        if !tree.rebuild() {
+            return false;
+        }
+        if self.naming.as_ref().is_some_and(|n| n.row(tree).is_none()) {
+            if self
+                .naming
+                .as_ref()
+                .is_some_and(|n| n.edit.pending().is_some())
+            {
+                tree.set_pending(None);
+            }
+            self.naming = None;
+        }
+        self.selected = match &self.naming {
+            Some(naming) => naming.row(tree),
+            None => selected.and_then(|path| tree.index_of(&path)),
+        };
+        self.hovered = None;
+        true
     }
 
     /// Show or take away the row a new entry is named in.
@@ -6797,5 +6901,262 @@ ran the numbers
         a.request_snap();
         assert!(!a.in_flight());
         assert!(a.retry_at().is_none());
+    }
+
+    /// A scratch vault for the outside-change tests, removed when the test ends.
+    struct OutsideDir(PathBuf);
+
+    impl OutsideDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "bnknotes-pane-outside-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for OutsideDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn moved(from: &Path, to: &Path) -> Moved {
+        Moved {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn a_note_moved_outside_the_editor_takes_its_tab_and_edits_along() {
+        let v = OutsideDir::new("follow");
+        std::fs::create_dir_all(v.0.join("inbox")).unwrap();
+        std::fs::create_dir_all(v.0.join("archive")).unwrap();
+        let (a, other) = (v.0.join("inbox/a.md"), v.0.join("inbox/other.md"));
+        std::fs::write(&a, "note\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        let mut group = PaneGroup::empty();
+        group.open_or_focus(&other).unwrap();
+        group.open_or_focus(&a).unwrap();
+        group.active_doc_mut().text.insert_str("edit ");
+
+        let to = v.0.join("archive/a.md");
+        std::fs::rename(&a, &to).unwrap();
+        assert!(group.follow_moves(&[moved(&a, &to)]));
+        let paths: Vec<PathBuf> = group.paths().map(Path::to_path_buf).collect();
+        assert_eq!(
+            paths,
+            [other.clone(), to.clone()],
+            "only the moved note follows"
+        );
+        // The file is where the tab now says, so the check against disk that follows
+        // every drain finds nothing to reload or flag.
+        assert!(!group.recheck_disk());
+        assert!(group.docs().all(|d| d.conflict.is_none()));
+
+        // A folder moved with the note inside takes the tab along too.
+        let done = v.0.join("done");
+        std::fs::rename(v.0.join("archive"), &done).unwrap();
+        assert!(group.follow_moves(&[moved(&v.0.join("archive"), &done)]));
+        assert_eq!(
+            group.active_doc_mut().path.as_deref(),
+            Some(done.join("a.md").as_path())
+        );
+        assert!(!group.recheck_disk());
+
+        // The unsaved edit goes to the new place and nothing comes back at the old.
+        assert!(matches!(group.active_doc_mut().save(), Ok(Saved::Written)));
+        assert_eq!(
+            std::fs::read_to_string(done.join("a.md")).unwrap(),
+            "edit note\n"
+        );
+        assert!(!a.exists() && !to.exists());
+    }
+
+    #[test]
+    fn a_tab_follows_only_its_own_file() {
+        let v = OutsideDir::new("identity");
+        let (a, b, c) = (v.0.join("a.md"), v.0.join("b.md"), v.0.join("c.md"));
+        std::fs::write(&a, "mine\n").unwrap();
+        let mut ed = EditorPane::open(&a).unwrap();
+
+        // Renamed twice in one burst: the first rename's name is empty again by the
+        // time it is read, and the tab follows both to where the file is.
+        std::fs::rename(&a, &b).unwrap();
+        std::fs::rename(&b, &c).unwrap();
+        assert!(ed.follow_moves(&[moved(&a, &b), moved(&b, &c)]));
+        assert_eq!(ed.path.as_deref(), Some(c.as_path()));
+
+        // The file is deleted and another takes the name it was moved to: the tab
+        // stays put, and the check against disk says the file is gone.
+        std::fs::remove_file(&c).unwrap();
+        std::fs::write(&a, "someone else's\n").unwrap();
+        assert!(!ed.follow_moves(&[moved(&c, &a)]));
+        assert_eq!(ed.path.as_deref(), Some(c.as_path()));
+        assert!(ed.recheck_disk());
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+    }
+
+    #[test]
+    fn a_save_that_renames_the_note_to_a_backup_keeps_the_tab_on_the_note() {
+        // A save that renames the note to note.md~, writes the new contents as
+        // note.md, then deletes the backup, read before the new file is written.
+        let v = OutsideDir::new("backup");
+        let (a, backup) = (v.0.join("a.md"), v.0.join("a.md~"));
+        std::fs::write(&a, "old\n").unwrap();
+        let mut ed = EditorPane::open(&a).unwrap();
+        std::fs::rename(&a, &backup).unwrap();
+        assert!(!ed.follow_moves(&[moved(&a, &backup)]));
+        std::fs::write(&a, "new\n").unwrap();
+        std::fs::remove_file(&backup).unwrap();
+        assert!(ed.recheck_disk());
+        assert_eq!(
+            ed.text.text(),
+            "new\n",
+            "the clean tab reloads the new contents"
+        );
+        assert_eq!(ed.conflict, None);
+
+        // A move that keeps the extension, with the old name taken again by the time
+        // it is read: the tab stays with the name.
+        let kept = v.0.join("kept.md");
+        std::fs::rename(&a, &kept).unwrap();
+        std::fs::write(&a, "newer\n").unwrap();
+        assert!(!ed.follow_moves(&[moved(&a, &kept)]));
+        assert!(ed.recheck_disk());
+        assert_eq!(ed.text.text(), "newer\n");
+        assert_eq!(ed.path.as_deref(), Some(a.as_path()));
+    }
+
+    #[test]
+    fn a_note_flagged_deleted_that_turns_up_moved_clears_the_banner() {
+        // The two halves of a rename can reach the editor in separate drains, the
+        // first raising Deleted before the second says where the file went.
+        let v = OutsideDir::new("late");
+        let (a, b) = (v.0.join("a.md"), v.0.join("b.md"));
+        std::fs::write(&a, "note\n").unwrap();
+        let mut ed = EditorPane::open(&a).unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        assert!(ed.recheck_disk());
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+
+        assert!(ed.follow_moves(&[moved(&a, &b)]));
+        assert_eq!(ed.conflict, None);
+        assert!(
+            !ed.recheck_disk(),
+            "the file at the new path is the one tracked"
+        );
+    }
+
+    #[test]
+    fn the_tree_catches_up_with_changes_made_outside_the_editor() {
+        let v = OutsideDir::new("tree");
+        std::fs::create_dir_all(v.0.join("alpha")).unwrap();
+        std::fs::write(v.0.join("alpha/a.md"), "a\n").unwrap();
+        let expanded = [v.0.join("alpha")].into_iter().collect();
+        let mut pane = TreePane {
+            tree: Some(tree::Tree::new(v.0.clone(), expanded, true)),
+            scroll_y: 0,
+            content_height: 0,
+            scrollbar: Scrollbar::hidden(),
+            hovered: Some(0),
+            selected: None,
+            filter_hovered: false,
+            naming: None,
+            clicks: ClickChain::new(),
+            notice: None,
+        };
+        pane.selected = pane.index_of(&v.0.join("alpha/a.md"));
+
+        // Outside the editor: alpha is renamed and a note appears at the top.
+        let (alpha, gamma) = (v.0.join("alpha"), v.0.join("gamma"));
+        std::fs::rename(&alpha, &gamma).unwrap();
+        std::fs::write(v.0.join("new.md"), "n\n").unwrap();
+        let moves = [Moved {
+            from: alpha.clone(),
+            to: gamma.clone(),
+        }];
+        assert!(pane.catch_up(&moves, true), "an open folder moved");
+        let names: Vec<&str> = pane.rows().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["gamma", "a", "new"],
+            "gamma stays open and new is listed"
+        );
+        assert_eq!(
+            pane.selected,
+            Some(1),
+            "the active note is followed into gamma"
+        );
+        assert_eq!(
+            pane.hovered, None,
+            "the next pointer motion finds the row again"
+        );
+
+        // A new note is being named in gamma, its pending row the active one, when
+        // gamma is renamed again.
+        let edit = tree::EntryEdit::NewNote { dir: gamma.clone() };
+        pane.set_pending(edit.pending());
+        pane.naming = Some(Naming::new(edit, None));
+        pane.selected = pane.naming_row();
+        let delta = v.0.join("delta");
+        std::fs::rename(&gamma, &delta).unwrap();
+        let moves = [Moved {
+            from: gamma.clone(),
+            to: delta.clone(),
+        }];
+        assert!(pane.catch_up(&moves, true));
+        let rows: Vec<(&str, bool)> = pane
+            .rows()
+            .iter()
+            .map(|r| (r.name.as_str(), r.pending))
+            .collect();
+        assert_eq!(
+            rows,
+            [("delta", false), ("", true), ("a", false), ("new", false)]
+        );
+        assert_eq!(
+            pane.selected,
+            Some(1),
+            "the pending row is still the active one"
+        );
+        assert_eq!(
+            pane.naming.as_ref().map(|n| &n.edit),
+            Some(&tree::EntryEdit::NewNote { dir: delta.clone() }),
+            "the name being typed still makes its note in the moved folder"
+        );
+
+        // The folder is deleted outside the editor while the name is typed: the
+        // field has no row left to sit in, so it closes.
+        std::fs::remove_dir_all(&delta).unwrap();
+        assert!(pane.catch_up(&[], true));
+        assert!(pane.naming.is_none(), "a name with no row is dropped");
+        assert!(
+            !pane.rows().iter().any(|r| r.pending),
+            "and its pending row"
+        );
+        let names: Vec<&str> = pane.rows().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["new"]);
+
+        // A save of new.md comes back as a move from its hidden temp name and a
+        // listing change. The rows are the same, so the highlights stay.
+        pane.selected = Some(0);
+        pane.hovered = Some(0);
+        let tmp = v.0.join(".new.md.tmp.1");
+        std::fs::write(&tmp, "saved\n").unwrap();
+        std::fs::rename(&tmp, v.0.join("new.md")).unwrap();
+        let moves = [Moved {
+            from: tmp,
+            to: v.0.join("new.md"),
+        }];
+        assert!(!pane.catch_up(&moves, true), "the rows did not change");
+        assert_eq!((pane.selected, pane.hovered), (Some(0), Some(0)));
+
+        // Nothing moved and no listing changed: nothing to re-read.
+        assert!(!pane.catch_up(&[], false));
     }
 }

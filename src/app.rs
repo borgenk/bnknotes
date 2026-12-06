@@ -1186,6 +1186,8 @@ impl State {
             panes.tree_visible,
             panes.second_open,
         );
+        let mut watcher = FileWatcher::new();
+        watcher.set_vault(tree.root());
 
         Ok(Self {
             conn,
@@ -1270,7 +1272,7 @@ impl State {
             dirty: true,
             frame_callback: 0,
             stats: std::env::var_os("BNKNOTES_STATS").is_some(),
-            watcher: FileWatcher::new(),
+            watcher,
         })
     }
 
@@ -1660,6 +1662,7 @@ impl State {
             // knows its scale, so the new tabs take it now.
             self.editors[g].set_scale(scale, body_size);
         }
+        self.watcher.set_vault(Some(&root));
         self.tree.tree = Some(tree::Tree::new(
             root,
             layout.expanded.iter().cloned().collect(),
@@ -2541,23 +2544,43 @@ impl State {
         Ok(())
     }
 
-    /// Drain the file watcher and, when something changed on disk, re-check every
-    /// open tab: silently reload the clean ones, flag a conflict on the edited
-    /// ones, and repaint.
+    /// Drain the file watcher and catch up with what changed on disk outside the
+    /// editor: tabs and open folders follow what was renamed or moved, the tree
+    /// re-reads, and every open tab is re-checked, the clean ones reloading silently
+    /// and the edited ones raising a conflict.
     fn handle_watch_events(&mut self) {
-        if !self.watcher.drain() {
+        let changes = self.watcher.drain();
+        if !changes.any {
             return;
         }
-        // A watch the kernel dropped (a directory removed then recreated) re-arms
-        // on the next reconcile.
+        let mut followed = false;
+        for group in &mut self.editors {
+            followed |= group.follow_moves(&changes.moves);
+        }
+        let hovering = self.tree.hovered.is_some();
+        let rows_changed = self.tree.catch_up(&changes.moves, changes.listing);
+        if rows_changed && hovering {
+            // The rows shifted under a pointer resting on the tree.
+            self.update_tree_hover();
+            self.update_cursor_shape();
+        }
+        // Tabs that moved, and a watch the kernel dropped (a folder removed then
+        // made again), re-arm on the next reconcile.
         self.sync_watches();
-        let mut changed = false;
+        let mut changed = followed;
         for group in &mut self.editors {
             changed |= group.recheck_disk();
         }
         if changed {
-            self.dirty = true;
             self.refresh_title();
+        }
+        // The session holds the tabs' paths and the open folders, and an open folder
+        // that moved changes the rows.
+        if followed || rows_changed {
+            self.save_session();
+        }
+        if changed || rows_changed {
+            self.dirty = true;
         }
     }
 

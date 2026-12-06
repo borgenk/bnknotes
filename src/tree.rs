@@ -175,18 +175,32 @@ impl Tree {
     /// Follow a rename on disk: a renamed open folder stays open, and so do the open
     /// folders inside it. Then re-read.
     pub fn renamed(&mut self, from: &Path, to: &Path) {
-        for set in [&mut self.expanded, &mut self.made] {
-            *set = std::mem::take(set)
-                .into_iter()
-                .map(|p| renamed_path(&p, from, to).unwrap_or(p))
-                .collect();
-        }
+        self.follow(from, to);
         self.rebuild();
     }
 
-    /// Re-read the open folders from disk and re-flatten, picking up files that
-    /// appeared or vanished since the last build.
-    fn rebuild(&mut self) {
+    /// Carry what the tree remembers by path across a rename on disk (the open
+    /// folders, the folders made through it, the folder a new entry is being named
+    /// in) without re-reading, so a batch of renames re-reads once.
+    pub fn follow(&mut self, from: &Path, to: &Path) {
+        for set in [&mut self.expanded, &mut self.made] {
+            if set.iter().any(|p| p.starts_with(from)) {
+                *set = std::mem::take(set)
+                    .into_iter()
+                    .map(|p| renamed_path(&p, from, to).unwrap_or(p))
+                    .collect();
+            }
+        }
+        if let Some(p) = &mut self.pending
+            && let Some(dir) = renamed_path(&p.dir, from, to)
+        {
+            p.dir = dir;
+        }
+    }
+
+    /// Re-read the open folders from disk and re-flatten, picking up entries that
+    /// appeared or vanished since the last build. Returns whether the rows changed.
+    pub fn rebuild(&mut self) -> bool {
         let view = View {
             expanded: &self.expanded,
             show_empty_dirs: self.show_empty_dirs,
@@ -196,7 +210,9 @@ impl Tree {
         let mut rows = Vec::new();
         // The root itself is not a row (it is the pane); its children are depth 0.
         walk(&self.root, 0, &view, &mut rows);
+        let changed = rows != self.rows;
         self.rows = rows;
+        changed
     }
 }
 
@@ -299,7 +315,7 @@ fn read_dir_sorted(dir: &Path) -> Vec<(PathBuf, String, bool)> {
 
 /// Whether the tree lists this file: a Markdown document, matched on the .md
 /// extension case-insensitively.
-fn is_markdown(path: &Path) -> bool {
+pub(crate) fn is_markdown(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("md"))
@@ -350,6 +366,17 @@ impl EntryEdit {
                 is_dir: true,
             }),
             EntryEdit::Rename { .. } => None,
+        }
+    }
+
+    /// Follow a rename on disk, so the edit still names the folder it makes an
+    /// entry in, or the entry it renames.
+    pub fn follow(&mut self, from: &Path, to: &Path) {
+        let (EntryEdit::NewNote { dir: path }
+        | EntryEdit::NewFolder { dir: path }
+        | EntryEdit::Rename { path, .. }) = self;
+        if let Some(moved) = renamed_path(path, from, to) {
+            *path = moved;
         }
     }
 

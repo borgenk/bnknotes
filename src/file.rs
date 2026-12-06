@@ -94,6 +94,13 @@ impl DiskSnapshot {
             mtime_nsec: m.mtime_nsec(),
         })
     }
+
+    /// Whether both snapshots are of one file (same device and inode), whatever
+    /// its contents did in between. A rename keeps a file's inode; an atomic
+    /// replace gives the name a new one.
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
 }
 
 /// Decode a file's raw bytes into buffer text plus the [`FileFormat`] needed to

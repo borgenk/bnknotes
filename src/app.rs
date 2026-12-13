@@ -20,6 +20,7 @@ use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
 use crate::config::{self, CaretConfig, IconKeys, Vault, VaultKind, vault_name};
 use crate::icon::ChipPx;
+use crate::index::{Caps, Cut, Index, Progress};
 use crate::lane::state::{Baked, Request as StateRequest, SessionDesk};
 use crate::lane::{self, Lanes, Pass};
 use crate::menu::{Menu, MenuAction, MenuItem};
@@ -56,7 +57,6 @@ use crate::store;
 use crate::text::TextBuffer;
 use crate::theme::{BACKGROUND, CARET_WIDTH, FONT_SIZE, RAIL_RADIUS};
 use crate::tree;
-use crate::watch::FileWatcher;
 
 /// Upper bound on either surface dimension, applied to a compositor-supplied
 /// configure size. Far beyond any real display (8K is 7680 wide), it just keeps a
@@ -628,6 +628,8 @@ struct State {
     bake_refused: bool,
     /// Chip bakes sent and not yet answered, at most MAX_BAKES.
     bakes: usize,
+    /// What the vault answers of the current pass came to.
+    vault_pass: VaultPass,
     /// Whether the context menu offers AI transforms over a selection (config `ai`).
     ai_enabled: bool,
     /// The command-line backend the AI actions run through (config `ai provider`).
@@ -786,10 +788,40 @@ struct State {
     /// prints its render time and the glyph-cache hit rate to stderr. Plain
     /// instrumentation so an optimization can be measured rather than guessed at.
     stats: bool,
-    /// Watches the directories of open files, so a change made outside the editor
-    /// is noticed while the window sits idle. Polled alongside the compositor
-    /// socket; a wake re-checks the open files against disk.
-    watcher: FileWatcher,
+}
+
+/// What the vault answers of one pass of the loop came to, acted on once the pass
+/// has taken them all.
+#[derive(Default)]
+struct VaultPass {
+    /// The index changed, so the tree re-flattens.
+    stale: bool,
+    /// Moves made outside the editor, for the tree to carry its open folders
+    /// across. Cleared after each pass and kept for the next.
+    moves: Vec<lane::vault::Moved>,
+    /// A tab followed a move.
+    followed: bool,
+    /// A tab reloaded or raised a conflict.
+    changed: bool,
+    /// The tree's footer status line changed.
+    status: bool,
+}
+
+/// Say on stderr where the vault at root stopped short, once per walk that does.
+fn report_cut(root: &Path, folders: usize, notes: usize, cut: Option<Cut>) {
+    let root = root.display();
+    match cut {
+        Some(Cut::Watches) => eprintln!(
+            "bnknotes: inotify watch limit reached, {folders} folders of {root} are watched and the rest are not"
+        ),
+        Some(Cut::Folders) => eprintln!(
+            "bnknotes: {root} has more folders than the index takes, {folders} of them are listed"
+        ),
+        Some(Cut::Notes) => eprintln!(
+            "bnknotes: {root} has more notes than the index takes, {notes} of them are listed"
+        ),
+        None => {}
+    }
 }
 
 /// Carry one column's scrollbar forward a frame. A column whose content fits has
@@ -1073,7 +1105,7 @@ impl State {
         // the defaults. Every font size the styles use is opened here.
         let config_dir = config::config_dir();
         let (config, session) = lane::state::startup(config_dir.as_deref());
-        let lanes = Lanes::start(config_dir)?;
+        let mut lanes = Lanes::start(config_dir)?;
         // The window opens at scale 1.0 (the compositor reports the real scale
         // after the first configure), so the body size starts at the logical
         // FONT_SIZE unless BNKNOTES_FONT_SIZE pins it.
@@ -1136,7 +1168,11 @@ impl State {
         let model = layout.map(|layout| {
             let show_empty_dirs = session.vaults.show_empty_dirs(&layout.root);
             let expanded: BTreeSet<PathBuf> = layout.expanded.into_iter().collect();
-            tree::Tree::new(layout.root, expanded, show_empty_dirs)
+            tree::Tree::new(
+                Index::new(layout.root, Caps::VAULT),
+                expanded,
+                show_empty_dirs,
+            )
         });
         let tree = TreePane {
             tree: model,
@@ -1165,8 +1201,12 @@ impl State {
             panes.tree_visible,
             panes.second_open,
         );
-        let mut watcher = FileWatcher::new();
-        watcher.set_vault(tree.root());
+        // The vault lane walks and watches the vault while the window comes up.
+        if let Some(model) = &tree.tree {
+            lanes
+                .vault()
+                .open(model.root(), model.expanded_dirs(), Instant::now());
+        }
 
         Ok(Self {
             conn,
@@ -1190,6 +1230,7 @@ impl State {
             state_op: 0,
             bake_refused: false,
             bakes: 0,
+            vault_pass: VaultPass::default(),
             ai_enabled: config.ai.enabled,
             ai_provider: config.ai.provider,
             palette: None,
@@ -1256,7 +1297,6 @@ impl State {
             dirty: true,
             frame_callback: 0,
             stats: std::env::var_os("BNKNOTES_STATS").is_some(),
-            watcher,
         })
     }
 
@@ -1678,9 +1718,11 @@ impl State {
             // knows its scale, so the new tabs take it now.
             self.editors[g].set_scale(scale, body_size);
         }
-        self.watcher.set_vault(Some(&root));
+        self.lanes
+            .vault()
+            .open(&root, layout.expanded.clone(), Instant::now());
         self.tree.tree = Some(tree::Tree::new(
-            root,
+            Index::new(root, Caps::VAULT),
             layout.expanded.iter().cloned().collect(),
             show_empty_dirs,
         ));
@@ -2467,13 +2509,110 @@ impl State {
         while let Some(answer) = self.lanes.next_answer(&mut pass) {
             match answer {
                 lane::Answer::State(answer) => self.apply_state(answer),
+                lane::Answer::Vault(event) => self.apply_vault(event),
             }
         }
+        self.finish_vault_pass();
         if self.bake_refused {
             self.bake_refused = false;
             self.dirty = true;
         }
         self.send_session();
+    }
+
+    /// Take one vault answer: listings merge into the index, tabs follow what moved
+    /// outside the editor, and the open files in a touched folder check the disk.
+    /// The tree re-flattens once the pass has taken every answer.
+    fn apply_vault(&mut self, event: lane::vault::Event) {
+        use lane::vault::Event;
+        let status = self.tree.status();
+        let pass = &mut self.vault_pass;
+        if let Some(tree) = &mut self.tree.tree {
+            let before = tree.index().progress();
+            pass.stale |= tree.index_mut().apply(&event);
+            if let Event::Walked {
+                folders,
+                notes,
+                cut,
+                ..
+            } = event
+                && before != (Progress::Complete { cut })
+            {
+                report_cut(tree.root(), folders, notes, cut);
+            }
+        }
+        // The footer's status line comes and goes without a row changing.
+        pass.status |= self.tree.status() != status;
+        match event {
+            Event::Moves(moves) => {
+                for group in &mut self.editors {
+                    pass.followed |= group.follow_moves(&moves);
+                }
+                pass.moves.extend(moves);
+            }
+            Event::Touched(dirs) => {
+                for group in &mut self.editors {
+                    pass.changed |= group.recheck_disk_in(&dirs);
+                }
+            }
+            Event::TouchedAll => {
+                for group in &mut self.editors {
+                    pass.changed |= group.recheck_disk();
+                }
+            }
+            Event::Folders(_) | Event::Gone(_) | Event::Walked { .. } | Event::Abandoned => {}
+        }
+    }
+
+    /// Act on the vault answers this pass took: re-flatten the tree once, watch the
+    /// folders of tabs that moved, and save the session when tabs or open folders
+    /// moved.
+    fn finish_vault_pass(&mut self) {
+        let pass = &mut self.vault_pass;
+        let (stale, followed, changed, status) = (
+            std::mem::take(&mut pass.stale),
+            std::mem::take(&mut pass.followed),
+            std::mem::take(&mut pass.changed),
+            std::mem::take(&mut pass.status),
+        );
+        let mut moves = std::mem::take(&mut pass.moves);
+        let mut rows_changed = false;
+        if stale {
+            let hovering = self.tree.hovered.is_some();
+            rows_changed = self.tree.apply(&moves);
+            if rows_changed && hovering {
+                // The rows shifted under a pointer resting on the tree.
+                self.update_tree_hover();
+                self.update_cursor_shape();
+            }
+        }
+        if followed {
+            // Tabs that moved watch their new folders.
+            self.sync_watches();
+        }
+        if followed || changed {
+            self.refresh_title();
+        }
+        // The session holds the tabs' paths and the open folders.
+        if followed || !moves.is_empty() {
+            self.save_session();
+        }
+        if followed || changed || rows_changed || status {
+            self.dirty = true;
+        }
+        moves.clear();
+        self.vault_pass.moves = moves;
+    }
+
+    /// Ask the vault lane to read a folder just opened in the tree next, when the
+    /// index does not hold it yet.
+    fn read_opened(&mut self, path: &Path) {
+        let Some(tree) = &self.tree.tree else {
+            return;
+        };
+        if tree.is_expanded(path) && tree.index().listing(path).is_none() {
+            self.lanes.vault().prioritize(path);
+        }
     }
 
     fn apply_state(&mut self, answer: lane::state::Answer) {
@@ -2601,6 +2740,7 @@ impl State {
             let now = Instant::now();
             self.poll_autosave(now);
             self.fire_autosave(now);
+            self.lanes.vault().check_held(now);
             // Pace to the compositor's clock: only draw when no frame callback is
             // outstanding, so a burst of edits or held keys between refreshes
             // collapses into a single repaint instead of racing both buffers.
@@ -2611,7 +2751,7 @@ impl State {
                 return Ok(());
             }
             // Keep the file watches aligned with the open tabs (cheap when
-            // unchanged), then wait on the compositor socket and the watcher fd.
+            // unchanged), then wait on the compositor socket and the lanes' wake.
             self.sync_watches();
             self.conn.flush()?;
             let timeout = self.next_wake();
@@ -2622,14 +2762,10 @@ impl State {
     /// Align the set of watched directories with the open tabs. The steady state
     /// (no tab opened or closed since last time) allocates nothing.
     fn sync_watches(&mut self) {
-        if self
-            .watcher
-            .watches_exactly(self.editors.iter().flat_map(PaneGroup::paths))
-        {
-            return;
-        }
-        self.watcher
-            .sync(self.editors.iter().flat_map(PaneGroup::paths));
+        let editors = &self.editors;
+        self.lanes
+            .vault()
+            .watch_files(|| editors.iter().flat_map(PaneGroup::paths));
     }
 
     /// Wait for the compositor socket or the file watcher to become ready, up to
@@ -2647,7 +2783,6 @@ impl State {
             self.poll.add(conn_fd)
         };
         let wake = self.poll.add(self.lanes.wake().fd());
-        let watch = self.watcher.fd().map(|fd| self.poll.add(fd));
         self.poll.wait(timeout)?;
         if self.poll.writable(socket) {
             self.conn.flush()?;
@@ -2658,9 +2793,6 @@ impl State {
         if self.poll.readable(wake) {
             self.drain_lanes();
             self.poll_ai();
-        }
-        if watch.is_some_and(|slot| self.poll.readable(slot)) {
-            self.handle_watch_events();
         }
         Ok(())
     }
@@ -2673,46 +2805,6 @@ impl State {
             return Err(Error::msg("compositor closed the connection"));
         }
         Ok(())
-    }
-
-    /// Drain the file watcher and catch up with what changed on disk outside the
-    /// editor: tabs and open folders follow what was renamed or moved, the tree
-    /// re-reads, and every open tab is re-checked, the clean ones reloading silently
-    /// and the edited ones raising a conflict.
-    fn handle_watch_events(&mut self) {
-        let changes = self.watcher.drain();
-        if !changes.any {
-            return;
-        }
-        let mut followed = false;
-        for group in &mut self.editors {
-            followed |= group.follow_moves(&changes.moves);
-        }
-        let hovering = self.tree.hovered.is_some();
-        let rows_changed = self.tree.catch_up(&changes.moves, changes.listing);
-        if rows_changed && hovering {
-            // The rows shifted under a pointer resting on the tree.
-            self.update_tree_hover();
-            self.update_cursor_shape();
-        }
-        // Tabs that moved, and a watch the kernel dropped (a folder removed then
-        // made again), re-arm on the next reconcile.
-        self.sync_watches();
-        let mut changed = followed;
-        for group in &mut self.editors {
-            changed |= group.recheck_disk();
-        }
-        if changed {
-            self.refresh_title();
-        }
-        // The session holds the tabs' paths and the open folders, and an open folder
-        // that moved changes the rows.
-        if followed || rows_changed {
-            self.save_session();
-        }
-        if changed || rows_changed {
-            self.dirty = true;
-        }
     }
 
     /// Compose the whole window's display list: the vault rail, the file tree, then
@@ -3711,6 +3803,7 @@ impl State {
             scrollbar,
             autosave,
             slot,
+            self.lanes.vault_check_at().map(until),
         ]
         .into_iter()
         .flatten()

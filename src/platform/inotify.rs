@@ -149,7 +149,7 @@ impl Inotify {
 /// Walk one read's worth of packed inotify_event records. Each record is a fixed
 /// 16-byte header (wd, mask, cookie, name length) followed by the NUL-padded
 /// name; the next record begins right after it.
-fn parse_events<F: FnMut(Event<'_>)>(bytes: &[u8], f: &mut F) {
+pub fn parse_events<F: FnMut(Event<'_>)>(bytes: &[u8], f: &mut F) {
     const HEADER: usize = 16;
     let mut i = 0;
     while i + HEADER <= bytes.len() {

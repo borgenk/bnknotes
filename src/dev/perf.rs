@@ -24,8 +24,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dev::alloc;
@@ -33,6 +34,7 @@ use crate::dev::corpus;
 use crate::dev::sys;
 use crate::find::FindState;
 use crate::fold::FoldMap;
+use crate::index::{Caps, Index, Listing};
 use crate::layout::{ImageUi, Layout, LayoutCtx, LineIndex};
 use crate::markdown;
 use crate::paint::{CaretPaint, PaintParams, build_display_list};
@@ -364,6 +366,53 @@ fn measure() -> Result<Vec<Sample>> {
         taken
     }));
 
+    // Merging one vault's listings into a fresh index, as a first walk does: 1,024
+    // folders eight to a level with 8,192 notes, in four batches. The listings are
+    // built once and a merge only borrows them.
+    let shape = vault_shape(Path::new("/home/user/notes"), 1_024, 8_192, 12);
+    out.push(sample("index_merge", 50, || {
+        indexed(Path::new("/home/user/notes"), &shape).folders()
+    }));
+
+    // The same merge, then an outside delete and a sync tool's renames: a Gone for
+    // the 952 folders three and four levels down, deepest first, and 1,000 note
+    // renames.
+    let deepest: Vec<Arc<Path>> = shape
+        .iter()
+        .rev()
+        .filter(|(dir, _)| dir.components().count() >= 7)
+        .map(|(dir, _)| dir.clone())
+        .collect();
+    let gone = crate::lane::vault::Event::Gone(deepest);
+    let renames = crate::lane::vault::Event::Moves(
+        (0..1_000)
+            .map(|j| crate::lane::vault::Moved {
+                from: PathBuf::from(format!("/home/user/notes/{j:09}.md")),
+                to: PathBuf::from(format!("/home/user/notes/r{j:08}.md")),
+            })
+            .collect(),
+    );
+    out.push(sample("index_churn", 50, || {
+        let mut index = indexed(Path::new("/home/user/notes"), &shape);
+        index.apply(&gone);
+        index.apply(&renames);
+        index.folders()
+    }));
+
+    // Flattening the tree's rows from that index with the root and its folders
+    // open, the cost of every rebuild the vault's answers or a toggle cause.
+    let open = shape
+        .iter()
+        .filter(|(dir, _)| dir.components().count() <= 5)
+        .map(|(dir, _)| dir.to_path_buf())
+        .collect();
+    let mut tree =
+        crate::tree::Tree::new(indexed(Path::new("/home/user/notes"), &shape), open, false);
+    out.push(sample("tree_rebuild_from_index", 200, || {
+        tree.rebuild();
+        tree.rows().len()
+    }));
+
     // Image resampling: the area/bilinear pass that scales a source bitmap to a
     // display size. It is cached per (source, size), so it runs off the frame path;
     // this guards the resampler itself (now used for color-emoji glyph strikes).
@@ -408,6 +457,44 @@ fn measure() -> Result<Vec<Sample>> {
     }));
 
     Ok(out)
+}
+
+/// The listings of a vault at root with folders folders eight to a level and notes
+/// notes dealt round-robin over them, as the generated vault lays them out, each
+/// note's name name_len bytes long.
+fn vault_shape(
+    root: &Path,
+    folders: usize,
+    notes: usize,
+    name_len: usize,
+) -> Vec<(Arc<Path>, Arc<Listing>)> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(1 + folders);
+    let mut items: Vec<Vec<(String, bool)>> = vec![Vec::new(); 1 + folders];
+    dirs.push(root.to_path_buf());
+    for i in 1..=folders {
+        let parent = (i - 1) / 8;
+        let name = format!("f{i}");
+        dirs.push(dirs[parent].join(&name));
+        items[parent].push((name, true));
+    }
+    for j in 0..notes {
+        let name = format!("{j:0width$}.md", width = name_len.saturating_sub(3));
+        items[j % dirs.len()].push((name, false));
+    }
+    dirs.into_iter()
+        .zip(items)
+        .map(|(dir, items)| (Arc::from(dir), Arc::new(Listing::new(items))))
+        .collect()
+}
+
+/// A fresh index of the vault at root with every listing of shape merged.
+fn indexed(root: &Path, shape: &[(Arc<Path>, Arc<Listing>)]) -> Index {
+    let mut index = Index::new(root.to_path_buf(), Caps::VAULT);
+    for (dir, listing) in shape {
+        index.merge(dir.clone(), listing.clone(), 1);
+    }
+    index.walked(1, None);
+    index
 }
 
 /// Paint parameters for a frame at `scroll_y` with an optional `selection`.
@@ -1356,6 +1443,21 @@ pub fn run_mem_report(args: &[String]) -> Result<()> {
         "\n  {} on disk, {lines} lines\n  find worst case: every byte a match = {} of (start,end) pairs, UNBOUNDED",
         human_bytes(file_bytes as u64),
         human_bytes(find_worst as u64),
+    );
+
+    // The vault index at its caps, with names of 30 bytes, built in memory.
+    let caps = Caps::VAULT;
+    let root = Path::new("/home/user/notes");
+    let index = indexed(root, &vault_shape(root, caps.folders - 1, caps.notes, 30));
+    println!();
+    report_mem(
+        "vault index",
+        index.bytes() as u64,
+        &format!(
+            "{} folders, {} notes of 30-byte names, at the caps",
+            index.folders(),
+            index.notes()
+        ),
     );
     Ok(())
 }

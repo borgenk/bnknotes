@@ -8,6 +8,8 @@ use crate::file::{self, FileFormat};
 use crate::find::FindState;
 use crate::fold::{self, FoldMap, Folds};
 use crate::frontmatter;
+use crate::index::{Caps, Cut, Progress};
+use crate::lane::vault::Moved;
 use crate::layout::{
     Adjust, ImageUi, Layout, LayoutCtx, LineIndex, NO_REVEAL, RevealAdjust, VisualLine,
 };
@@ -24,7 +26,6 @@ use crate::store;
 use crate::text::{DragGrain, TextBuffer};
 use crate::theme::{DIFF_MARGIN, FONT_SIZE, MARGIN, RAIL_W};
 use crate::tree;
-use crate::watch::Moved;
 
 /// Largest file the editor will open, as a guard against mapping a huge file into
 /// memory on startup. Generous for a text editor; a bigger file is a clean error,
@@ -3451,6 +3452,22 @@ impl PaneGroup {
         changed
     }
 
+    /// Re-check against disk the documents whose file sits directly in one of dirs.
+    pub(crate) fn recheck_disk_in(&mut self, dirs: &[PathBuf]) -> bool {
+        let mut changed = false;
+        for doc in self.docs_mut() {
+            let touched = doc
+                .path
+                .as_deref()
+                .map(crate::lane::vault::file_dir)
+                .is_some_and(|dir| dirs.iter().any(|d| d == dir));
+            if touched {
+                changed |= doc.recheck_disk();
+            }
+        }
+        changed
+    }
+
     /// Switch the active tab. Out-of-range indices are ignored.
     pub(crate) fn activate(&mut self, i: usize) {
         if i < self.tabs.len() {
@@ -3623,6 +3640,14 @@ impl DerefMut for PaneGroup {
     }
 }
 
+/// The footer's line for a vault past one of the index's caps.
+const FOLDERS_CUT: &str = "Showing the first 20,000 folders";
+const NOTES_CUT: &str = "Showing the first 500,000 notes";
+const _: () = assert!(
+    Caps::VAULT.folders == 20_000 && Caps::VAULT.notes == 500_000,
+    "the footer's lines name the index's caps"
+);
+
 /// The file-tree sidebar: the directory model plus its own scroll and the row
 /// the pointer last hovered (for highlight). Rows come from [`tree::Tree`].
 pub(crate) struct TreePane {
@@ -3658,6 +3683,19 @@ impl TreePane {
         self.tree.as_ref().map(tree::Tree::root)
     }
 
+    /// What the footer says about the index above its toggle: that the vault is
+    /// still being read, or which cap stopped it.
+    pub(crate) fn status(&self) -> Option<&'static str> {
+        let index = self.tree.as_ref()?.index();
+        match index.cut() {
+            Some(Cut::Folders) => Some(FOLDERS_CUT),
+            Some(Cut::Notes) => Some(NOTES_CUT),
+            Some(Cut::Watches) | None => {
+                (index.progress() == Progress::Walking).then_some("Reading the vault")
+            }
+        }
+    }
+
     /// The visible rows, none when no vault is open.
     pub(crate) fn rows(&self) -> &[tree::Row] {
         self.tree.as_ref().map_or(&[], tree::Tree::rows)
@@ -3691,27 +3729,47 @@ impl TreePane {
         }
     }
 
-    /// Follow a rename on disk, as tree::Tree::renamed does.
-    pub(crate) fn renamed(&mut self, from: &Path, to: &Path) {
+    /// Follow a rename made through the editor, as tree::Tree::renamed does.
+    pub(crate) fn renamed(&mut self, from: &Path, to: &Path, is_dir: bool) {
         if let Some(tree) = &mut self.tree {
-            tree.renamed(from, to);
+            tree.renamed(from, to, is_dir);
         }
     }
 
-    /// Catch up with changes made on disk outside the editor: carry the open
-    /// folders, the active row and a name being typed across each move, then re-read
-    /// the rows. Rows that come back the same keep their highlights. Otherwise the
-    /// active row is found again, the hover is dropped for the pointer to find, and a
-    /// name whose row is gone (its entry deleted, or moved into a closed folder) is
-    /// dropped too. Returns whether the rows changed, which they do whenever an open
-    /// folder moved.
-    pub(crate) fn catch_up(&mut self, moves: &[Moved], listing: bool) -> bool {
+    /// List an entry the editor just made, as tree::Tree::made does.
+    pub(crate) fn made(&mut self, path: &Path, is_dir: bool) {
+        if let Some(tree) = &mut self.tree {
+            tree.made(path, is_dir);
+        }
+    }
+
+    /// Whether the index lists path as a folder.
+    pub(crate) fn is_folder(&self, path: &Path) -> bool {
+        let (Some(tree), Some(dir), Some(name)) = (
+            &self.tree,
+            path.parent(),
+            path.file_name().and_then(|n| n.to_str()),
+        ) else {
+            return false;
+        };
+        tree.index().listing(dir).is_some_and(|l| l.has(name, true))
+    }
+
+    /// Whether the index already lists what edit would make under name, as
+    /// tree::Tree::taken says.
+    pub(crate) fn taken(&self, edit: &tree::EntryEdit, name: &str) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|tree| tree.taken(edit, name))
+    }
+
+    /// Catch up with what the vault lane sent since the last pass: carry the open
+    /// folders, the active row and a name being typed across each outside move,
+    /// then re-flatten the rows. Returns whether the rows changed.
+    pub(crate) fn apply(&mut self, moves: &[Moved]) -> bool {
         let Some(tree) = &mut self.tree else {
             return false;
         };
-        if moves.is_empty() && !listing {
-            return false;
-        }
         // While a name is typed its row is the active one, and it is found again
         // through the edit; otherwise the active row is followed by its path.
         let mut selected = self
@@ -3879,6 +3937,7 @@ fn smart_home_target(line: &str, start: usize, end: usize, cursor: usize) -> usi
 #[cfg(test)]
 mod tests {
     use crate::pane::*;
+    use std::sync::Arc;
 
     #[test]
     fn reveal_follows_the_selection_through_a_drag() {
@@ -7057,6 +7116,21 @@ ran the numbers
         );
     }
 
+    /// Hand the pane what the vault lane sends after a change outside the editor:
+    /// the moves, then the folders it read again, then the pass's apply.
+    fn catch_up(pane: &mut TreePane, moves: &[Moved], reread: &[&Path]) -> bool {
+        let tree = pane.tree.as_mut().expect("a tree");
+        for Moved { from, to } in moves {
+            tree.index_mut().moved(from, to);
+        }
+        for dir in reread {
+            let listing = crate::lane::vault::read_listing(dir, Caps::VAULT).expect("list");
+            tree.index_mut()
+                .merge(Arc::from(*dir), Arc::new(listing), 1);
+        }
+        pane.apply(moves)
+    }
+
     #[test]
     fn the_tree_catches_up_with_changes_made_outside_the_editor() {
         let v = OutsideDir::new("tree");
@@ -7064,7 +7138,7 @@ ran the numbers
         std::fs::write(v.0.join("alpha/a.md"), "a\n").unwrap();
         let expanded = [v.0.join("alpha")].into_iter().collect();
         let mut pane = TreePane {
-            tree: Some(tree::Tree::new(v.0.clone(), expanded, true)),
+            tree: Some(tree::Tree::new(crate::index::read(&v.0), expanded, true)),
             scroll_y: 0,
             content_height: 0,
             scrollbar: Scrollbar::hidden(),
@@ -7077,7 +7151,8 @@ ran the numbers
         };
         pane.selected = pane.index_of(&v.0.join("alpha/a.md"));
 
-        // Outside the editor: alpha is renamed and a note appears at the top.
+        // Outside the editor: alpha is renamed and a note appears at the top. The
+        // rename carries alpha's listing without a read; only the root is re-read.
         let (alpha, gamma) = (v.0.join("alpha"), v.0.join("gamma"));
         std::fs::rename(&alpha, &gamma).unwrap();
         std::fs::write(v.0.join("new.md"), "n\n").unwrap();
@@ -7085,7 +7160,7 @@ ran the numbers
             from: alpha.clone(),
             to: gamma.clone(),
         }];
-        assert!(pane.catch_up(&moves, true), "an open folder moved");
+        assert!(catch_up(&mut pane, &moves, &[&v.0]), "an open folder moved");
         let names: Vec<&str> = pane.rows().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
@@ -7114,7 +7189,7 @@ ran the numbers
             from: gamma.clone(),
             to: delta.clone(),
         }];
-        assert!(pane.catch_up(&moves, true));
+        assert!(catch_up(&mut pane, &moves, &[&v.0]));
         let rows: Vec<(&str, bool)> = pane
             .rows()
             .iter()
@@ -7138,7 +7213,7 @@ ran the numbers
         // The folder is deleted outside the editor while the name is typed: the
         // field has no row left to sit in, so it closes.
         std::fs::remove_dir_all(&delta).unwrap();
-        assert!(pane.catch_up(&[], true));
+        assert!(catch_up(&mut pane, &[], &[&v.0]));
         assert!(pane.naming.is_none(), "a name with no row is dropped");
         assert!(
             !pane.rows().iter().any(|r| r.pending),
@@ -7158,10 +7233,10 @@ ran the numbers
             from: tmp,
             to: v.0.join("new.md"),
         }];
-        assert!(!pane.catch_up(&moves, true), "the rows did not change");
+        assert!(
+            !catch_up(&mut pane, &moves, &[&v.0]),
+            "the rows did not change"
+        );
         assert_eq!((pane.selected, pane.hovered), (Some(0), Some(0)));
-
-        // Nothing moved and no listing changed: nothing to re-read.
-        assert!(!pane.catch_up(&[], false));
     }
 }

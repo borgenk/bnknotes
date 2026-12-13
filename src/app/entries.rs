@@ -315,7 +315,13 @@ impl State {
             return true;
         };
         let edit = naming.edit.clone();
-        let result = edit.apply(naming.field.text());
+        let name = naming.field.text();
+        // A name the index already lists is refused without asking the disk.
+        let result = if self.tree.taken(&edit, name) {
+            Err(EntryError::Exists)
+        } else {
+            edit.apply(name)
+        };
         let path = match result {
             Ok(path) => path,
             Err(e) => {
@@ -332,17 +338,19 @@ impl State {
         self.close_tree_field();
         match &edit {
             EntryEdit::NewNote { .. } => {
+                self.tree.made(&path, false);
                 self.tree.reveal(&path, false);
                 self.select_tree_path(&path);
                 self.open_file(&path);
             }
             EntryEdit::NewFolder { .. } => {
+                self.tree.made(&path, true);
                 self.tree.reveal(&path, true);
                 self.select_tree_path(&path);
                 self.save_session();
             }
-            EntryEdit::Rename { path: from, .. } => {
-                self.tree.renamed(from, &path);
+            EntryEdit::Rename { path: from, is_dir } => {
+                self.tree.renamed(from, &path, *is_dir);
                 for group in &mut self.editors {
                     group.relocate(from, &path);
                 }
@@ -417,7 +425,7 @@ mod tests {
         std::fs::create_dir_all(root.join("alpha")).expect("mkdir alpha");
         std::fs::write(root.join("alpha/a.md"), b"a").expect("write a");
         let expanded: BTreeSet<PathBuf> = [root.join("alpha")].into_iter().collect();
-        let tree = Tree::new(root.clone(), expanded, true);
+        let tree = Tree::new(crate::index::read(&root), expanded, true);
         let (folder, note) = (&tree.rows()[0], &tree.rows()[1]);
 
         // A folder: inside it, and the folder is what Rename renames.

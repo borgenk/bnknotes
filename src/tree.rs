@@ -1,27 +1,14 @@
-//! The file-tree sidebar's model: a directory rooted at some folder plus the
-//! set of expanded sub-directories, flattened on demand into the visible rows
-//! the pane renders and hit-tests. Directories are read lazily (only expanded
-//! ones are walked) and each level is sorted directories-first, then
-//! case-insensitively by name. Only Markdown files are listed, shown without
-//! their .md suffix; hidden entries (dotfiles and dot-folders like .git) are skipped.
-//! A folder holding no note anywhere beneath it can be hidden too, the sidebar
-//! footer's toggle. Pure filesystem + data; the pane owns the pixels.
-//!
-//! The tree's context menu makes notes and folders and renames them; EntryEdit is
-//! that change, checked and carried out once a name is typed for it. A new entry is
-//! named in a pending row, the first child of the folder it goes in, before it
-//! exists on disk.
+//! The file-tree sidebar's model: the vault's index plus the set of expanded
+//! folders, flattened on demand into the visible rows. EntryEdit is a change the
+//! context menu makes, carried out once a name is typed for it.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::index::{Below, Index, Progress, shown};
 use crate::platform::ffi;
-
-/// How deep [`has_notes`] descends looking for a note. A vault nests a handful of
-/// levels; this only bounds the stack on a pathological tree.
-const MAX_SCAN_DEPTH: usize = 32;
 
 /// The longest name a Linux filesystem takes for one entry, in bytes.
 const MAX_NAME_BYTES: usize = 255;
@@ -38,6 +25,9 @@ pub struct Row {
     /// The row a new entry is named in. It has no name yet, and its path is the
     /// folder the entry goes in.
     pub pending: bool,
+    /// The row standing in for a folder the vault lane has not read yet. It has no
+    /// name, and its path is that folder.
+    pub loading: bool,
 }
 
 /// A new note or folder waiting on its name: the folder it goes in, and which of
@@ -48,11 +38,11 @@ pub struct Pending {
     pub is_dir: bool,
 }
 
-/// A directory tree rooted at `root`, remembering which folders are open. The
-/// flattened `rows` are rebuilt whenever the expansion set or the folder filter
-/// changes; the pane reads them each frame.
+/// The vault's index and which of its folders are open. The flattened rows are
+/// rebuilt whenever the index, the expansion set or the folder filter changes; the
+/// pane reads them each frame.
 pub struct Tree {
-    root: PathBuf,
+    index: Index,
     expanded: BTreeSet<PathBuf>,
     show_empty_dirs: bool,
     /// Folders made through the tree since it was rooted or filtered, listed even
@@ -63,9 +53,10 @@ pub struct Tree {
     rows: Vec<Row>,
 }
 
-/// What a walk of the tree keeps in hand at every level: which folders are open,
-/// and whether a folder with no note beneath it is listed at all.
+/// What a walk of the tree keeps in hand at every level: the index, which folders
+/// are open, and whether a folder with no note beneath it is listed at all.
 struct View<'a> {
+    index: &'a Index,
     expanded: &'a BTreeSet<PathBuf>,
     show_empty_dirs: bool,
     made: &'a BTreeSet<PathBuf>,
@@ -73,12 +64,11 @@ struct View<'a> {
 }
 
 impl Tree {
-    /// Build a tree at `root` with `expanded` folders already open and the folder
-    /// filter in `show_empty_dirs` (both as restored from the session). Reads the
-    /// visible folders immediately.
-    pub fn new(root: PathBuf, expanded: BTreeSet<PathBuf>, show_empty_dirs: bool) -> Self {
+    /// A tree over the vault index with expanded folders open and the folder filter
+    /// in show_empty_dirs (both as restored from the session).
+    pub fn new(index: Index, expanded: BTreeSet<PathBuf>, show_empty_dirs: bool) -> Self {
         let mut tree = Self {
-            root,
+            index,
             expanded,
             show_empty_dirs,
             made: BTreeSet::new(),
@@ -90,7 +80,17 @@ impl Tree {
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        self.index.root()
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// The index, for merging what the vault lane sent. The rows catch up at the
+    /// next rebuild.
+    pub fn index_mut(&mut self) -> &mut Index {
+        &mut self.index
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -100,7 +100,9 @@ impl Tree {
     /// The row showing `path`, if it is currently visible. Lets a caller hold on to
     /// a row across a rebuild that shifts the indices under it.
     pub fn index_of(&self, path: &Path) -> Option<usize> {
-        self.rows.iter().position(|r| !r.pending && r.path == path)
+        self.rows
+            .iter()
+            .position(|r| !r.pending && !r.loading && r.path == path)
     }
 
     /// The pending row, while a new entry is being named.
@@ -121,6 +123,11 @@ impl Tree {
     /// The open folders, for persisting to the session file.
     pub fn expanded_dirs(&self) -> Vec<PathBuf> {
         self.expanded.iter().cloned().collect()
+    }
+
+    /// Whether path is an open folder.
+    pub fn is_expanded(&self, path: &Path) -> bool {
+        self.expanded.contains(path)
     }
 
     /// Whether folders with no note beneath them are listed.
@@ -147,7 +154,7 @@ impl Tree {
     }
 
     /// Give path a row: open every folder from the root down to the one holding it,
-    /// then re-read. With made set, path is a folder just made, which the filter
+    /// then re-flatten. With made set, path is a folder just made, which the filter
     /// lists while it is still empty.
     pub fn reveal(&mut self, path: &Path, made: bool) {
         if let Some(parent) = path.parent() {
@@ -162,26 +169,49 @@ impl Tree {
     /// Open every folder from the root down to dir, dir included. A dir outside
     /// the root opens nothing.
     fn open_down_to(&mut self, dir: &Path) {
-        let Ok(rel) = dir.strip_prefix(&self.root) else {
+        let Ok(rel) = dir.strip_prefix(self.index.root()) else {
             return;
         };
-        let mut open = self.root.clone();
+        let mut open = self.index.root().to_path_buf();
         for part in rel.components() {
             open.push(part);
             self.expanded.insert(open.clone());
         }
     }
 
-    /// Follow a rename on disk: a renamed open folder stays open, and so do the open
-    /// folders inside it. Then re-read.
-    pub fn renamed(&mut self, from: &Path, to: &Path) {
+    /// Follow a rename made through the editor: the index lists the entry under its
+    /// new name, and a renamed open folder stays open, as do the open folders inside
+    /// it. Then re-flatten.
+    pub fn renamed(&mut self, from: &Path, to: &Path, is_dir: bool) {
+        self.index.relocate(from, to, is_dir);
         self.follow(from, to);
         self.rebuild();
     }
 
+    /// Whether the index already lists the entry edit would make or rename to
+    /// under name. The file lane's exclusive create and no-replace rename stay the
+    /// authority; this refuses at once what the index already knows is taken.
+    pub fn taken(&self, edit: &EntryEdit, name: &str) -> bool {
+        let Ok(Some(to)) = edit.target(name) else {
+            return false;
+        };
+        let (Some(dir), Some(name)) = (to.parent(), to.file_name().and_then(|n| n.to_str())) else {
+            return false;
+        };
+        self.index.has_entry(dir, name)
+    }
+
+    /// List an entry the editor just made, before the watch reports it.
+    pub fn made(&mut self, path: &Path, is_dir: bool) {
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        {
+            self.index.insert_entry(dir, name, is_dir);
+        }
+    }
+
     /// Carry what the tree remembers by path across a rename on disk (the open
     /// folders, the folders made through it, the folder a new entry is being named
-    /// in) without re-reading, so a batch of renames re-reads once.
+    /// in) without re-flattening, so a batch of renames re-flattens once.
     pub fn follow(&mut self, from: &Path, to: &Path) {
         for set in [&mut self.expanded, &mut self.made] {
             if set.iter().any(|p| p.starts_with(from)) {
@@ -198,18 +228,18 @@ impl Tree {
         }
     }
 
-    /// Re-read the open folders from disk and re-flatten, picking up entries that
-    /// appeared or vanished since the last build. Returns whether the rows changed.
+    /// Re-flatten the open folders from the index. Returns whether the rows changed.
     pub fn rebuild(&mut self) -> bool {
         let view = View {
+            index: &self.index,
             expanded: &self.expanded,
             show_empty_dirs: self.show_empty_dirs,
             made: &self.made,
             pending: self.pending.as_ref(),
         };
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(self.rows.len());
         // The root itself is not a row (it is the pane); its children are depth 0.
-        walk(&self.root, 0, &view, &mut rows);
+        walk(view.index.root(), 0, &view, &mut rows);
         let changed = rows != self.rows;
         self.rows = rows;
         changed
@@ -225,94 +255,71 @@ fn walk(dir: &Path, depth: usize, view: &View, out: &mut Vec<Row>) {
             is_dir: p.is_dir,
             expanded: false,
             pending: true,
+            loading: false,
         });
     }
-    for (path, name, is_dir) in read_dir_sorted(dir) {
+    let Some(listing) = view.index.listing(dir) else {
+        // A folder the walk has not reached yet. Once the walk has ended, one with no
+        // listing is gone or past a cap, and lists nothing.
+        if view.index.progress() != Progress::Walking {
+            return;
+        }
+        out.push(Row {
+            path: dir.to_path_buf(),
+            name: String::new(),
+            depth,
+            is_dir: false,
+            expanded: false,
+            pending: false,
+            loading: true,
+        });
+        return;
+    };
+    for (name, is_dir) in listing.iter() {
+        let path = dir.join(name);
         // A folder with no note beneath it is dropped whole when the filter is on,
         // children and all, so its subtree cannot come back through an open folder.
-        if is_dir && !view.show_empty_dirs && !view.made.contains(&path) && !has_notes(&path, 0) {
+        // One not read to its end yet is listed, since it may lead to a note.
+        if is_dir
+            && !view.show_empty_dirs
+            && !view.made.contains(&path)
+            && view.index.below(&path) == Below::Empty
+        {
             continue;
         }
         let is_expanded = is_dir && view.expanded.contains(&path);
+        let open = is_expanded.then(|| path.clone());
         out.push(Row {
-            path: path.clone(),
-            name,
+            path,
+            name: shown(name, is_dir).to_string(),
             depth,
             is_dir,
             expanded: is_expanded,
             pending: false,
+            loading: false,
         });
-        if is_expanded {
-            walk(&path, depth + 1, view, out);
+        if let Some(open) = open {
+            walk(&open, depth + 1, view, out);
         }
     }
 }
 
-/// Whether `dir` holds a note anywhere beneath it, so the tree lists it under the
-/// folder filter. A folder whose own notes sit in a sub-folder still counts, so the
-/// filter never hides the path to a note; the scan stops at the first one found.
-/// Hidden entries are skipped, as they are in the tree itself.
-#[expect(clippy::disallowed_methods, reason = "the tree reads the vault index")]
-fn has_notes(dir: &Path, depth: usize) -> bool {
-    if depth >= MAX_SCAN_DEPTH {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let raw = entry.file_name();
-        if raw.to_str().is_none_or(is_hidden) {
-            continue;
-        }
-        let path = entry.path();
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if has_notes(&path, depth + 1) {
-                return true;
-            }
-        } else if is_markdown(&path) {
-            return true;
-        }
-    }
-    false
+/// Whether path is root or a folder or file inside it that the tree can list:
+/// nothing on the way down from root is hidden.
+pub(crate) fn shown_below(root: &Path, path: &Path) -> bool {
+    shown_level(root, path).is_some()
 }
 
-/// Read one directory into `(path, name, is_dir)`, folders first, then
-/// case-insensitively by name. Only folders and Markdown files are kept; a file's
-/// name drops the .md suffix, while its path keeps it. Hidden entries are skipped.
-/// An unreadable directory (permissions, a race) yields nothing rather than
-/// failing, so one bad folder cannot blank the tree.
-#[expect(clippy::disallowed_methods, reason = "the tree reads the vault index")]
-fn read_dir_sorted(dir: &Path) -> Vec<(PathBuf, String, bool)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut items: Vec<(PathBuf, String, bool)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let raw = e.file_name();
-            let raw = raw.to_str()?;
-            if is_hidden(raw) {
-                return None;
-            }
-            let path = e.path();
-            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if is_dir {
-                Some((path, raw.to_string(), true))
-            } else if is_markdown(&path) {
-                let name = path.file_stem().and_then(|s| s.to_str())?.to_string();
-                Some((path, name, false))
-            } else {
-                None
-            }
-        })
-        .collect();
-    // Directories (is_dir = true) sort ahead of files, then by lowercased name.
-    items.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-    });
-    items
+/// How many levels below root path sits, when the tree can list it.
+pub(crate) fn shown_level(root: &Path, path: &Path) -> Option<usize> {
+    let mut level = 0;
+    for part in path.strip_prefix(root).ok()?.components() {
+        if part.as_os_str().to_str().is_none_or(is_hidden) {
+            return None;
+        }
+        level += 1;
+    }
+    Some(level)
 }
 
 /// Whether the tree lists this file: a Markdown document, matched on the .md
@@ -396,29 +403,14 @@ impl EntryEdit {
         name.and_then(|n| n.to_str())
     }
 
-    /// Carry the change out under name, returning the path it made or renamed to.
-    /// Nothing on disk is replaced: a name already taken is EntryError::Exists. A
-    /// note's name gets the .md suffix (a typed one is not doubled), and a renamed
-    /// note keeps the suffix it had. A rename to the name it already has changes
-    /// nothing, checked before the name is trimmed, so an entry whose name the
-    /// checks would tidy is left alone when its name comes back untouched.
-    #[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
-    pub fn apply(&self, name: &str) -> Result<PathBuf, EntryError> {
+    /// The path the change makes or renames to under name, checked as apply checks
+    /// it, or None for a rename that leaves the entry where it is. A note's name
+    /// gets the .md suffix, and a renamed note keeps the suffix it had.
+    pub fn target(&self, name: &str) -> Result<Option<PathBuf>, EntryError> {
         match self {
-            EntryEdit::NewNote { dir } => {
-                let path = dir.join(format!("{}.md", note_name(name)?));
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)?;
-                Ok(path)
-            }
-            EntryEdit::NewFolder { dir } => {
-                let path = dir.join(checked_name(name, MAX_NAME_BYTES)?);
-                std::fs::create_dir(&path)?;
-                Ok(path)
-            }
-            EntryEdit::Rename { path, .. } if self.current_name() == Some(name) => Ok(path.clone()),
+            EntryEdit::NewNote { dir } => Ok(Some(dir.join(format!("{}.md", note_name(name)?)))),
+            EntryEdit::NewFolder { dir } => Ok(Some(dir.join(checked_name(name, MAX_NAME_BYTES)?))),
+            EntryEdit::Rename { .. } if self.current_name() == Some(name) => Ok(None),
             EntryEdit::Rename { path, is_dir } => {
                 let to = if *is_dir {
                     path.with_file_name(checked_name(name, MAX_NAME_BYTES)?)
@@ -428,22 +420,46 @@ impl EntryEdit {
                     file.push(path.extension().unwrap_or("md".as_ref()));
                     path.with_file_name(file)
                 };
-                if to != *path {
-                    ffi::rename_no_replace(path, &to)?;
-                }
+                Ok((to != *path).then_some(to))
+            }
+        }
+    }
+
+    /// Carry the change out under name, returning the path it made or renamed to.
+    /// Nothing on disk is replaced: a name already taken is EntryError::Exists.
+    #[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
+    pub fn apply(&self, name: &str) -> Result<PathBuf, EntryError> {
+        let target = self.target(name)?;
+        match (self, target) {
+            (EntryEdit::Rename { path, .. }, None) => Ok(path.clone()),
+            (EntryEdit::NewNote { .. }, Some(path)) => {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                Ok(path)
+            }
+            (EntryEdit::NewFolder { .. }, Some(path)) => {
+                std::fs::create_dir(&path)?;
+                Ok(path)
+            }
+            (EntryEdit::Rename { path, .. }, Some(to)) => {
+                ffi::rename_no_replace(path, &to)?;
                 Ok(to)
+            }
+            (EntryEdit::NewNote { .. } | EntryEdit::NewFolder { .. }, None) => {
+                Err(EntryError::Empty)
             }
         }
     }
 }
 
-/// The folder an entry dragged from from lands in when dropped on row: inside a
-/// folder row, beside a note row, and at the vault's top level, root, below the
-/// rows. None when the drop would leave it where it is, or put a folder inside
-/// itself.
+/// The folder an entry dragged from from lands in when dropped on row: inside a folder row, beside
+/// a note row, and at the vault's top level below the rows. None when the drop would leave it where
+/// it is, or put a folder inside itself.
 pub fn drop_dir(from: &Path, row: Option<&Row>, root: &Path) -> Option<PathBuf> {
     let dir = match row {
-        Some(row) if row.is_dir => row.path.as_path(),
+        Some(row) if row.is_dir || row.loading => row.path.as_path(),
         Some(row) => row.path.parent()?,
         None => root,
     };
@@ -589,7 +605,7 @@ mod tests {
 
     /// The tree as the app first shows it: every folder listed, none expanded.
     fn tree_at(root: &Path) -> Tree {
-        Tree::new(root.to_path_buf(), BTreeSet::new(), true)
+        Tree::new(crate::index::read(root), BTreeSet::new(), true)
     }
 
     /// The names of the visible rows, in order.
@@ -669,7 +685,7 @@ mod tests {
         let expanded: BTreeSet<PathBuf> = [fx.0.join("alpha"), fx.0.join("alpha/nested")]
             .into_iter()
             .collect();
-        let tree = Tree::new(fx.0.clone(), expanded, true);
+        let tree = Tree::new(crate::index::read(&fx.0), expanded, true);
         let deep = tree.rows().iter().any(|r| r.name == "deep" && r.depth == 2);
         assert!(
             deep,
@@ -692,7 +708,7 @@ mod tests {
         // zeta holds nothing; a folder of non-notes is just as empty to the tree.
         std::fs::create_dir_all(fx.0.join("assets")).expect("mkdir assets");
         std::fs::write(fx.0.join("assets/pic.png"), b"p").expect("write pic");
-        let tree = Tree::new(fx.0.clone(), BTreeSet::new(), false);
+        let tree = Tree::new(crate::index::read(&fx.0), BTreeSet::new(), false);
         assert_eq!(names(&tree), ["alpha", "readme"]);
     }
 
@@ -704,7 +720,7 @@ mod tests {
         std::fs::create_dir_all(fx.0.join("outer/inner")).expect("mkdir outer/inner");
         std::fs::write(fx.0.join("outer/inner/note.md"), b"n").expect("write note");
         let expanded: BTreeSet<PathBuf> = [fx.0.join("outer")].into_iter().collect();
-        let tree = Tree::new(fx.0.clone(), expanded, false);
+        let tree = Tree::new(crate::index::read(&fx.0), expanded, false);
         assert_eq!(names(&tree), ["alpha", "outer", "inner", "readme"]);
     }
 
@@ -714,7 +730,7 @@ mod tests {
         // alpha stays (it has notes), but the drafts folder inside it has none.
         std::fs::create_dir_all(fx.0.join("alpha/drafts")).expect("mkdir drafts");
         let expanded: BTreeSet<PathBuf> = [fx.0.join("alpha")].into_iter().collect();
-        let tree = Tree::new(fx.0.clone(), expanded, false);
+        let tree = Tree::new(crate::index::read(&fx.0), expanded, false);
         assert_eq!(names(&tree), ["alpha", "nested", "a", "readme"]);
     }
 
@@ -738,7 +754,7 @@ mod tests {
         std::fs::create_dir_all(fx.0.join("stash/.trash")).expect("mkdir stash/.trash");
         std::fs::write(fx.0.join("stash/.draft.md"), b"d").expect("write draft");
         std::fs::write(fx.0.join("stash/.trash/gone.md"), b"g").expect("write gone");
-        let tree = Tree::new(fx.0.clone(), BTreeSet::new(), false);
+        let tree = Tree::new(crate::index::read(&fx.0), BTreeSet::new(), false);
         assert_eq!(names(&tree), ["alpha", "readme"]);
     }
 
@@ -942,6 +958,7 @@ mod tests {
         }
         .apply("fresh")
         .expect("make fresh");
+        tree.made(&path, false);
         tree.reveal(&path, false);
         assert_eq!(
             tree.expanded_dirs(),
@@ -960,7 +977,11 @@ mod tests {
     fn a_drop_lands_in_a_folder_beside_a_note_or_at_the_top() {
         let fx = Fixture::new("drop_dir");
         let expanded = [fx.0.join("alpha"), fx.0.join("alpha/nested")];
-        let tree = Tree::new(fx.0.clone(), expanded.into_iter().collect(), true);
+        let tree = Tree::new(
+            crate::index::read(&fx.0),
+            expanded.into_iter().collect(),
+            true,
+        );
         let readme = fx.0.join("readme.md");
         let (alpha, zeta) = (fx.0.join("alpha"), fx.0.join("zeta"));
         // Onto a folder: inside it. Onto a note: beside it, in its folder.
@@ -1100,10 +1121,11 @@ mod tests {
     #[test]
     fn a_folder_made_under_the_filter_stays_listed_until_the_filter_changes() {
         let fx = Fixture::new("made_filtered");
-        let mut tree = Tree::new(fx.0.clone(), BTreeSet::new(), false);
+        let mut tree = Tree::new(crate::index::read(&fx.0), BTreeSet::new(), false);
         let path = EntryEdit::NewFolder { dir: fx.0.clone() }
             .apply("drafts")
             .expect("make drafts");
+        tree.made(&path, true);
         tree.reveal(&path, true);
         // Empty, yet listed, so it has a row to put a note in.
         assert_eq!(names(&tree), ["alpha", "drafts", "readme"]);
@@ -1124,7 +1146,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let mut tree = Tree::new(fx.0.clone(), expanded, true);
+        let mut tree = Tree::new(crate::index::read(&fx.0), expanded, true);
         let from = fx.0.join("alpha");
         let to = EntryEdit::Rename {
             path: from.clone(),
@@ -1132,7 +1154,7 @@ mod tests {
         }
         .apply("beta")
         .expect("rename alpha");
-        tree.renamed(&from, &to);
+        tree.renamed(&from, &to, true);
         // alpha2 only shares a prefix, so it stays open under its own name.
         assert_eq!(
             tree.expanded_dirs(),
@@ -1142,5 +1164,93 @@ mod tests {
             names(&tree),
             ["alpha2", "beta", "nested", "deep", "a", "zeta", "readme"]
         );
+    }
+
+    #[test]
+    fn a_taken_name_is_refused_from_the_index() {
+        let fx = Fixture::new("taken");
+        let mut tree = tree_at(&fx.0);
+        // The index lists a note the disk does not hold yet, as it does for one the
+        // editor has just made.
+        tree.made(&fx.0.join("plan.md"), false);
+        let new = EntryEdit::NewNote { dir: fx.0.clone() };
+        assert!(tree.taken(&new, "plan"));
+        assert!(
+            !tree.taken(&new, "Plan"),
+            "a name differing in case is another file"
+        );
+        assert!(tree.taken(&EntryEdit::NewFolder { dir: fx.0.clone() }, "alpha"));
+        assert!(!tree.taken(&new, "other"));
+        let rename = EntryEdit::Rename {
+            path: fx.0.join("readme.md"),
+            is_dir: false,
+        };
+        assert!(tree.taken(&rename, "plan"), "a rename onto a listed note");
+        assert!(!tree.taken(&rename, "readme"), "a rename to its own name");
+        assert!(
+            !tree.taken(&rename, "Readme"),
+            "a rename that changes only case"
+        );
+        assert!(
+            !fx.0.join("plan.md").exists(),
+            "nothing asked the disk to make it"
+        );
+    }
+
+    #[test]
+    fn a_folder_not_read_yet_is_shown_under_the_filter() {
+        let root = PathBuf::from("/home/user/notes");
+        let mut index = Index::new(root.clone(), crate::index::Caps::VAULT);
+        let expanded: BTreeSet<PathBuf> = [root.join("open")].into_iter().collect();
+        let mut tree = Tree::new(index, expanded.clone(), false);
+        let rows: Vec<(bool, &Path)> = tree
+            .rows()
+            .iter()
+            .map(|r| (r.loading, r.path.as_path()))
+            .collect();
+        assert_eq!(rows, [(true, root.as_path())], "the vault is being read");
+
+        let listing = |items: &[(&str, bool)]| {
+            std::sync::Arc::new(crate::index::Listing::new(
+                items.iter().map(|&(n, d)| (n.to_string(), d)).collect(),
+            ))
+        };
+        index = Index::new(root.clone(), crate::index::Caps::VAULT);
+        index.merge(
+            std::sync::Arc::from(root.as_path()),
+            listing(&[("empty", true), ("open", true), ("unread", true)]),
+            1,
+        );
+        index.merge(std::sync::Arc::from(root.join("empty")), listing(&[]), 1);
+        tree = Tree::new(index, expanded, false);
+        let rows: Vec<(&str, bool)> = tree
+            .rows()
+            .iter()
+            .map(|r| (r.name.as_str(), r.loading))
+            .collect();
+        assert_eq!(
+            rows,
+            [("open", false), ("", true), ("unread", false)],
+            "folders not read yet stay listed, and an open one says it is being read"
+        );
+        // A drop on the row reading a folder lands in that folder.
+        let reading = &tree.rows()[1];
+        assert_eq!(
+            drop_dir(Path::new("/home/user/notes/x.md"), Some(reading), &root),
+            Some(root.join("open"))
+        );
+        tree.index_mut().merge(
+            std::sync::Arc::from(root.join("open")),
+            listing(&[("n.md", false)]),
+            1,
+        );
+        tree.rebuild();
+        assert_eq!(names(&tree), ["open", "n", "unread"]);
+        // Once the walk has ended, a folder with no listing is gone or past a cap,
+        // and says nothing.
+        tree.index_mut().gone(&root.join("open"));
+        tree.index_mut().walked(1, None);
+        tree.rebuild();
+        assert!(!tree.rows().iter().any(|r| r.loading));
     }
 }

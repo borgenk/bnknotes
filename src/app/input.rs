@@ -1402,8 +1402,15 @@ impl State {
         }
     }
 
-    /// The tree row index at window y `py` within the tree column, if any.
+    /// The tree row index at window y `py` within the tree column, if any. A row
+    /// standing in for a folder not read yet is not one to hover or click.
     pub(super) fn tree_row_at(&self, rect: Rect, py: f32) -> Option<usize> {
+        self.tree_row_under(rect, py)
+            .filter(|&i| self.tree.rows().get(i).is_some_and(|row| !row.loading))
+    }
+
+    /// The tree row at window y `py`, a row reading a folder included.
+    fn tree_row_under(&self, rect: Rect, py: f32) -> Option<usize> {
         let row_h = crate::paint::tree_row_height(self.tree_metrics(), self.scale());
         let y = py as i32 - rect.y + self.tree.scroll_y - self.scale().px(TREE_PAD);
         if y < 0 {
@@ -1444,7 +1451,12 @@ impl State {
     /// The sidebar column `rect` split into its rows viewport and its footer, as the
     /// painter lays it out.
     pub(super) fn tree_column(&self, rect: Rect) -> crate::paint::TreeColumn {
-        crate::paint::tree_column(rect, self.tree_metrics(), self.scale())
+        crate::paint::tree_column(
+            rect,
+            self.tree_metrics(),
+            self.scale(),
+            self.tree.status().is_some(),
+        )
     }
 
     /// The rows' viewport in the tree column (the part above the footer), or an empty
@@ -1491,6 +1503,9 @@ impl State {
             KeyAction::Down => self.tree.selected = Some((sel + 1).min(last)),
             KeyAction::Left | KeyAction::Right | KeyAction::Enter => {
                 let row = &self.tree.rows()[sel];
+                if row.loading {
+                    return;
+                }
                 let (is_dir, expanded, path) = (row.is_dir, row.expanded, row.path.clone());
                 if matches!(action, KeyAction::Enter) && !is_dir {
                     self.open_file(&path);
@@ -1506,6 +1521,7 @@ impl State {
                     return;
                 }
                 self.tree.toggle(&path);
+                self.read_opened(&path);
                 self.save_session();
             }
             _ => return,
@@ -2077,6 +2093,7 @@ impl State {
         };
         if row.is_dir {
             self.tree.toggle(path);
+            self.read_opened(path);
             self.dirty = true;
             self.save_session();
         } else {
@@ -2111,7 +2128,7 @@ impl State {
         let target = match self.hit_test(px, py) {
             Hit::Tree(rect) => {
                 let row = self
-                    .tree_row_at(rect, py)
+                    .tree_row_under(rect, py)
                     .and_then(|i| self.tree.rows().get(i));
                 self.tree
                     .root()
@@ -2149,7 +2166,8 @@ impl State {
                 return;
             }
         };
-        self.tree.renamed(from, &to);
+        let is_dir = self.tree.is_folder(from);
+        self.tree.renamed(from, &to, is_dir);
         self.tree.reveal(&to, false);
         for group in &mut self.editors {
             group.relocate(from, &to);

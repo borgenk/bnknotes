@@ -1616,15 +1616,21 @@ pub(crate) struct TreeColumn {
     /// The rows' viewport: the column above the footer. Scroll is clamped to it.
     pub rows: Rect,
     pub footer: Rect,
+    /// The line saying the vault is still being read, or where a cap stopped it,
+    /// above the toggle. Empty when there is nothing to say.
+    pub status: Rect,
     /// The filter toggle (its checkbox and label) within the footer.
     pub button: Rect,
 }
 
 /// Split the sidebar `column` into its rows viewport and its footer. The footer is
-/// one row tall plus its padding, and never taller than the column itself.
-pub(crate) fn tree_column(column: Rect, m: Metrics, scale: Scale) -> TreeColumn {
+/// one row tall plus its padding, a row more with a status line, and never taller
+/// than the column itself.
+pub(crate) fn tree_column(column: Rect, m: Metrics, scale: Scale, status: bool) -> TreeColumn {
     let vpad = scale.px(TREE_FOOTER_VPAD);
-    let h = (tree_row_height(m, scale) + 2 * vpad).min(column.h);
+    let row_h = tree_row_height(m, scale);
+    let status_h = if status { row_h } else { 0 };
+    let h = (row_h + status_h + 2 * vpad).min(column.h);
     let pad = scale.px(TREE_PAD);
     let footer = Rect {
         x: column.x,
@@ -1632,17 +1638,27 @@ pub(crate) fn tree_column(column: Rect, m: Metrics, scale: Scale) -> TreeColumn 
         w: column.w,
         h,
     };
+    let inner = Rect {
+        x: footer.x + pad,
+        y: footer.y + vpad,
+        w: (footer.w - 2 * pad).max(0),
+        h: (footer.h - 2 * vpad).max(0),
+    };
+    let status_h = status_h.min(inner.h);
     TreeColumn {
         rows: Rect {
             h: (column.h - h).max(0),
             ..column
         },
         footer,
+        status: Rect {
+            h: status_h,
+            ..inner
+        },
         button: Rect {
-            x: footer.x + pad,
-            y: footer.y + vpad,
-            w: (footer.w - 2 * pad).max(0),
-            h: (footer.h - 2 * vpad).max(0),
+            y: inner.y + status_h,
+            h: inner.h - status_h,
+            ..inner
         },
     }
 }
@@ -1661,7 +1677,7 @@ fn tree_content_height(rows: usize, m: Metrics, scale: Scale) -> i32 {
 pub(crate) fn measure_tree(tree: &mut TreePane, rect: Rect, m: Metrics, scale: Scale) {
     let rows = tree.rows().len();
     tree.content_height = tree_content_height(rows, m, scale);
-    let view = tree_column(rect, m, scale).rows;
+    let view = tree_column(rect, m, scale, tree.status().is_some()).rows;
     tree.scroll_y = scroll::clamp(tree.scroll_y, tree.content_height, view.h);
 }
 
@@ -1676,7 +1692,7 @@ pub(crate) fn reveal_tree_row(tree: &mut TreePane, column: Rect, m: Metrics, sca
     tree.content_height = tree_content_height(tree.rows().len(), m, scale);
     let row_h = tree_row_height(m, scale);
     let pad = scale.px(TREE_PAD);
-    let view = tree_column(column, m, scale).rows;
+    let view = tree_column(column, m, scale, tree.status().is_some()).rows;
     let sy = scroll::reveal(
         tree.scroll_y,
         pad + sel as i32 * row_h,
@@ -1724,12 +1740,13 @@ pub(crate) struct TreeRowGeom {
 }
 
 impl TreeGrid {
-    pub(crate) fn new(column: Rect, m: Metrics, scale: Scale, scroll_y: i32) -> Self {
+    pub(crate) fn new(column: Rect, m: Metrics, scale: Scale, tree: &TreePane) -> Self {
         let row_h = tree_row_height(m, scale);
         let tree_pad = scale.px(TREE_PAD);
         let row_pad = scale.px(TREE_ROW_PAD);
+        let scroll_y = tree.scroll_y;
         Self {
-            view: tree_column(column, m, scale).rows,
+            view: tree_column(column, m, scale, tree.status().is_some()).rows,
             pill_x: column.x + tree_pad,
             pill_w: (column.w - 2 * tree_pad).max(0),
             name_right: column.x + column.w - tree_pad - row_pad,
@@ -1817,9 +1834,10 @@ pub(crate) fn push_tree(
     });
     let size = tree_font_size(body_size);
     let m = fonts.metrics(size);
-    let col = tree_column(rect, m, scale);
+    let status = tree.status();
+    let col = tree_column(rect, m, scale, status.is_some());
     let view = col.rows;
-    let grid = TreeGrid::new(rect, m, scale, tree.scroll_y);
+    let grid = TreeGrid::new(rect, m, scale, tree);
     let rows = tree.rows();
     let face = FaceKey::Prose {
         size,
@@ -1830,6 +1848,29 @@ pub(crate) fn push_tree(
     for (i, row) in rows.iter().enumerate() {
         let g = grid.row(i, row.depth);
         if !grid.shows(g.top) {
+            continue;
+        }
+        if row.loading {
+            // A folder the vault lane has not read yet: one muted line in place of
+            // its entries, or of the whole tree before the root is read.
+            let text = if row.path == model.root() {
+                "Reading vault"
+            } else {
+                "Reading"
+            };
+            list.push(clip_text_x(
+                text_cmd(
+                    face,
+                    g.name_x,
+                    g.baseline,
+                    g.name_right,
+                    TREE_MARKER_COLOR,
+                    text.to_string(),
+                    m,
+                ),
+                rect.x,
+                g.name_right,
+            ));
             continue;
         }
         let field = naming.filter(|&(_, at)| at == i).map(|(n, _)| n);
@@ -1919,7 +1960,7 @@ pub(crate) fn push_tree(
         scale,
     );
     let filter = (model.show_empty_dirs(), tree.filter_hovered);
-    push_tree_footer(list, fonts, &col, filter, scale, size);
+    push_tree_footer(list, fonts, &col, filter, status, scale, size);
     field_drawn
 }
 
@@ -2061,7 +2102,7 @@ pub(crate) fn measure_tree_field(
 ) {
     let size = tree_font_size(body_size);
     let m = fonts.metrics(size);
-    let grid = TreeGrid::new(column, m, scale, tree.scroll_y);
+    let grid = TreeGrid::new(column, m, scale, tree);
     let Some(depth) = tree.naming_row().map(|i| tree.rows()[i].depth) else {
         return;
     };
@@ -2107,7 +2148,7 @@ pub(crate) fn tree_field_offset_at(
     let naming = tree.naming.as_ref()?;
     let depth = tree.rows()[tree.naming_row()?].depth;
     let size = tree_font_size(body_size);
-    let grid = TreeGrid::new(column, fonts.metrics(size), scale, tree.scroll_y);
+    let grid = TreeGrid::new(column, fonts.metrics(size), scale, tree);
     let x = px - (grid.row(0, depth).name_x - naming.scroll_x) as f32;
     let face = fonts.face(size, FontStyle::Regular);
     let text = naming.field.text();
@@ -2167,7 +2208,7 @@ pub(crate) fn push_tree_note(
     };
     let size = tree_font_size(body_size);
     let m = fonts.metrics(size);
-    let grid = TreeGrid::new(column, m, scale, tree.scroll_y);
+    let grid = TreeGrid::new(column, m, scale, tree);
     let g = grid.row(at, tree.rows()[at].depth);
     if !grid.shows(g.top) {
         return;
@@ -2292,6 +2333,7 @@ fn push_tree_footer(
     fonts: &Fonts,
     col: &TreeColumn,
     filter: (bool, bool),
+    status: Option<&str>,
     scale: Scale,
     size: u32,
 ) {
@@ -2343,6 +2385,22 @@ fn push_tree_footer(
         fit_label(face, TREE_FILTER_LABEL, (right - x).max(0)).into_owned(),
         m,
     ));
+    if let Some(status) = status {
+        let x = col.status.x + scale.px(TREE_ROW_PAD);
+        let right = col.status.x + col.status.w - scale.px(TREE_ROW_PAD);
+        list.push(text_cmd(
+            FaceKey::Prose {
+                size,
+                style: FontStyle::Regular,
+            },
+            x,
+            col.status.y + (col.status.h - (m.ascent + m.descent)) / 2 + m.ascent,
+            right,
+            TREE_MARKER_COLOR,
+            fit_label(face, status, (right - x).max(0)).into_owned(),
+            m,
+        ));
+    }
 }
 
 /// The pixel height of the top bar: the body line height plus vertical padding
@@ -6069,7 +6127,7 @@ mod tests {
     fn tree_pane(root: &std::path::Path, selected: Option<usize>) -> TreePane {
         TreePane {
             tree: Some(crate::tree::Tree::new(
-                root.to_path_buf(),
+                crate::index::read(root),
                 Default::default(),
                 true,
             )),
@@ -6195,7 +6253,7 @@ mod tests {
         // Both names read in the muted sidebar tone, dimmer than the body text and
         // brighter than the chevron beside them, aligned in the column past it. The
         // footer's label shares the tone, so only the rows' own band is scanned.
-        let rows_bottom = tree_column(rect, tree_metrics(&fonts, FONT_SIZE), Scale::ONE)
+        let rows_bottom = tree_column(rect, tree_metrics(&fonts, FONT_SIZE), Scale::ONE, false)
             .rows
             .h;
         let names: Vec<(&str, i32)> = list
@@ -6286,7 +6344,7 @@ mod tests {
             w: 200,
             h: 400,
         };
-        let col = tree_column(column, m, Scale::ONE);
+        let col = tree_column(column, m, Scale::ONE, false);
         // The two parts tile the column, the footer pinned to its bottom.
         assert_eq!(col.rows.y, column.y);
         assert_eq!(col.rows.h + col.footer.h, column.h);
@@ -6299,7 +6357,7 @@ mod tests {
         assert!(col.button.y + col.button.h < col.footer.y + col.footer.h);
         // A column too short for a footer gives it what there is and no rows, rather
         // than a footer hanging off the bottom.
-        let squat = tree_column(Rect { h: 10, ..column }, m, Scale::ONE);
+        let squat = tree_column(Rect { h: 10, ..column }, m, Scale::ONE, false);
         assert_eq!(squat.footer.h, 10);
         assert_eq!(squat.rows.h, 0);
     }
@@ -6374,7 +6432,7 @@ mod tests {
             );
             list
         };
-        let col = tree_column(rect, tree_metrics(&fonts, FONT_SIZE), Scale::ONE);
+        let col = tree_column(rect, tree_metrics(&fonts, FONT_SIZE), Scale::ONE, false);
         let in_footer = |r: &Rect| r.y >= col.footer.y && r.y + r.h <= col.footer.y + col.footer.h;
 
         // Listing the empty folders is the checked state: the box fills with the
@@ -6453,12 +6511,13 @@ mod tests {
         let path = crate::tree::EntryEdit::NewNote { dir: fx.0.clone() }
             .apply("zzz")
             .expect("make zzz");
+        tree.made(&path, false);
         tree.reveal(&path, false);
         tree.selected = tree.index_of(&path);
         assert!(reveal_tree_row(&mut tree, column, m, Scale::ONE));
 
         let row_h = tree_row_height(m, Scale::ONE);
-        let view = tree_column(column, m, Scale::ONE).rows;
+        let view = tree_column(column, m, Scale::ONE, false).rows;
         let top = Scale::ONE.px(TREE_PAD) + tree.selected.expect("zzz has a row") as i32 * row_h
             - tree.scroll_y;
         assert!(
@@ -6489,6 +6548,7 @@ mod tests {
                     },
                     m,
                     Scale::ONE,
+                    false,
                 )
                 .footer
                 .h,
@@ -6497,7 +6557,7 @@ mod tests {
         measure_tree(&mut tree, rect, m, Scale::ONE);
         // The scroll clamps against the rows' viewport, not the whole column, so the
         // last row cannot come to rest under the footer.
-        let view = tree_column(rect, m, Scale::ONE).rows;
+        let view = tree_column(rect, m, Scale::ONE, false).rows;
         assert_eq!(
             tree.scroll_y,
             (tree.content_height - view.h).max(0),

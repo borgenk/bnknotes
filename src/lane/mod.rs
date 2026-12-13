@@ -15,12 +15,13 @@
 )]
 
 pub(crate) mod state;
+pub(crate) mod vault;
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ use crate::platform::ffi;
 /// How long one call for a vault the user has left may run before its lane is
 /// replaced. Replacing is safe at any moment, so this only decides how long a
 /// switch waits behind storage that stopped answering.
-const HELD_AFTER: Duration = Duration::from_secs(2);
+pub(crate) const HELD_AFTER: Duration = Duration::from_secs(2);
 
 /// Most retired threads one lane may have running. Each stands for a vault left
 /// on storage that stopped answering; past this a switch waits for the lane.
@@ -79,20 +80,108 @@ impl Wake {
     }
 }
 
-/// What a lane's thread runs: one request in, its answers out through answer, in
-/// order. A core answers every request it is given at least once, ending with its
-/// terminal answer.
-pub(crate) trait Core: Send + 'static {
+/// What a lane's thread runs: one request in, its answers out through out, in
+/// order.
+pub(crate) trait Core: Send + Sized + 'static {
     type Request: Send + 'static;
     type Answer: Send + 'static;
 
-    fn serve(&mut self, request: Self::Request, answer: &mut dyn FnMut(Self::Answer));
+    /// Whether the thread parks in a poll over its inbox's ready fd, which the
+    /// frame thread then signals after each request.
+    const POLLS: bool = false;
+
+    fn serve(&mut self, request: Self::Request, out: &Outbox<Self::Answer>);
+
+    /// The thread's body: serve each request in order until the queue is closed and
+    /// empty. A core that polls runs its own loop.
+    fn run(mut self, inbox: Inbox<Self::Request>, out: Outbox<Self::Answer>) {
+        while let Ok(Tagged { tag, request }) = inbox.queue.recv() {
+            out.begin(tag);
+            self.serve(request, &out);
+            out.end();
+        }
+    }
 }
 
 /// A request and the vault generation it was made under.
 struct Tagged<R> {
     tag: u64,
     request: R,
+}
+
+/// The lane thread's end of its request queue.
+pub(crate) struct Inbox<R> {
+    queue: Receiver<Tagged<R>>,
+    /// Signaled by the frame thread after each request, for a core that polls.
+    ready: Option<OwnedFd>,
+}
+
+/// What Inbox::next found.
+pub(crate) enum Next<R> {
+    Request {
+        tag: u64,
+        request: R,
+    },
+    Empty,
+    /// The queue is closed and empty: the thread is done.
+    Closed,
+}
+
+impl<R> Inbox<R> {
+    /// The next request without waiting.
+    pub fn next(&self) -> Next<R> {
+        match self.queue.try_recv() {
+            Ok(Tagged { tag, request }) => Next::Request { tag, request },
+            Err(TryRecvError::Empty) => Next::Empty,
+            Err(TryRecvError::Disconnected) => Next::Closed,
+        }
+    }
+
+    /// The fd to poll for new requests, for a core that polls.
+    pub fn ready_fd(&self) -> Option<RawFd> {
+        self.ready.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Reset the ready count. Called before taking requests, so a request queued
+    /// after the take fires the next poll.
+    pub fn drain(&self) {
+        if let Some(fd) = &self.ready {
+            ffi::event_drain(fd.as_raw_fd());
+        }
+    }
+}
+
+/// The lane thread's end of the answer queue, and the call it publishes for the
+/// frame thread's held check.
+pub(crate) struct Outbox<A> {
+    answers: SyncSender<A>,
+    wake: OwnedFd,
+    queued: Arc<AtomicUsize>,
+    call: Arc<Call>,
+    epoch: Instant,
+}
+
+impl<A> Outbox<A> {
+    /// Queue answer and wake the frame loop. Waits while the answer queue is full,
+    /// which holds the lane until the frame thread catches up.
+    pub fn send(&self, answer: A) {
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        // The answer queue closes only when the editor is exiting.
+        if self.answers.send(answer).is_ok() {
+            ffi::event_signal(self.wake.as_raw_fd());
+        } else {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Mark the thread as inside a call for work made under vault generation tag.
+    pub fn begin(&self, tag: u64) {
+        self.call.begin(tag, self.epoch);
+    }
+
+    pub fn end(&self) {
+        self.call.end();
+    }
 }
 
 /// The call a lane thread is in, published for the frame thread's held check: the
@@ -146,6 +235,8 @@ pub(crate) struct Lane<C: Core> {
     capacity: usize,
     make: Box<dyn Fn() -> C>,
     requests: SyncSender<Tagged<C::Request>>,
+    /// The current thread's ready fd, for a core that polls.
+    ready: Option<OwnedFd>,
     answer_tx: SyncSender<C::Answer>,
     answers: Receiver<C::Answer>,
     /// A duplicate of the wake, cloned again for each thread started.
@@ -171,11 +262,12 @@ impl<C: Core> Lane<C> {
     ) -> Result<Self> {
         let (requests, queue) = mpsc::sync_channel(capacity);
         let (answer_tx, answers) = mpsc::sync_channel(answers);
-        let lane = Self {
+        let mut lane = Self {
             name,
             capacity,
             make: Box::new(make),
             requests,
+            ready: None,
             answer_tx,
             answers,
             wake: wake.signal_fd()?,
@@ -184,41 +276,46 @@ impl<C: Core> Lane<C> {
             threads: Arc::new(AtomicUsize::new(0)),
             epoch: Instant::now(),
         };
-        lane.spawn(queue, lane.call.clone())
+        lane.ready = lane
+            .spawn(queue, lane.call.clone())
             .map_err(|e| Error::msg(format!("could not start the {name} lane: {e}")))?;
         Ok(lane)
     }
 
-    /// Start one thread serving queue. The handle is dropped: a lane thread is never
+    /// Start one thread serving queue, and return the frame side's copy of its
+    /// ready fd when the core polls. The handle is dropped: a lane thread is never
     /// joined, and it ends when its queue is closed and empty.
-    fn spawn(&self, queue: Receiver<Tagged<C::Request>>, call: Arc<Call>) -> Result<()> {
-        let mut core = (self.make)();
-        let answers = self.answer_tx.clone();
-        let queued = self.queued.clone();
-        let wake = self.wake.try_clone()?;
+    fn spawn(
+        &self,
+        queue: Receiver<Tagged<C::Request>>,
+        call: Arc<Call>,
+    ) -> Result<Option<OwnedFd>> {
+        let core = (self.make)();
+        let (ready, signal) = if C::POLLS {
+            let ready = ffi::eventfd()?;
+            let signal = ready.try_clone()?;
+            (Some(ready), Some(signal))
+        } else {
+            (None, None)
+        };
+        let inbox = Inbox { queue, ready };
+        let out = Outbox {
+            answers: self.answer_tx.clone(),
+            wake: self.wake.try_clone()?,
+            queued: self.queued.clone(),
+            call,
+            epoch: self.epoch,
+        };
         let threads = self.threads.clone();
-        let epoch = self.epoch;
         threads.fetch_add(1, Ordering::SeqCst);
         let live = Live(threads);
         thread::Builder::new()
             .name(self.name.to_string())
             .spawn(move || {
                 let _live = live;
-                while let Ok(Tagged { tag, request }) = queue.recv() {
-                    call.begin(tag, epoch);
-                    core.serve(request, &mut |answer| {
-                        queued.fetch_add(1, Ordering::SeqCst);
-                        // The answer queue closes only when the editor is exiting.
-                        if answers.send(answer).is_ok() {
-                            ffi::event_signal(wake.as_raw_fd());
-                        } else {
-                            queued.fetch_sub(1, Ordering::SeqCst);
-                        }
-                    });
-                    call.end();
-                }
+                core.run(inbox, out);
             })?;
-        Ok(())
+        Ok(signal)
     }
 
     /// Queue request, made under vault generation tag. A full queue hands it back:
@@ -228,7 +325,11 @@ impl<C: Core> Lane<C> {
             .try_send(Tagged { tag, request })
             .map_err(|e| match e {
                 TrySendError::Full(t) | TrySendError::Disconnected(t) => t.request,
-            })
+            })?;
+        if let Some(ready) = &self.ready {
+            ffi::event_signal(ready.as_raw_fd());
+        }
+        Ok(())
     }
 
     /// The next answer waiting, if any.
@@ -238,10 +339,6 @@ impl<C: Core> Lane<C> {
 
     /// Whether the current thread is inside a call made under a generation older
     /// than current that has run past the held limit by now.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the vault-tagged lanes are replaced")
-    )]
     pub fn held(&self, now: Instant, current: u64) -> bool {
         self.call.held(self.epoch, now, current)
     }
@@ -249,32 +346,43 @@ impl<C: Core> Lane<C> {
     /// Move the lane onto a new thread and request queue. The old thread's queue is
     /// closed: it finishes what it was given, in order, and ends. False at the
     /// retired limit, or when no thread can be started.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the vault-tagged lanes are replaced")
-    )]
     pub fn replace(&mut self) -> bool {
         if self.retired() >= MAX_RETIRED {
             return false;
         }
         let (requests, queue) = mpsc::sync_channel(self.capacity);
         let call = Arc::new(Call::default());
-        if let Err(e) = self.spawn(queue, call.clone()) {
-            eprintln!("bnknotes: could not start a new {} thread: {e}", self.name);
-            return false;
-        }
+        let ready = match self.spawn(queue, call.clone()) {
+            Ok(ready) => ready,
+            Err(e) => {
+                eprintln!("bnknotes: could not start a new {} thread: {e}", self.name);
+                return false;
+            }
+        };
         self.requests = requests;
         self.call = call;
+        // The old thread may be parked in its poll: wake it to find its queue closed.
+        if let Some(old) = std::mem::replace(&mut self.ready, ready) {
+            ffi::event_signal(old.as_raw_fd());
+        }
         true
     }
 
     /// How many retired threads are still working through their backlog.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the vault-tagged lanes are replaced")
-    )]
     pub fn retired(&self) -> usize {
         self.threads.load(Ordering::SeqCst).saturating_sub(1)
+    }
+}
+
+impl<C: Core> Drop for Lane<C> {
+    /// Close the request queue, and wake a thread parked in its poll to find it
+    /// closed, so the thread ends once its backlog is done.
+    fn drop(&mut self) {
+        let (closed, _) = mpsc::sync_channel(0);
+        drop(std::mem::replace(&mut self.requests, closed));
+        if let Some(ready) = &self.ready {
+            ffi::event_signal(ready.as_raw_fd());
+        }
     }
 }
 
@@ -282,17 +390,20 @@ impl<C: Core> Lane<C> {
 pub(crate) struct Lanes {
     wake: Wake,
     state: Lane<state::Core>,
+    vault: vault::VaultLane,
 }
 
 /// One answer taken by Lanes::next_answer, by the lane it came from.
 pub(crate) enum Answer {
     State(state::Answer),
+    Vault(vault::Event),
 }
 
 /// The answers taken in one pass of the frame loop, against the per-pass bounds.
 #[derive(Default)]
 pub(crate) struct Pass {
     state: usize,
+    vault: usize,
     resignaled: bool,
 }
 
@@ -304,11 +415,22 @@ impl Lanes {
         let state = Lane::start("state", state::QUEUE, ANSWERS_PER_PASS, &wake, move || {
             state::Core::new(config_dir.clone())
         })?;
-        Ok(Self { wake, state })
+        let vault = vault::VaultLane::start(&wake)?;
+        Ok(Self { wake, state, vault })
     }
 
     pub fn wake(&self) -> &Wake {
         &self.wake
+    }
+
+    pub fn vault(&mut self) -> &mut vault::VaultLane {
+        &mut self.vault
+    }
+
+    /// When the frame loop should look again for a vault lane held by a vault the
+    /// user has left.
+    pub fn vault_check_at(&self) -> Option<Instant> {
+        self.vault.check_at()
     }
 
     /// Queue request on the state lane. A full queue hands it back unanswered.
@@ -323,23 +445,41 @@ impl Lanes {
         if self.wake.queued.load(Ordering::SeqCst) == 0 {
             return None;
         }
-        let resignaled = &mut pass.resignaled;
-        if let Some(answer) = bounded(&self.state, &self.wake, &mut pass.state, resignaled) {
+        let (wake, resignaled) = (&self.wake, &mut pass.resignaled);
+        if let Some(answer) = bounded(
+            &self.state,
+            ANSWERS_PER_PASS,
+            wake,
+            &mut pass.state,
+            resignaled,
+        ) {
             return Some(Answer::State(answer));
+        }
+        while let Some(answer) = bounded(
+            self.vault.lane(),
+            vault::PER_PASS,
+            wake,
+            &mut pass.vault,
+            resignaled,
+        ) {
+            if let Some(event) = self.vault.take(answer) {
+                return Some(Answer::Vault(event));
+            }
         }
         None
     }
 }
 
-/// One answer from lane while taken is under the per-pass bound. At the bound the
-/// wake is signaled, once per pass, since the lane may still hold answers.
+/// One answer from lane while taken is under bound. At the bound the wake is
+/// signaled, once per pass, since the lane may still hold answers.
 fn bounded<C: Core>(
     lane: &Lane<C>,
+    bound: usize,
     wake: &Wake,
     taken: &mut usize,
     resignaled: &mut bool,
 ) -> Option<C::Answer> {
-    if *taken >= ANSWERS_PER_PASS {
+    if *taken >= bound {
         if !*resignaled {
             *resignaled = true;
             wake.signal();
@@ -350,6 +490,22 @@ fn bounded<C: Core>(
     wake.queued.fetch_sub(1, Ordering::SeqCst);
     *taken += 1;
     Some(answer)
+}
+
+/// An outbox for a test that drives a core on its own thread, and the receiving end
+/// of its answers.
+#[cfg(test)]
+pub(crate) fn test_outbox<A>(capacity: usize) -> (Outbox<A>, Receiver<A>, Wake) {
+    let wake = Wake::new().expect("wake");
+    let (answers, receiver) = mpsc::sync_channel(capacity);
+    let out = Outbox {
+        answers,
+        wake: wake.signal_fd().expect("a duplicate of the wake"),
+        queued: wake.queued.clone(),
+        call: Arc::new(Call::default()),
+        epoch: Instant::now(),
+    };
+    (out, receiver, wake)
 }
 
 #[cfg(test)]
@@ -373,9 +529,9 @@ mod tests {
         type Request = Req;
         type Answer = u32;
 
-        fn serve(&mut self, request: Req, answer: &mut dyn FnMut(u32)) {
+        fn serve(&mut self, request: Req, out: &Outbox<u32>) {
             let _held = request.gate.as_ref().map(|g| g.lock());
-            answer(request.id);
+            out.send(request.id);
         }
     }
 
@@ -605,7 +761,7 @@ mod tests {
         wake.drain();
         let (mut taken, mut resignaled) = (0, false);
         let mut answers = 0;
-        while bounded(&lane, &wake, &mut taken, &mut resignaled).is_some() {
+        while bounded(&lane, ANSWERS_PER_PASS, &wake, &mut taken, &mut resignaled).is_some() {
             answers += 1;
         }
         assert_eq!(answers, ANSWERS_PER_PASS);

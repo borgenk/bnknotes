@@ -5,6 +5,8 @@ glyph_raster_ascii	367357	94
 gpu_batch_frame	10656	0
 image_resample	761112	1
 image_upload_gpu	6656	1
+index_churn	1349571	2908
+index_merge	596655	14
 index_update	6960	26
 lanes_empty_drain	474	0
 layout_build	438524	63
@@ -12,3 +14,4 @@ layout_reflow_image	1570	9
 layout_table_window	513502	558
 layout_window	43107	23
 offset_at	1733	0
+tree_rebuild_from_index	21222	441

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{self, Config};
 use crate::file::{self, FileLock};
 use crate::icon::{self, ChipPx, VaultIcon};
+use crate::lane::Outbox;
 use crate::platform::error::{Error, Result};
 use crate::render::image::{self, Image, Limits};
 use crate::store::{self, Session};
@@ -120,8 +121,8 @@ impl crate::lane::Core for Core {
     type Request = Request;
     type Answer = Answer;
 
-    fn serve(&mut self, request: Request, answer: &mut dyn FnMut(Answer)) {
-        answer(match request {
+    fn serve(&mut self, request: Request, out: &Outbox<Answer>) {
+        out.send(match request {
             Request::SaveSession { seq, session } => Answer::SessionSaved {
                 seq,
                 result: self

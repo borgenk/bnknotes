@@ -967,7 +967,7 @@ impl FileDesk {
 mod tests {
     use std::os::unix::net::UnixListener;
 
-    use crate::confirm::{Subject, save_and_ask};
+    use crate::confirm::{Subject, save_and_ask, save_the_rest};
     use crate::lane::file::*;
     use crate::pane::{AtRisk, Closing, DiskConflict, PendingView, restore_group};
     use crate::store::PaneSession;
@@ -1824,6 +1824,66 @@ mod tests {
         assert_eq!((new[0].tab_count(), new[1].tab_count()), (0, 1));
         assert!(matches!(new[1].at_risk(), Some(AtRisk::SaveFailed(_))));
         assert_eq!(new[1].text.text(), "edited b\n");
+        assert!(desk.departing().next().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_switch_without_saving_leaves_behind_the_note_it_asked_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("switch-let-go");
+        let (open_dir, locked) = (dir.join("open"), dir.join("locked"));
+        std::fs::create_dir_all(&open_dir).unwrap();
+        std::fs::create_dir_all(&locked).unwrap();
+        let (a, b) = (open_dir.join("a.md"), locked.join("b.md"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let mut old = open(&a);
+        old[1].open_loaded(&b);
+        // The save of b fails before the switch, and its folder stays locked.
+        old[1].active_doc_mut().text.insert_str("edited ");
+        old[1].want_saves();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut desk = FileDesk::default();
+        assert!(desk.serve_inline(&mut old, 0).at_risk);
+        old[0].active_doc_mut().text.insert_str("edited ");
+
+        // The switch asks about b. Under the question only the save of a goes
+        // out, and the lane holds it.
+        let switch = Subject::Switch {
+            root: dir.join("other"),
+        };
+        let asked = save_and_ask(switch, &mut old).expect("b is asked about");
+        assert_eq!(asked.items().len(), 1);
+        let sent = pump(&mut desk, &mut old);
+        assert!(
+            matches!(sent.as_slice(), [Request::Save(job)] if job.path == a),
+            "no save goes out for the note asked about"
+        );
+
+        // Switch without saving: a is held for its save, and b is let go.
+        save_the_rest(&mut old);
+        let [old_a, old_b] = old;
+        let mut new = [
+            PaneGroup::with_seed(old_a.next_seed()),
+            PaneGroup::with_seed(old_b.next_seed()),
+        ];
+        desk.leave(old_a, 0);
+        desk.leave(old_b, 1);
+        assert_eq!(desk.departing().count(), 1);
+        for request in sent {
+            let settled = desk.answer(serve(request), &mut new, 2);
+            assert!(!settled.returned && !settled.at_risk);
+        }
+        assert!(pump(&mut desk, &mut new).is_empty(), "nothing more to send");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            (new[0].tab_count(), new[1].tab_count()),
+            (0, 0),
+            "the note let go does not come back"
+        );
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "edited a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b\n");
         assert!(desk.departing().next().is_none());
         std::fs::remove_dir_all(&dir).ok();
     }

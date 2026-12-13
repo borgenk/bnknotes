@@ -3852,10 +3852,9 @@ impl State {
 
     /// Ask for every open document with unsaved edits to be written, across both
     /// panes and all their tabs. The idle autosave and the focus leaving call this.
+    /// While a panel is open, a note at risk is left to its answer.
     fn save_all(&mut self) {
-        for group in &mut self.editors {
-            group.want_saves();
-        }
+        confirm::save_all(self.confirm.as_ref(), &mut self.editors);
     }
 
     /// Send what the documents want of the file lane: their saves, checks, follows
@@ -3879,7 +3878,7 @@ impl State {
             });
     }
 
-    /// The window was asked to close. Every document is asked to save first; the
+    /// The window was asked to close. The documents are asked to save first; the
     /// window waits for those saves when they keep all the text, and asks
     /// otherwise. A request while a question is up changes nothing.
     fn request_quit(&mut self) {
@@ -3990,18 +3989,10 @@ impl State {
                 }
             }
             (Subject::Switch { root }, Choice::Discard) => {
-                // The listed text is let go: the saves those notes still want are
-                // dropped. A save already in flight still answers, and one that
-                // fails brings its tab back.
-                for item in confirm.items() {
-                    if let Some(doc) = self
-                        .editors
-                        .iter_mut()
-                        .find_map(|g| g.doc_by_id_mut(item.doc))
-                    {
-                        doc.drop_save();
-                    }
-                }
+                // The text at risk is let go, and every other note leaves with its
+                // save. A save already in flight still answers, and one that fails
+                // brings its tab back.
+                confirm::save_the_rest(&mut self.editors);
                 match self.launch.take_asked() {
                     Some(landing) => self.complete_landing(landing),
                     None => self.enter_vault(self.launch.current(root).to_path_buf()),

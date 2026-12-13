@@ -47,14 +47,40 @@ pub(crate) fn at_risk(groups: &[PaneGroup]) -> impl Iterator<Item = Item> + '_ {
     groups.iter().flat_map(PaneGroup::docs).filter_map(Item::of)
 }
 
-/// Ask for every document in groups to be saved, then the panel about those whose
+/// Ask for a save from every document in groups whose text a save can keep. A
+/// document at risk gets none and loses the one it still wants, since its text
+/// waits on a panel's answer.
+pub(crate) fn save_the_rest(groups: &mut [PaneGroup]) {
+    for doc in groups.iter_mut().flat_map(PaneGroup::docs_mut) {
+        match doc.at_risk() {
+            None => {
+                doc.want_save();
+            }
+            Some(_) => doc.drop_save(),
+        }
+    }
+}
+
+/// Ask for the documents in groups to be saved, then the panel about those whose
 /// text no save can keep. None means every document can go once its save is
 /// written. The window's close and a vault switch both start here.
 pub(crate) fn save_and_ask(subject: Subject, groups: &mut [PaneGroup]) -> Option<Confirm> {
-    for group in groups.iter_mut() {
-        group.want_saves();
-    }
+    save_the_rest(groups);
     Confirm::new(subject, at_risk(groups))
+}
+
+/// Ask for every document with unsaved edits to be written, a failed save tried
+/// again with the rest. The idle autosave and the focus leaving call this. While
+/// a panel is open, the documents at risk are left to it.
+pub(crate) fn save_all(open: Option<&Confirm>, groups: &mut [PaneGroup]) {
+    match open {
+        Some(_) => save_the_rest(groups),
+        None => {
+            for group in groups {
+                group.want_saves();
+            }
+        }
+    }
 }
 
 /// Every document, open or held for its save, whose save is wanted or in flight.

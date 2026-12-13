@@ -131,11 +131,7 @@ impl Quit {
         match (asked.subject(), choice) {
             (Subject::Saving, Choice::Discard) => Next::Exit,
             (Subject::Quit, Choice::Discard) => {
-                for item in asked.items() {
-                    if let Some(doc) = groups.iter_mut().find_map(|g| g.doc_by_id_mut(item.doc)) {
-                        doc.drop_save();
-                    }
-                }
+                confirm::save_the_rest(groups);
                 self.begin(now);
                 Next::Wait
             }
@@ -448,6 +444,208 @@ mod tests {
         assert_eq!((again.subject(), again.items().len()), (&switch, 2));
         // A tab's own panel is left alone.
         assert!(quit.ask(Some(&Subject::Tab), &groups).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quitting_without_saving_waits_for_no_save_of_a_note_it_asked_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("failed-before");
+        let (locked, open) = (dir.join("locked"), dir.join("open"));
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::create_dir_all(&open).unwrap();
+        let (plans, inbox) = (locked.join("Plans.md"), open.join("Inbox.md"));
+        std::fs::write(&plans, "v1\n").unwrap();
+        std::fs::write(&inbox, "v1\n").unwrap();
+        // The save of Plans fails before the close.
+        let mut groups = edited(&plans);
+        let mut desk = FileDesk::default();
+        groups[0].want_saves();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let settled = desk.serve_inline(&mut groups, 0);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(settled.at_risk);
+        groups[1].open_loaded(&inbox);
+        groups[1].active_doc_mut().text.insert_str("typed ");
+
+        // The close asks about Plans. Under the question only the save of Inbox
+        // goes out, and the lane holds it.
+        let mut quit = Quit::Running;
+        let t0 = Instant::now();
+        let Next::Ask(asked) = quit.close(t0, &mut groups, desk.departing()) else {
+            panic!("the note whose save failed is asked about");
+        };
+        let names: Vec<&str> = asked.items().iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Plans"]);
+        let mut sent = Vec::new();
+        desk.pump(&mut groups, 0, Instant::now(), &mut |_, request| {
+            sent.push(request);
+            Ok(())
+        });
+        assert!(
+            matches!(sent.as_slice(), [file::Request::Save(job)] if job.path == inbox),
+            "no save goes out for the note asked about"
+        );
+
+        // Quit without saving waits for Inbox alone, and Plans is not written.
+        assert!(matches!(
+            quit.answer(&asked, Choice::Discard, t0, &mut groups),
+            Next::Wait
+        ));
+        assert_eq!(desk.saving(&groups), 1);
+        for request in sent {
+            let settled = desk.answer(file::serve(request), &mut groups, 2);
+            assert!(!settled.at_risk);
+        }
+        assert_eq!(
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
+            Step::SaveLayout
+        );
+        assert_eq!(std::fs::read_to_string(&plans).unwrap(), "v1\n");
+        assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "typed v1\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A note in locked whose save has failed, open and edited in the first of
+    /// two panes. The folder is writable again.
+    fn failed(locked: &Path, desk: &mut FileDesk) -> (PathBuf, [PaneGroup; 2]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(locked).unwrap();
+        let path = locked.join("Plans.md");
+        std::fs::write(&path, "v1\n").unwrap();
+        let mut groups = edited(&path);
+        groups[0].want_saves();
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let settled = desk.serve_inline(&mut groups, 0);
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(settled.at_risk);
+        (path, groups)
+    }
+
+    /// The requests a pass sends, which the lane then holds.
+    fn sent(desk: &mut FileDesk, groups: &mut [PaneGroup]) -> Vec<file::Request> {
+        let mut sent = Vec::new();
+        desk.pump(groups, 0, Instant::now(), &mut |_, request| {
+            sent.push(request);
+            Ok(())
+        });
+        sent
+    }
+
+    #[test]
+    fn the_autosave_leaves_a_note_alone_while_a_panel_asks_about_it() {
+        let dir = temp_dir("autosave-under");
+        let mut desk = FileDesk::default();
+        let (path, mut groups) = failed(&dir.join("locked"), &mut desk);
+        let mut quit = Quit::Running;
+        let t0 = Instant::now();
+        let Next::Ask(asked) = quit.close(t0, &mut groups, desk.departing()) else {
+            panic!("the note whose save failed is asked about");
+        };
+        // The idle autosave fires, or the focus leaves, with the panel up.
+        confirm::save_all(Some(&asked), &mut groups);
+        assert!(sent(&mut desk, &mut groups).is_empty());
+        assert!(matches!(
+            quit.answer(&asked, Choice::Discard, t0, &mut groups),
+            Next::Wait
+        ));
+        assert_eq!(
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
+            Step::SaveLayout
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
+
+        // With no panel up, the autosave tries the failed save again.
+        let (path, mut groups) = failed(&dir.join("again"), &mut desk);
+        confirm::save_all(None, &mut groups);
+        let retry = sent(&mut desk, &mut groups);
+        assert!(matches!(retry.as_slice(), [file::Request::Save(job)] if job.path == path));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_note_whose_save_lands_while_the_close_asks_is_saved_before_the_quit() {
+        let dir = temp_dir("lands-under");
+        let mut desk = FileDesk::default();
+        let (path, mut groups) = failed(&dir.join("locked"), &mut desk);
+        // The autosave tries again, the lane holds that save, and more is typed.
+        confirm::save_all(None, &mut groups);
+        let retry = sent(&mut desk, &mut groups);
+        assert_eq!(retry.len(), 1);
+        groups[0].active_doc_mut().text.insert_str("more ");
+        let mut quit = Quit::Running;
+        let t0 = Instant::now();
+        let Next::Ask(asked) = quit.close(t0, &mut groups, desk.departing()) else {
+            panic!("the note whose save failed is asked about");
+        };
+        assert!(sent(&mut desk, &mut groups).is_empty());
+        // The save in flight is written under the panel, without the last words.
+        for request in retry {
+            let settled = desk.answer(file::serve(request), &mut groups, 2);
+            assert!(!settled.at_risk);
+        }
+        assert!(confirm::at_risk(&groups).next().is_none());
+        // The answer finds the note no longer at risk, and the quit waits for the
+        // save of what was typed since.
+        assert!(matches!(
+            quit.answer(&asked, Choice::Discard, t0, &mut groups),
+            Next::Wait
+        ));
+        assert_eq!(desk.saving(&groups), 1);
+        assert!(!desk.serve_inline(&mut groups, 0).at_risk);
+        assert_eq!(
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
+            Step::SaveLayout
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            groups[0].text.text()
+        );
+        assert!(groups[0].text.text().contains("more "));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quitting_without_saving_lets_go_of_the_notes_the_panel_only_counted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("counted");
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        for n in 0..=confirm::MAX_LISTED {
+            let path = dir.join(format!("Note {n:02}.md"));
+            std::fs::write(&path, "v1\n").unwrap();
+            groups[0].open_loaded(&path);
+        }
+        for doc in groups[0].docs_mut() {
+            doc.text.insert_str("typed ");
+        }
+        // Every save fails, and the idle autosave asks for them all again just
+        // before the close.
+        let mut desk = FileDesk::default();
+        groups[0].want_saves();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let settled = desk.serve_inline(&mut groups, 0);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(settled.at_risk);
+        groups[0].want_saves();
+
+        let mut quit = Quit::Running;
+        let t0 = Instant::now();
+        let Next::Ask(asked) = quit.close(t0, &mut groups, desk.departing()) else {
+            panic!("the notes are asked about");
+        };
+        assert_eq!(
+            (asked.items().len(), asked.more()),
+            (confirm::MAX_LISTED, 1)
+        );
+        assert!(matches!(
+            quit.answer(&asked, Choice::Discard, t0, &mut groups),
+            Next::Wait
+        ));
+        assert_eq!(desk.saving(&groups), 0, "the counted note is let go too");
+        assert_eq!(
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
+            Step::SaveLayout
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

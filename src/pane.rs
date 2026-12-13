@@ -1557,8 +1557,8 @@ impl EditorPane {
         self.work.reload = None;
     }
 
-    /// Drop a save that is wanted and not yet sent, the user having chosen to let
-    /// the text go.
+    /// Drop a save that is wanted and not yet sent: the text waits on a panel's
+    /// answer, or the user chose to let it go.
     pub(crate) fn drop_save(&mut self) {
         self.work.save.wanted = false;
     }

@@ -6,9 +6,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::config::{self, Config};
-use crate::file::{self, FileLock};
 use crate::icon::{self, ChipPx, VaultIcon};
 use crate::lane::Outbox;
+use crate::lane::disk::{self, FileLock};
 use crate::platform::error::{Error, Result};
 use crate::render::image::{self, Image, Limits};
 use crate::store::{self, Session};
@@ -246,7 +246,7 @@ fn add_vault(path: &Path, vault: &Path) -> Result<()> {
         text.push('\n');
     }
     text.push_str(&line);
-    file::save_atomic(path, text.as_bytes())?;
+    disk::save_atomic(path, text.as_bytes())?;
     Ok(())
 }
 
@@ -281,7 +281,7 @@ fn save_session(path: &Path, session: &Session) -> Result<()> {
     }
     let _lock = FileLock::acquire(&path.with_file_name(store::LOCK_FILENAME));
     let merged = store::merged_session(&load_session(path), session);
-    file::save_atomic(path, &store::encode(&merged)?)?;
+    disk::save_atomic(path, &store::encode(&merged)?)?;
     Ok(())
 }
 
@@ -308,7 +308,7 @@ fn paste_icon(
     let baked =
         bake(&picture, &icon, px).ok_or_else(|| Error::msg("the picture has no square to show"))?;
     std::fs::create_dir_all(&folder)?;
-    file::save_atomic(&icon.source, bytes)?;
+    disk::save_atomic(&icon.source, bytes)?;
     for other in image::extensions().filter(|other| *other != ext) {
         let _ = std::fs::remove_file(folder.join(icon::file_name(vault, other)));
     }
@@ -838,7 +838,7 @@ mod tests {
         let dir = tmp_dir("held");
         let wake = Wake::new().expect("wake");
         let lane = state_lane(&wake, dir.clone());
-        let lock = crate::file::FileLock::acquire(&dir.join(store::LOCK_FILENAME))
+        let lock = crate::lane::disk::FileLock::acquire(&dir.join(store::LOCK_FILENAME))
             .expect("hold the state lock");
         let mut desk = SessionDesk::default();
         desk.want(snapshot(Some("/a"), 640));

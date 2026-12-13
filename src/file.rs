@@ -9,25 +9,15 @@
 //!   normalizes every `\r\n` and lone `\r` to `\n`, and records the file's
 //!   original conventions in a [`FileFormat`] so a round-trip preserves them.
 //! - [`encode`] is its inverse: it re-applies the recorded line ending and BOM.
-//! - [`save_atomic`] replaces a file's contents durably, by writing a sibling temp
-//!   file, flushing it to disk, renaming it over the target, and flushing the
-//!   directory entry the rename wrote. A reader, or a crash, sees either the old
-//!   file or the complete new one, never a half-written one, and a save that
-//!   returned has survived a power loss.
-//! - [`FileLock`] serializes a read-modify-write against another instance, for
-//!   the files two bnknotes share (the state file, the config's vault list).
+//! - [`DiskSnapshot`] is a file's identity, which tells a change made outside the
+//!   editor.
 //!
-//! `decode`/`encode` are pure functions of bytes, so they are exhaustively unit
-//! tested without touching the filesystem; only `save_atomic` does real I/O.
+//! Everything here is a pure function of bytes; the writes that use it run on the
+//! lanes.
 
-use std::ffi::OsString;
-use std::fs::File;
-use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
 use crate::platform::error::{Error, Result};
-use crate::platform::ffi;
 
 /// The UTF-8 byte-order mark. Some editors prepend it; we strip it on load and,
 /// if it was present, restore it on save.
@@ -82,16 +72,6 @@ pub struct DiskSnapshot {
 }
 
 impl DiskSnapshot {
-    /// The file's current on-disk state, or `None` when it does not exist: a
-    /// buffer whose file has not been saved yet, or one deleted under us. A
-    /// `None` to `Some` transition (or the reverse) is itself a change.
-    #[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
-    pub fn of(path: &Path) -> Option<Self> {
-        std::fs::metadata(path)
-            .ok()
-            .map(|m| Self::from_metadata(&m))
-    }
-
     /// The identity metadata describes, for a file already open.
     pub fn from_metadata(m: &std::fs::Metadata) -> Self {
         Self {
@@ -196,103 +176,9 @@ pub fn normalize_newlines(s: &str) -> String {
     out
 }
 
-/// Write `bytes` to `path` durably: stage them in a sibling temp file in the same
-/// directory, flush to disk, rename over the target, then flush the directory. The
-/// rename is atomic on a single filesystem, so a reader or a crash never sees a
-/// partially-written file, and the directory flush is what keeps a crash just after
-/// the save from reverting the file to its previous contents. The temp file is
-/// removed on any failure.
-///
-/// Returns the identity of the file now at path, taken from the temp file before
-/// the rename, so a writer that replaces the file straight after is not mistaken
-/// for this save.
-#[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
-pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<DiskSnapshot> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| Error::msg("cannot save: path has no file name"))?;
-    // A dotfile sibling (".name.tmp.<tid>") in the target's directory, so the
-    // rename stays on the same filesystem and the temp name will not collide
-    // with the target or with a save made by another process or thread.
-    let mut tmp_name = OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(format!(".tmp.{}", ffi::thread_id()));
-    let tmp = path.with_file_name(tmp_name);
-
-    match write_then_rename(&tmp, path, bytes) {
-        Ok(disk) => Ok(disk),
-        Err(e) => {
-            // Best effort: don't leave the staging file behind on failure.
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
-
-/// An exclusive advisory lock over `path`, held across one read-modify-write so
-/// two instances rewriting the same file serialize rather than clobber each
-/// other. It guards a sibling lock file rather than the file being written, whose
-/// inode [`save_atomic`] replaces by rename; the kernel releases the lock when the
-/// file closes, so a crashed holder never wedges the others. Best-effort: if the
-/// lock cannot be taken (no parent directory, or a filesystem without flock), the
-/// caller proceeds unlocked rather than not at all.
-pub struct FileLock {
-    _file: File,
-}
-
-impl FileLock {
-    /// Take the lock at `path`, creating the lock file if it is not there.
-    #[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
-    pub fn acquire(path: &Path) -> Option<Self> {
-        let file = File::create(path).ok()?;
-        file.lock().ok()?;
-        Some(Self { _file: file })
-    }
-}
-
-#[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
-fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<DiskSnapshot> {
-    let mut file = File::create(tmp)?;
-    file.write_all(bytes)?;
-    // Carry the target's permission bits onto the temp before it replaces it.
-    // `File::create` makes the temp 0644 (& umask), so without this a private
-    // 0600 note would silently become world-readable after the rename. A
-    // brand-new file (no existing target) keeps the default permissions.
-    if let Ok(meta) = std::fs::metadata(path) {
-        file.set_permissions(meta.permissions())?;
-    }
-    // Flush the contents to disk before the rename publishes them, so the
-    // renamed file is never an empty or truncated placeholder.
-    file.sync_all()?;
-    drop(file);
-    // Read once the temp is closed, which is when some servers settle its mtime.
-    // The temp's name is this thread's own, and a rename keeps the device, inode,
-    // size and mtime.
-    let disk = DiskSnapshot::from_metadata(&std::fs::metadata(tmp)?);
-    std::fs::rename(tmp, path)?;
-    sync_parent_dir(path);
-    Ok(disk)
-}
-
-/// Flush the directory entry the rename just wrote, so a crash straight after a save
-/// cannot leave the previous version in place. Best effort: the bytes are already on
-/// disk and the rename has happened, so a directory that cannot be opened or synced
-/// (a filesystem that does not support it) is not a failed save.
-#[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
-fn sync_parent_dir(path: &Path) {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return;
-    };
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::file::*;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     #[test]
     fn detects_each_line_ending() {
@@ -366,119 +252,5 @@ mod tests {
     fn encode_roundtrip(bytes: &[u8]) -> Vec<u8> {
         let (text, format) = decode(bytes).unwrap();
         encode(&text, &format)
-    }
-
-    #[test]
-    fn save_atomic_writes_then_replaces_without_leftovers() {
-        let dir = tmp_dir("save_replace");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("note.md");
-
-        save_atomic(&path, b"first").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"first");
-
-        // Overwriting an existing file works and leaves no staging file behind.
-        save_atomic(&path, b"second contents").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"second contents");
-
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name())
-            .filter(|name| name != "note.md")
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temp files left behind: {leftovers:?}"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn save_atomic_preserves_an_existing_files_permissions() {
-        let dir = tmp_dir("save_perms");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("note.md");
-
-        // A private 0600 note must stay 0600 after a save, not revert to the
-        // temp file's default 0644.
-        save_atomic(&path, b"secret").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        save_atomic(&path, b"still secret").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "permissions survive an atomic save");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_save_succeeds_even_when_the_directory_cannot_be_flushed() {
-        let dir = tmp_dir("save_nosync");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("note.md");
-        save_atomic(&path, b"first").unwrap();
-
-        // Durability is best effort: by the time the directory is flushed the bytes
-        // are written and the rename has happened, so a directory that cannot be
-        // opened (here: no read permission on it) must not turn a completed save into
-        // an error. Running as root the open succeeds instead and the flush happens;
-        // either way the save returns Ok, which is what this pins.
-        let before = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let result = save_atomic(&path, b"second");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(before)).unwrap();
-
-        assert!(result.is_ok(), "the save itself must still succeed");
-        assert_eq!(std::fs::read(&path).unwrap(), b"second");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn disk_snapshot_tracks_existence_and_change() {
-        let dir = tmp_dir("snapshot");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("note.md");
-
-        // A file that does not exist yet snapshots to None.
-        assert_eq!(DiskSnapshot::of(&path), None);
-
-        save_atomic(&path, b"first").unwrap();
-        let a = DiskSnapshot::of(&path).expect("exists after save");
-        // A re-stat with nothing touched is equal to itself.
-        assert_eq!(DiskSnapshot::of(&path), Some(a));
-
-        // A different-length write changes the size, so the snapshot differs.
-        save_atomic(&path, b"second, longer").unwrap();
-        let b = DiskSnapshot::of(&path).expect("still exists");
-        assert_ne!(a, b, "a rewrite must change the snapshot");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn disk_snapshot_notices_an_atomic_replace_with_identical_content() {
-        // The subtle case: another editor replaces the file with byte-identical
-        // content via rename. Size and (often) mtime match, but the inode does
-        // not, so the snapshot still reports a change.
-        let dir = tmp_dir("snapshot_replace");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("note.md");
-
-        save_atomic(&path, b"same").unwrap();
-        let before = DiskSnapshot::of(&path).unwrap();
-
-        // A fresh inode carrying the same bytes, renamed over the target.
-        save_atomic(&path, b"same").unwrap();
-        let after = DiskSnapshot::of(&path).unwrap();
-        assert_ne!(before, after, "an inode swap must register as a change");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A unique scratch directory under the system temp dir, distinct per test
-    /// name so parallel tests in one process do not collide.
-    fn tmp_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bnknotes-{}-{}", std::process::id(), name))
     }
 }

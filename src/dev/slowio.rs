@@ -39,6 +39,10 @@ enum Step {
     Move(u32, u32),
     Click(u32, u32),
     RightClick(u32, u32),
+    /// The left button goes down at a point and stays down, for a drag.
+    Press(u32, u32),
+    /// The left button comes up at a point.
+    Release(u32, u32),
     Tap(u32),
     Ctrl(u32),
     CtrlShift(u32),
@@ -68,6 +72,8 @@ fn parse_steps(args: &[String]) -> std::result::Result<Vec<Step>, String> {
             "move" => Step::Move(number(arg("x")?)?, number(arg("y")?)?),
             "click" => Step::Click(number(arg("x")?)?, number(arg("y")?)?),
             "rclick" => Step::RightClick(number(arg("x")?)?, number(arg("y")?)?),
+            "press" => Step::Press(number(arg("x")?)?, number(arg("y")?)?),
+            "release" => Step::Release(number(arg("x")?)?, number(arg("y")?)?),
             "tap" => Step::Tap(named_key(&arg("a key")?)?),
             "ctrl" => Step::Ctrl(named_key(&arg("a key")?)?),
             "ctrlshift" => Step::CtrlShift(named_key(&arg("a key")?)?),
@@ -157,6 +163,8 @@ pub(crate) fn run_drive(args: &[String]) -> Result<()> {
             Step::Move(x, y) => connected(&mut devices)?.move_to(x, y)?,
             Step::Click(x, y) => connected(&mut devices)?.click(BTN_LEFT, x, y)?,
             Step::RightClick(x, y) => connected(&mut devices)?.click(BTN_RIGHT, x, y)?,
+            Step::Press(x, y) => connected(&mut devices)?.button(BTN_LEFT, PRESSED, x, y)?,
+            Step::Release(x, y) => connected(&mut devices)?.button(BTN_LEFT, RELEASED, x, y)?,
             Step::Tap(code) => connected(&mut devices)?.chord(&[], code)?,
             Step::Ctrl(code) => connected(&mut devices)?.chord(&[(KEY_CTRL, MOD_CTRL)], code)?,
             Step::CtrlShift(code) => connected(&mut devices)?
@@ -372,15 +380,26 @@ impl Input {
     fn click(&mut self, button: u32, x: u32, y: u32) -> Result<()> {
         self.move_to(x, y)?;
         for state in [PRESSED, RELEASED] {
-            let time = self.time();
-            self.conn.request(
-                self.pointer,
-                POINTER_BUTTON,
-                &[Arg::Uint(time), Arg::Uint(button), Arg::Uint(state)],
-            );
-            self.conn.request(self.pointer, POINTER_FRAME, &[]);
+            self.press(button, state);
         }
         self.settle()
+    }
+
+    /// Move to a point, then press or release button there.
+    fn button(&mut self, button: u32, state: u32, x: u32, y: u32) -> Result<()> {
+        self.move_to(x, y)?;
+        self.press(button, state);
+        self.settle()
+    }
+
+    fn press(&mut self, button: u32, state: u32) {
+        let time = self.time();
+        self.conn.request(
+            self.pointer,
+            POINTER_BUTTON,
+            &[Arg::Uint(time), Arg::Uint(button), Arg::Uint(state)],
+        );
+        self.conn.request(self.pointer, POINTER_FRAME, &[]);
     }
 
     fn move_to(&mut self, x: u32, y: u32) -> Result<()> {
@@ -1127,12 +1146,14 @@ MARK 4000 close
         let args = |line: &str| -> Vec<String> { line.split(' ').map(str::to_string).collect() };
         assert_eq!(
             parse_steps(&args(
-                "move 640 400 click 100 81 ctrl s tap esc quiet sleep 250"
+                "move 640 400 click 100 81 press 1 2 release 3 4 ctrl s tap esc quiet sleep 250"
             ))
             .unwrap(),
             [
                 Step::Move(640, 400),
                 Step::Click(100, 81),
+                Step::Press(1, 2),
+                Step::Release(3, 4),
                 Step::Ctrl(31),
                 Step::Tap(1),
                 Step::Quiet,

@@ -30,3 +30,9 @@
 0	quit with a save waiting
 7	relaunch with the saved tabs: first pass
 0	relaunch with the saved tabs
+0	tree: new note
+4	paste a picture
+0	tree: rename
+4	tree: drag a note onto a folder
+8	switch to the tab with the link
+0	click a file: link

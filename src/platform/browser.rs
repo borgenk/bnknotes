@@ -406,19 +406,23 @@ pub fn vet(url: &str) -> Result<String> {
     }
 }
 
-/// Open a vetted target in the default browser via `xdg-open`, detached from the
-/// app. `xdg-open` launches the handler and exits almost immediately; it is reaped
-/// on a short-lived detached thread so it never lingers as a zombie and the launch
-/// never blocks the event loop.
+/// Open a vetted target in the default browser via xdg-open. The opener is started
+/// and reaped on a short-lived thread of its own, so the caller waits for neither,
+/// and a failure to start is reported on that thread.
 #[allow(
     clippy::disallowed_methods,
-    reason = "reached only through launch, which only a lane may call"
+    reason = "the opener starts and is reaped on its own thread"
 )]
 pub fn launch(target: &str, token: Option<&str>) -> Result<()> {
-    let mut child = opener(target, token).spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    let mut command = opener(target, token);
+    std::thread::Builder::new()
+        .name("opener".into())
+        .spawn(move || match command.spawn() {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(e) => eprintln!("xdg-open: {e}"),
+        })?;
     Ok(())
 }
 

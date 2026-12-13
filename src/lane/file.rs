@@ -1,19 +1,20 @@
-//! The file lane: note reads, writes and checks, one request at a time. On the
-//! frame side each document holds what it wants and has in flight, and FileDesk
-//! sends it within its caps and routes each answer back.
+//! The file lane: note reads, writes and checks, tree edits, pasted pictures and file link targets,
+//! one request at a time. On the frame side each document holds what it wants and has in flight,
+//! and FileDesk sends it within its caps and routes each answer back.
 
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::file::{self, DiskSnapshot, FileFormat};
-use crate::lane::vault::Moved;
-use crate::lane::{HELD_AFTER, Outbox};
+use crate::lane::vault::{FileWatch, Moved};
+use crate::lane::{HELD_AFTER, Outbox, disk};
 use crate::pane::{DocId, EditorPane, PaneGroup};
-use crate::platform::error::{Error, Result};
-use crate::platform::ffi::O_NONBLOCK;
+use crate::platform::browser;
+use crate::platform::error::Result;
+use crate::platform::ffi;
+use crate::render::image::ATTACHMENT_DIRS;
 use crate::rope::Rope;
+use crate::tree::{EntryError, EntryOp};
 
 /// The largest note the editor opens. A bigger file is refused by its size before
 /// a byte of it is read.
@@ -34,6 +35,11 @@ const MAX_OUTSTANDING: usize = 32;
 const MAX_LOADS: usize = 4;
 
 const _: () = assert!(MAX_OUTSTANDING < QUEUE, "room for one-shot requests");
+
+/// How many same-second names a pasted picture tries before giving up. A second
+/// paste inside one second takes the first counter; a hundred of them is not a
+/// person pasting.
+const MAX_ATTACHMENT_TRIES: u32 = 100;
 
 /// A note's text as read, with what it takes to write it back.
 #[derive(Debug)]
@@ -68,6 +74,21 @@ pub(crate) enum SaveOutcome {
     Failed(String),
 }
 
+/// A pasted picture to file in a vault.
+pub(crate) struct PictureJob {
+    /// The document whose caret the embed goes at once the file is written.
+    pub doc: DocId,
+    /// The text version and the selection the paste was made over, if any. The
+    /// answer carries it back for the embed.
+    pub replaces: Option<(u64, (usize, usize))>,
+    pub vault: PathBuf,
+    pub bytes: Vec<u8>,
+    /// The extension of the bytes' own format.
+    pub ext: &'static str,
+    /// The local time of the paste, YYYYMMDDHHMMSS.
+    pub stamp: String,
+}
+
 /// What a check of an open note found.
 #[derive(Debug)]
 pub(crate) enum Seen {
@@ -96,12 +117,26 @@ pub(crate) enum Request {
         known: Option<DiskSnapshot>,
         clean: bool,
     },
+    /// known is None for a document whose text was never read.
     Follow {
         doc: DocId,
         ticket: u32,
         from: PathBuf,
         to: PathBuf,
-        known: DiskSnapshot,
+        known: Option<DiskSnapshot>,
+    },
+    /// Work asked for once, sent at once outside the documents' caps.
+    WritePicture(Box<PictureJob>),
+    /// A tree edit, numbered op.
+    Entry {
+        op: u32,
+        edit: EntryOp,
+    },
+    /// A file: link to check on disk and open, with the compositor's activation
+    /// token for the click when it gave one.
+    OpenLink {
+        url: String,
+        token: Option<String>,
     },
 }
 
@@ -128,38 +163,58 @@ pub(crate) enum Answer {
         ticket: u32,
         same_file: bool,
     },
+    /// The name a pasted picture was filed under, for the embed in doc over the
+    /// selection the paste replaces.
+    PictureWritten {
+        doc: DocId,
+        replaces: Option<(u64, (usize, usize))>,
+        result: std::result::Result<String, String>,
+    },
+    /// The path tree edit op made or renamed to.
+    EntryDone {
+        op: u32,
+        result: std::result::Result<PathBuf, EntryError>,
+    },
+    /// A file: link's opener started, or why the link was refused.
+    LinkOpened {
+        result: std::result::Result<(), String>,
+    },
 }
 
 impl Request {
-    /// The request in flight, as the desk counts it.
-    fn sent(&self) -> Sent {
+    /// The document request in flight, as the desk counts it. None for work asked
+    /// for once, which the desk does not count.
+    fn sent(&self, tag: u64) -> Option<Sent> {
         let (doc, ticket, load) = match self {
             Request::Load { doc, ticket, .. } => (*doc, *ticket, true),
             Request::Save(job) => (job.doc, job.ticket, false),
             Request::Check { doc, ticket, .. } | Request::Follow { doc, ticket, .. } => {
                 (*doc, *ticket, false)
             }
+            Request::WritePicture(_) | Request::Entry { .. } | Request::OpenLink { .. } => {
+                return None;
+            }
         };
-        Sent { doc, ticket, load }
+        Some(Sent {
+            doc,
+            ticket,
+            load,
+            tag,
+        })
     }
 }
 
 impl Answer {
-    pub fn doc(&self) -> DocId {
+    /// The document and ticket a document request's answer carries.
+    fn ticket(&self) -> Option<(DocId, u32)> {
         match self {
-            Answer::Loaded { doc, .. }
-            | Answer::Saved { doc, .. }
-            | Answer::Checked { doc, .. }
-            | Answer::Followed { doc, .. } => *doc,
-        }
-    }
-
-    fn ticket(&self) -> u32 {
-        match self {
-            Answer::Loaded { ticket, .. }
-            | Answer::Saved { ticket, .. }
-            | Answer::Checked { ticket, .. }
-            | Answer::Followed { ticket, .. } => *ticket,
+            Answer::Loaded { doc, ticket, .. }
+            | Answer::Saved { doc, ticket, .. }
+            | Answer::Checked { doc, ticket, .. }
+            | Answer::Followed { doc, ticket, .. } => Some((*doc, *ticket)),
+            Answer::PictureWritten { .. }
+            | Answer::EntryDone { .. }
+            | Answer::LinkOpened { .. } => None,
         }
     }
 }
@@ -197,7 +252,21 @@ pub(crate) fn serve(request: Request) -> Answer {
         } => Answer::Followed {
             doc,
             ticket,
-            same_file: follow(&from, &to, &known),
+            same_file: follow(&from, &to, known.as_ref()),
+        },
+        Request::WritePicture(job) => Answer::PictureWritten {
+            doc: job.doc,
+            replaces: job.replaces,
+            result: write_picture(&job),
+        },
+        Request::Entry { op, edit } => Answer::EntryDone {
+            op,
+            result: entry(&edit),
+        },
+        Request::OpenLink { url, token } => Answer::LinkOpened {
+            result: link_target(&url).and_then(|target| {
+                browser::launch(&target, token.as_deref()).map_err(|e| e.to_string())
+            }),
         },
     }
 }
@@ -222,39 +291,13 @@ pub(crate) fn load(path: &Path) -> std::result::Result<Loaded, String> {
 }
 
 fn read(path: &Path) -> Result<Loaded> {
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(path);
-    let mut f = match opened {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(Loaded {
-                text: String::new(),
-                format: FileFormat::default(),
-                disk: None,
-            });
-        }
-        Err(e) => return Err(e.into()),
+    let Some((bytes, meta)) = disk::read_regular(path, MAX_FILE_BYTES)? else {
+        return Ok(Loaded {
+            text: String::new(),
+            format: FileFormat::default(),
+            disk: None,
+        });
     };
-    let meta = f.metadata()?;
-    if !meta.is_file() {
-        return Err(Error::msg("not a regular file"));
-    }
-    let too_big = || {
-        Error::msg(format!(
-            "the file is larger than {} MiB",
-            MAX_FILE_BYTES / (1024 * 1024)
-        ))
-    };
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(too_big());
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    (&mut f).take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(too_big());
-    }
     let (text, format) = file::decode(&bytes)?;
     Ok(Loaded {
         text,
@@ -273,7 +316,7 @@ pub(crate) fn save(job: &SaveJob) -> SaveOutcome {
         return SaveOutcome::Conflict(current);
     }
     let bytes = file::encode(&job.text.to_string(), &job.format);
-    match file::save_atomic(&job.path, &bytes) {
+    match disk::save_atomic(&job.path, &bytes) {
         Ok(disk) => SaveOutcome::Written(disk),
         Err(e) => SaveOutcome::Failed(e.to_string()),
     }
@@ -297,11 +340,77 @@ pub(crate) fn check(path: &Path, known: Option<DiskSnapshot>, clean: bool) -> Se
 }
 
 /// Whether a move from from to to carried the file known: nothing is left at from,
-/// and the file at to is the same one (same device and inode). A stale event, or
-/// another file taking the name, moves nothing.
-pub(crate) fn follow(from: &Path, to: &Path, known: &DiskSnapshot) -> bool {
+/// and the file at to is the same device and inode. With no file known, any file
+/// at to is the one to read.
+pub(crate) fn follow(from: &Path, to: &Path, known: Option<&DiskSnapshot>) -> bool {
     std::fs::symlink_metadata(from).is_err()
-        && DiskSnapshot::of(to).is_some_and(|s| s.same_file(known))
+        && DiskSnapshot::of(to).is_some_and(|s| known.is_none_or(|k| s.same_file(k)))
+}
+
+/// Carry out a tree edit, returning the path it made or renamed to. Nothing on
+/// disk is replaced: a name already taken is EntryError::Exists.
+pub(crate) fn entry(op: &EntryOp) -> std::result::Result<PathBuf, EntryError> {
+    match op {
+        EntryOp::NewNote(path) => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            Ok(path.clone())
+        }
+        EntryOp::NewFolder(path) => {
+            std::fs::create_dir(path)?;
+            Ok(path.clone())
+        }
+        EntryOp::Rename { from, to, .. } | EntryOp::Move { from, to, .. } => {
+            ffi::rename_no_replace(from, to)?;
+            Ok(to.clone())
+        }
+    }
+}
+
+/// What a file: link reaches on disk, as the opener is handed it, or why it is
+/// refused: a launcher, a program, or nothing at all.
+pub(crate) fn link_target(url: &str) -> std::result::Result<String, String> {
+    browser::vet(url).map_err(|e| e.to_string())
+}
+
+/// File job's picture in the attachment folder its vault keeps, under a name no
+/// file there has yet, and return that name. The write is atomic.
+pub(crate) fn write_picture(job: &PictureJob) -> std::result::Result<String, String> {
+    let dir = attachment_dir(&job.vault);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (name, path) = free_attachment_name(&dir, &job.stamp, job.ext)
+        .ok_or_else(|| "no free name for the pasted image".to_string())?;
+    disk::save_atomic(&path, &job.bytes).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+/// The folder vault files pasted pictures in: the first of the folders searched
+/// for embeds that the vault already has, so a picture lands beside the vault's
+/// others, or the first of them for a vault with none.
+fn attachment_dir(vault: &Path) -> PathBuf {
+    ATTACHMENT_DIRS
+        .iter()
+        .map(|name| vault.join(name))
+        .find(|dir| dir.is_dir())
+        .unwrap_or_else(|| vault.join(ATTACHMENT_DIRS[0]))
+}
+
+/// A name no file in dir has yet, and the path to write it at: "Pasted image
+/// <stamp>.<ext>", then the same with a counter, since the stamp counts only to
+/// the second. None past MAX_ATTACHMENT_TRIES of them.
+fn free_attachment_name(dir: &Path, stamp: &str, ext: &str) -> Option<(String, PathBuf)> {
+    (0..MAX_ATTACHMENT_TRIES)
+        .map(|n| match n {
+            0 => format!("Pasted image {stamp}.{ext}"),
+            _ => format!("Pasted image {stamp} {n}.{ext}"),
+        })
+        .map(|name| {
+            let path = dir.join(&name);
+            (name, path)
+        })
+        .find(|(_, path)| !path.exists())
 }
 
 /// A document that left its tab strip with a save wanted or in flight. It is held
@@ -351,6 +460,29 @@ pub(crate) struct FileDesk {
     /// lane. Set at a switch and when a request for such a vault goes out, and
     /// kept while requests are in flight.
     held_check: Option<Instant>,
+    /// The tree edit started, at most one. The documents inside an entry it renames
+    /// or moves hold their loads, saves and checks until it answers, then make them
+    /// at their new paths.
+    entry: Option<EntryWork>,
+    next_op: u32,
+}
+
+/// A tree edit, numbered op. It goes to the lane once no document inside its
+/// entry has a save in flight and nothing for a vault left behind is in flight,
+/// since a save landing after the rename would make a note at the old path.
+struct EntryWork {
+    op: u32,
+    edit: EntryOp,
+    sent: bool,
+}
+
+impl EntryWork {
+    /// Whether doc is inside the entry this edit renames or moves.
+    fn holds(&self, doc: &EditorPane) -> bool {
+        self.edit
+            .renames()
+            .is_some_and(|(from, _)| doc.path.as_deref().is_some_and(|p| p.starts_with(from)))
+    }
 }
 
 /// What a document has for the lane of one kind, cut and marked in flight.
@@ -360,12 +492,14 @@ type Take = fn(&mut EditorPane) -> Option<Request>;
 /// queue has no room.
 pub(crate) type ToLane<'a> = dyn FnMut(u64, Request) -> std::result::Result<(), Request> + 'a;
 
-/// One request in flight on the lane's current thread.
+/// One request in flight on the lane's current thread, made under vault
+/// generation tag.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Sent {
     doc: DocId,
     ticket: u32,
     load: bool,
+    tag: u64,
 }
 
 /// The requests in flight on the lane's current thread, at most MAX_OUTSTANDING.
@@ -387,10 +521,10 @@ impl Counts {
         let Some(request) = take(doc) else {
             return true;
         };
-        let sent = request.sent();
+        let sent = request.sent(tag);
         match send(tag, request) {
             Ok(()) => {
-                self.sent.push(sent);
+                self.sent.extend(sent);
                 true
             }
             Err(request) => {
@@ -413,14 +547,21 @@ impl Counts {
     fn loads_full(&self) -> bool {
         self.sent.iter().filter(|s| s.load).count() >= MAX_LOADS
     }
+
+    /// Whether a request made for a vault other than current is in flight.
+    fn left_behind(&self, current: u64) -> bool {
+        self.sent.iter().any(|s| s.tag != current)
+    }
 }
 
 impl FileDesk {
-    /// The vault changed at now: the requests made for the one left may hold the
-    /// lane, and are looked at once HELD_AFTER has run.
-    pub fn switched(&mut self, now: Instant) {
+    /// The vault changed at now: requests made for the one left may hold the
+    /// lane, and are looked at once HELD_AFTER has run. A tree edit that has not
+    /// gone to the lane yet is dropped and handed back.
+    pub fn switched(&mut self, now: Instant) -> Option<EntryOp> {
         self.vault = self.vault.wrapping_add(1);
         self.held_check = Some(now + HELD_AFTER);
+        self.entry.take_if(|work| !work.sent).map(|work| work.edit)
     }
 
     /// When the frame loop should call check_due next.
@@ -452,12 +593,18 @@ impl FileDesk {
         true
     }
 
-    /// The lane moved to a new thread, the old one held by a call for a vault the
-    /// window has left. What was in flight stays with the old thread, which still
-    /// answers it, and the open documents ask for their reads again on the new one.
+    /// The lane moved to a new thread. What was in flight stays with the old
+    /// thread, which still answers it. The open documents ask for their reads
+    /// again on the new one.
     fn replaced(&mut self, groups: &mut [PaneGroup]) {
         self.counts.sent.clear();
-        for doc in groups.iter_mut().flat_map(PaneGroup::docs_mut) {
+        let vault = self.vault;
+        let here = self
+            .departing
+            .iter_mut()
+            .map(|d| &mut d.doc)
+            .filter(|doc| doc.vault_tag(vault) == vault);
+        for doc in groups.iter_mut().flat_map(PaneGroup::docs_mut).chain(here) {
             doc.resend_reads();
         }
     }
@@ -486,9 +633,90 @@ impl FileDesk {
         self.departing.push(Departing { doc, pane });
     }
 
+    /// Send request, work asked for once, under the open vault and outside the
+    /// documents' caps. False when the lane's queue has no room for it.
+    pub fn send_once(&mut self, request: Request, send: &mut ToLane) -> bool {
+        send(self.vault, request).is_ok()
+    }
+
+    /// Start a tree edit, returning its number. None while another is pending. It
+    /// goes to the lane from pump.
+    pub fn start_entry(&mut self, edit: EntryOp) -> Option<u32> {
+        if self.entry.is_some() {
+            return None;
+        }
+        let op = self.next_op;
+        self.next_op = op.wrapping_add(1);
+        self.entry = Some(EntryWork {
+            op,
+            edit,
+            sent: false,
+        });
+        Some(op)
+    }
+
+    /// Drop tree edit op if it has not gone to the lane yet. False once it has,
+    /// when only its answer ends it.
+    pub fn cancel_entry(&mut self, op: u32) -> bool {
+        self.entry
+            .take_if(|work| work.op == op && !work.sent)
+            .is_some()
+    }
+
+    /// Whether a tree edit is started and not answered.
+    pub fn entry_pending(&self) -> bool {
+        self.entry.is_some()
+    }
+
+    /// Tree edit op answered with result: the edit it was, now out of flight. A
+    /// rename or move that happened carries the documents inside the entry, open
+    /// and departing, to their new paths, where their held work goes next.
+    pub fn entry_done(
+        &mut self,
+        op: u32,
+        result: &std::result::Result<PathBuf, EntryError>,
+        groups: &mut [PaneGroup],
+    ) -> Option<EntryOp> {
+        let EntryWork { edit, .. } = self.entry.take_if(|work| work.sent && work.op == op)?;
+        if result.is_ok()
+            && let Some((from, to)) = edit.renames()
+        {
+            let docs = groups
+                .iter_mut()
+                .flat_map(PaneGroup::docs_mut)
+                .chain(self.departing.iter_mut().map(|d| &mut d.doc));
+            for doc in docs {
+                doc.relocate(from, to);
+            }
+        }
+        Some(edit)
+    }
+
     /// The documents held for their saves.
     pub fn departing(&self) -> impl Iterator<Item = &EditorPane> {
         self.departing.iter().map(|d| &d.doc)
+    }
+
+    /// Every open tab's and held document's path, with how the vault lane watches
+    /// its folder: armed for a document of the vault open, kept for one a vault
+    /// switch left behind.
+    pub fn watched<'a>(
+        &'a self,
+        groups: &'a [PaneGroup],
+    ) -> impl Iterator<Item = (&'a Path, FileWatch)> {
+        let vault = self.vault;
+        groups
+            .iter()
+            .flat_map(PaneGroup::docs)
+            .chain(self.departing())
+            .filter_map(move |doc| {
+                let how = if doc.vault_tag(vault) == vault {
+                    FileWatch::Arm
+                } else {
+                    FileWatch::Keep
+                };
+                Some((doc.path.as_deref()?, how))
+            })
     }
 
     /// How many documents, open or departing, have a save wanted or in flight.
@@ -501,9 +729,9 @@ impl FileDesk {
             .count()
     }
 
-    /// Send what the documents want, within the caps: the open vault's saves,
-    /// follows, checks and loads, the focused pane's active tab first, then the
-    /// work of documents from a vault left behind.
+    /// Send what the documents want, within the caps: a tree edit first, then the
+    /// open vault's saves, follows, checks and loads, the focused pane's active tab
+    /// first, then the work of documents from a vault left behind.
     pub fn pump(
         &mut self,
         groups: &mut [PaneGroup],
@@ -516,19 +744,41 @@ impl FileDesk {
             departing,
             vault,
             held_check,
+            entry,
+            ..
         } = self;
         let vault = *vault;
-        let takes: [Take; 3] = [
-            EditorPane::take_save,
-            EditorPane::take_follow,
-            EditorPane::take_check,
+        // A document inside an entry being renamed or moved reads and writes at its
+        // new path once the lane says where that is. A follow is an identity check,
+        // and goes as it is.
+        let ready = entry.as_ref().is_some_and(|work| {
+            !work.sent
+                && !counts.left_behind(vault)
+                && !groups
+                    .iter()
+                    .flat_map(PaneGroup::docs)
+                    .chain(departing.iter().map(|d| &d.doc))
+                    .any(|doc| work.holds(doc) && doc.save_in_flight())
+        });
+        if ready && let Some(work) = entry.as_mut() {
+            let request = Request::Entry {
+                op: work.op,
+                edit: work.edit.clone(),
+            };
+            work.sent = send(vault, request).is_ok();
+        }
+        let held = |doc: &EditorPane| entry.as_ref().is_some_and(|work| work.holds(doc));
+        let takes: [(Take, bool); 3] = [
+            (EditorPane::take_save, true),
+            (EditorPane::take_follow, false),
+            (EditorPane::take_check, true),
         ];
-        for take in takes {
+        for (take, holds) in takes {
             let docs = groups
                 .iter_mut()
                 .flat_map(PaneGroup::docs_mut)
                 .chain(departing.iter_mut().map(|d| &mut d.doc))
-                .filter(|doc| doc.vault_tag(vault) == vault);
+                .filter(|doc| doc.vault_tag(vault) == vault && !(holds && held(doc)));
             for doc in docs {
                 if !counts.offer(doc, take, vault, send) {
                     return;
@@ -542,6 +792,7 @@ impl FileDesk {
             }
             if let Some(doc) = groups.get_mut(g).and_then(PaneGroup::shown_doc_mut)
                 && doc.vault_tag(vault) == vault
+                && !held(doc)
                 && !counts.offer(doc, EditorPane::take_load, vault, send)
             {
                 return;
@@ -552,6 +803,7 @@ impl FileDesk {
                 break;
             }
             if doc.vault_tag(vault) == vault
+                && !held(doc)
                 && !counts.offer(doc, EditorPane::take_load, vault, send)
             {
                 return;
@@ -559,20 +811,21 @@ impl FileDesk {
         }
         // A document back from a vault left behind keeps that vault's tag; a reload
         // it asks for is its only read, within the load cap.
-        let takes: [(Take, bool); 4] = [
-            (EditorPane::take_save, false),
-            (EditorPane::take_follow, false),
-            (EditorPane::take_check, false),
-            (EditorPane::take_load, true),
+        // Each take, whether it is a load, and whether an entry move holds it.
+        let takes: [(Take, bool, bool); 4] = [
+            (EditorPane::take_save, false, true),
+            (EditorPane::take_follow, false, false),
+            (EditorPane::take_check, false, true),
+            (EditorPane::take_load, true, true),
         ];
-        for (take, load) in takes {
+        for (take, load, holds) in takes {
             let docs = groups
                 .iter_mut()
                 .flat_map(PaneGroup::docs_mut)
                 .chain(departing.iter_mut().map(|d| &mut d.doc));
             for doc in docs {
                 let tag = doc.vault_tag(vault);
-                if tag == vault {
+                if tag == vault || (holds && held(doc)) {
                     continue;
                 }
                 if load && counts.loads_full() {
@@ -593,8 +846,10 @@ impl FileDesk {
     /// that is gone, or that a newer request replaced, changes nothing. A departing
     /// document at risk comes back as the last tab of its pane.
     pub fn answer(&mut self, answer: Answer, groups: &mut [PaneGroup], shown: usize) -> Settled {
-        let id = answer.doc();
-        self.counts.answered(id, answer.ticket());
+        let Some((id, ticket)) = answer.ticket() else {
+            return Settled::default();
+        };
+        self.counts.answered(id, ticket);
         if let Some(doc) = groups.iter_mut().find_map(|g| g.doc_by_id_mut(id)) {
             return doc.finish(answer);
         }
@@ -690,6 +945,395 @@ mod tests {
     }
 
     #[test]
+    fn a_name_free_in_the_index_and_taken_on_disk_is_refused_by_the_lane() {
+        let vault = temp_dir("taken-on-disk");
+        let tree = crate::tree::Tree::new(crate::index::read(&vault), Default::default(), true);
+        // The index read the vault before another program made the note.
+        std::fs::write(vault.join("Plan.md"), "theirs\n").unwrap();
+        let edit = crate::tree::EntryEdit::NewNote { dir: vault.clone() };
+        assert!(!tree.taken(&edit, "Plan"));
+        let op = edit.op("Plan").unwrap().unwrap();
+        assert!(matches!(entry(&op), Err(EntryError::Exists)));
+        assert_eq!(
+            std::fs::read_to_string(vault.join("Plan.md")).unwrap(),
+            "theirs\n"
+        );
+        // A rename onto it is refused the same way.
+        std::fs::write(vault.join("draft.md"), "mine\n").unwrap();
+        let rename = EntryOp::Rename {
+            from: vault.join("draft.md"),
+            to: vault.join("Plan.md"),
+            is_dir: false,
+        };
+        assert!(matches!(entry(&rename), Err(EntryError::Exists)));
+        assert_eq!(
+            std::fs::read_to_string(vault.join("Plan.md")).unwrap(),
+            "theirs\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vault.join("draft.md")).unwrap(),
+            "mine\n"
+        );
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn one_entry_edit_at_a_time() {
+        let vault = temp_dir("one-edit");
+        let mut desk = FileDesk::default();
+        let edit = EntryOp::NewNote(vault.join("a.md"));
+        let first = desk.start_entry(edit.clone()).unwrap();
+        let folder = EntryOp::NewFolder(vault.join("b"));
+        assert!(desk.start_entry(folder.clone()).is_none());
+        // A queue with no room keeps it on the desk, and a vault switch drops it,
+        // since nothing of it was made.
+        desk.pump(&mut [], 0, Instant::now(), &mut |_, r| Err(r));
+        assert!(desk.entry_pending());
+        assert_eq!(desk.switched(Instant::now()), Some(edit.clone()));
+        assert!(!desk.entry_pending());
+
+        let second = desk.start_entry(edit.clone()).unwrap();
+        assert_ne!(second, first);
+        let mut sent = pump(&mut desk, &mut []);
+        assert_eq!(sent.len(), 1);
+        assert!(pump(&mut desk, &mut []).is_empty(), "sent once");
+        assert!(
+            !desk.cancel_entry(second),
+            "it is out, and only its answer ends it"
+        );
+        assert_eq!(desk.switched(Instant::now()), None);
+        // An answer under another number is not this edit's.
+        let made = Ok(vault.join("a.md"));
+        assert!(
+            desk.entry_done(second.wrapping_add(1), &made, &mut [])
+                .is_none()
+        );
+        assert!(desk.entry_pending());
+        let Some(Answer::EntryDone { op, result }) = sent.pop().map(serve) else {
+            panic!("the edit's answer");
+        };
+        assert_eq!(op, second);
+        assert_eq!(desk.entry_done(op, &result, &mut []), Some(edit));
+
+        // One that has not gone out is dropped by Escape, and never goes.
+        let third = desk.start_entry(folder).unwrap();
+        assert!(desk.cancel_entry(third));
+        assert!(!desk.entry_pending());
+        assert!(pump(&mut desk, &mut []).is_empty());
+        assert!(!vault.join("b").exists());
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn a_tree_edit_waits_for_a_save_in_flight_inside_it() {
+        let vault = temp_dir("rename-waits");
+        let notes = vault.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("a.md"), "a\n").unwrap();
+        std::fs::write(vault.join("other.md"), "o\n").unwrap();
+        let mut groups = open(&notes.join("a.md"));
+        groups[1].open_loaded(&vault.join("other.md"));
+        for group in &mut groups {
+            group.active_doc_mut().text.insert_str("edited ");
+            group.want_saves();
+        }
+        let mut desk = FileDesk::default();
+        let saves = pump(&mut desk, &mut groups);
+        assert_eq!(saves.len(), 2);
+        let mut saves = saves.into_iter();
+        let (Some(inside), Some(outside)) = (saves.next(), saves.next()) else {
+            panic!("two saves");
+        };
+        let journal = vault.join("journal");
+        desk.start_entry(EntryOp::Rename {
+            from: notes.clone(),
+            to: journal.clone(),
+            is_dir: true,
+        })
+        .unwrap();
+        // The save of a.md is on the lane. On a thread the lane has since left, it
+        // could run after the rename and make a.md again at the old path, so the
+        // rename waits for its answer.
+        assert!(pump(&mut desk, &mut groups).is_empty());
+        desk.answer(serve(inside), &mut groups, 2);
+        // A save outside the folder does not hold it.
+        let sent = pump(&mut desk, &mut groups);
+        assert!(
+            matches!(sent.as_slice(), [Request::Entry { .. }]),
+            "{} sent",
+            sent.len()
+        );
+        let Some(Answer::EntryDone { op, result }) = sent.into_iter().next().map(serve) else {
+            panic!("the rename's answer");
+        };
+        desk.entry_done(op, &result, &mut groups).unwrap();
+        desk.answer(serve(outside), &mut groups, 2);
+        assert_eq!(
+            std::fs::read_to_string(journal.join("a.md")).unwrap(),
+            "edited a\n"
+        );
+        assert!(!notes.exists(), "nothing is made at the old path");
+        assert_eq!(
+            groups[0].path.as_deref(),
+            Some(journal.join("a.md").as_path())
+        );
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn a_tree_edit_waits_while_a_call_for_a_vault_left_behind_is_in_flight() {
+        let old = temp_dir("left-call");
+        std::fs::write(old.join("a.md"), "a\n").unwrap();
+        let new = temp_dir("left-call-new");
+        let mut groups = open(&old.join("a.md"));
+        groups[0].active_doc_mut().text.insert_str("edited ");
+        groups[0].want_saves();
+        let mut desk = FileDesk::default();
+        let save = pump(&mut desk, &mut groups);
+        assert_eq!(save.len(), 1);
+        // The window moves to another vault while the save is out, and a note is
+        // made there. Queued behind a call that may hold the lane, it would stay
+        // with that thread when the lane moves to a new one.
+        let now = Instant::now();
+        let [left, _] = std::mem::replace(
+            &mut groups,
+            [PaneGroup::with_seed(4), PaneGroup::with_seed(5)],
+        );
+        desk.leave(left, 0);
+        assert_eq!(desk.switched(now), None);
+        desk.start_entry(EntryOp::NewNote(new.join("n.md")))
+            .unwrap();
+        assert!(pump(&mut desk, &mut groups).is_empty());
+        // Held past the limit, the lane moves to a new thread, and the edit goes
+        // there.
+        desk.check_held(now + HELD_AFTER, &mut groups, &mut |_| true);
+        let sent = pump(&mut desk, &mut groups);
+        assert!(
+            matches!(sent.as_slice(), [Request::Entry { .. }]),
+            "{} sent",
+            sent.len()
+        );
+        std::fs::remove_dir_all(&old).ok();
+        std::fs::remove_dir_all(&new).ok();
+    }
+
+    #[test]
+    fn tabs_under_a_renamed_folder_repoint_on_the_answer_and_their_saves_wait() {
+        let vault = temp_dir("rename-holds");
+        let notes = vault.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        for (name, text) in [("a.md", "a\n"), ("b.md", "b\n"), ("c.md", "c\n")] {
+            std::fs::write(notes.join(name), text).unwrap();
+        }
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        groups[0].open_loaded(&notes.join("a.md"));
+        groups[0].active_doc_mut().text.insert_str("edited ");
+        groups[0].want_saves();
+        // A tab still loading, and a closed tab held for its save.
+        groups[1].open_or_focus(&notes.join("b.md"));
+        let mut gone = PaneGroup::with_seed(2);
+        gone.open_loaded(&notes.join("c.md"));
+        gone.active_doc_mut().text.insert_str("closed ");
+        let Closing::Departs(doc) = gone.close_tab(0) else {
+            panic!("the closed tab leaves with its save");
+        };
+        let mut desk = FileDesk::default();
+        desk.depart(*doc, 1);
+        let journal = vault.join("journal");
+        let rename = EntryOp::Rename {
+            from: notes.clone(),
+            to: journal.clone(),
+            is_dir: true,
+        };
+        desk.start_entry(rename).unwrap();
+        // Nothing inside the folder reads or writes while the rename is out: run
+        // behind it on the lane, a save would make a second note at the old path.
+        let mut sent = pump(&mut desk, &mut groups);
+        assert!(
+            matches!(sent.as_slice(), [Request::Entry { .. }]),
+            "{} sent",
+            sent.len()
+        );
+        assert!(pump(&mut desk, &mut groups).is_empty());
+        let Some(Answer::EntryDone { op, result }) = sent.pop().map(serve) else {
+            panic!("the rename's answer");
+        };
+        desk.entry_done(op, &result, &mut groups).unwrap();
+        assert_eq!(
+            groups[0].path.as_deref(),
+            Some(journal.join("a.md").as_path())
+        );
+        assert_eq!(
+            groups[1].path.as_deref(),
+            Some(journal.join("b.md").as_path())
+        );
+        desk.serve_inline(&mut groups, 0);
+        assert_eq!(
+            std::fs::read_to_string(journal.join("a.md")).unwrap(),
+            "edited a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(journal.join("c.md")).unwrap(),
+            "closed c\n"
+        );
+        assert_eq!(groups[1].text.text(), "b\n");
+        assert!(!notes.exists(), "nothing is made at the old path");
+        assert!(desk.departing().next().is_none());
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn a_file_link_is_judged_on_the_lane() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("link");
+        let write = |name: &str, content: &[u8], mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write("evil.desktop", b"x", 0o644);
+        write("tool", b"\x7fELF\x02\x01", 0o755);
+        write("report.pdf", b"%PDF-1.7\n", 0o755);
+        std::os::unix::fs::symlink(dir.join("evil.desktop"), dir.join("diagram.png")).unwrap();
+        let url = |name: &str| format!("file://{}/{name}", dir.display());
+        // A refused target answers why, and no opener starts.
+        for (name, why) in [
+            ("evil.desktop", "desktop launcher"),
+            ("diagram.png", "desktop launcher"),
+            ("tool", "executable"),
+            ("absent.txt", "names no file"),
+        ] {
+            let request = Request::OpenLink {
+                url: url(name),
+                token: None,
+            };
+            let Answer::LinkOpened { result: Err(e) } = serve(request) else {
+                panic!("{name} is refused");
+            };
+            assert!(e.contains(why), "{name}: {e}");
+        }
+        // A document opens under the path it resolves to, exec bit or not.
+        let target = link_target(&url("report.pdf")).unwrap();
+        assert!(
+            target.starts_with("file://") && target.ends_with("/report.pdf"),
+            "{target}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pasted_picture_takes_a_free_name_in_the_vaults_own_folder() {
+        let vault = temp_dir("picture");
+        std::fs::create_dir_all(vault.join("assets")).unwrap();
+        std::fs::write(
+            vault.join("assets/Pasted image 20260717041530.png"),
+            b"first",
+        )
+        .unwrap();
+        let job = PictureJob {
+            doc: DocId::from_raw(1),
+            replaces: None,
+            vault: vault.clone(),
+            bytes: b"second".to_vec(),
+            ext: "png",
+            stamp: "20260717041530".to_string(),
+        };
+        // The vault's own folder, and a counter past the name the second has taken.
+        let name = write_picture(&job).unwrap();
+        assert_eq!(name, "Pasted image 20260717041530 1.png");
+        assert_eq!(
+            std::fs::read(vault.join("assets").join(&name)).unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            std::fs::read(vault.join("assets/Pasted image 20260717041530.png")).unwrap(),
+            b"first"
+        );
+        // A vault with no attachment folder gets the first one made.
+        let fresh = temp_dir("picture-fresh");
+        let job = PictureJob {
+            vault: fresh.clone(),
+            ..job
+        };
+        let name = write_picture(&job).unwrap();
+        assert_eq!(
+            std::fs::read(fresh.join(ATTACHMENT_DIRS[0]).join(&name)).unwrap(),
+            b"second"
+        );
+        std::fs::remove_dir_all(&vault).ok();
+        std::fs::remove_dir_all(&fresh).ok();
+    }
+
+    #[test]
+    fn an_attachment_goes_where_the_vault_already_files_them() {
+        // A vault keeps its own convention: whichever folder it has is the one the
+        // next paste joins, so no second attachment folder appears beside it.
+        let vault = temp_dir("attach-existing");
+        std::fs::create_dir_all(vault.join("@attachment")).unwrap();
+        assert_eq!(attachment_dir(&vault), vault.join("@attachment"));
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn a_vault_with_no_attachment_folder_gets_the_default() {
+        let vault = temp_dir("attach-fresh");
+        assert_eq!(attachment_dir(&vault), vault.join(ATTACHMENT_DIRS[0]));
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn the_search_order_decides_between_two_attachment_folders() {
+        // A vault with more than one only decides which the next paste joins; the read
+        // side still finds an embed in either.
+        let vault = temp_dir("attach-both");
+        std::fs::create_dir_all(vault.join("@attachment")).unwrap();
+        std::fs::create_dir_all(vault.join("assets")).unwrap();
+        assert_eq!(attachment_dir(&vault), vault.join("assets"));
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn a_file_named_like_an_attachment_folder_is_not_one() {
+        // A note called attachments must not become the place pictures are written.
+        let vault = temp_dir("attach-file-not-dir");
+        std::fs::write(vault.join(ATTACHMENT_DIRS[0]), b"not a folder").unwrap();
+        std::fs::create_dir_all(vault.join("@attachment")).unwrap();
+        assert_eq!(attachment_dir(&vault), vault.join("@attachment"));
+        std::fs::remove_dir_all(&vault).ok();
+    }
+
+    #[test]
+    fn an_attachment_is_named_pasted_image_and_a_stamp() {
+        let dir = temp_dir("attach-name");
+        let (name, path) = free_attachment_name(&dir, "20260717041530", "png").unwrap();
+        assert_eq!(name, "Pasted image 20260717041530.png");
+        assert_eq!(path, dir.join(&name));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_second_paste_in_the_same_second_takes_a_counter() {
+        // The stamp only counts to the second, so two quick pastes would otherwise
+        // write the same name twice and the first picture would be gone.
+        let dir = temp_dir("attach-counter");
+        std::fs::write(dir.join("Pasted image 20260717041530.png"), b"first").unwrap();
+        let (name, _) = free_attachment_name(&dir, "20260717041530", "png").unwrap();
+        assert_eq!(name, "Pasted image 20260717041530 1.png");
+        std::fs::write(dir.join(&name), b"second").unwrap();
+        let (name, _) = free_attachment_name(&dir, "20260717041530", "png").unwrap();
+        assert_eq!(name, "Pasted image 20260717041530 2.png");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_name_carries_the_images_own_extension() {
+        let dir = temp_dir("attach-ext");
+        let (name, _) = free_attachment_name(&dir, "20260717041530", "jpg").unwrap();
+        assert!(name.ends_with(".jpg"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_missing_note_loads_empty_and_a_large_one_is_refused() {
         let dir = temp_dir("load");
         let missing = load(&dir.join("new.md")).unwrap();
@@ -768,17 +1412,24 @@ mod tests {
         let (a, b) = (dir.join("a.md"), dir.join("b.md"));
         std::fs::write(&a, "x\n").unwrap();
         let known = DiskSnapshot::of(&a).unwrap();
-        assert!(!follow(&a, &b, &known), "nothing moved yet");
+        let known = Some(&known);
+        assert!(!follow(&a, &b, known), "nothing moved yet");
+        assert!(!follow(&a, &b, None), "nothing moved yet");
         std::fs::rename(&a, &b).unwrap();
-        assert!(follow(&a, &b, &known));
+        assert!(follow(&a, &b, known));
         // Another file taking the old name holds the tab where it is.
         std::fs::write(&a, "new\n").unwrap();
-        assert!(!follow(&a, &b, &known));
+        assert!(!follow(&a, &b, known));
+        assert!(!follow(&a, &b, None));
         std::fs::remove_file(&a).unwrap();
-        // Another file at the end is not this one.
+        // Another file at the end is not this one. A document that never read its
+        // text tracks none, and reads whichever is there.
         std::fs::remove_file(&b).unwrap();
         std::fs::write(&b, "other\n").unwrap();
-        assert!(!follow(&a, &b, &known));
+        assert!(!follow(&a, &b, known));
+        assert!(follow(&a, &b, None));
+        std::fs::remove_file(&b).unwrap();
+        assert!(!follow(&a, &b, None), "nothing is at the end");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -905,6 +1556,165 @@ mod tests {
         groups[0].want_checks();
         desk.serve_inline(&mut groups, 0);
         assert_eq!(groups[0].conflict, Some(DiskConflict::Deleted));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_document_a_vault_switch_left_behind_is_watched_only_as_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("watched");
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let (a, b, c, d) = (
+            dir.join("a.md"),
+            dir.join("b.md"),
+            dir.join("c.md"),
+            locked.join("d.md"),
+        );
+        for path in [&a, &b, &c, &d] {
+            std::fs::write(path, "x\n").unwrap();
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut desk = FileDesk::default();
+        // Each note closes from a group seeded apart, so the documents' ids differ.
+        let close_edited = |desk: &mut FileDesk, path: &Path, seed: u64| {
+            let mut groups = [PaneGroup::with_seed(seed), PaneGroup::with_seed(seed + 1)];
+            groups[0].open_loaded(path);
+            groups[0].active_doc_mut().text.insert_str("edited ");
+            groups[0].want_saves();
+            let Closing::Departs(doc) = groups[0].close_tab(0) else {
+                panic!("the tab leaves with a save to make");
+            };
+            desk.depart(*doc, 0);
+        };
+        let watched = |desk: &FileDesk, groups: &[PaneGroup]| -> Vec<(PathBuf, FileWatch)> {
+            desk.watched(groups)
+                .map(|(path, how)| (path.to_path_buf(), how))
+                .collect()
+        };
+        close_edited(&mut desk, &a, 100);
+        close_edited(&mut desk, &d, 200);
+        let mut groups = open(&c);
+        assert_eq!(
+            watched(&desk, &groups),
+            [
+                (c.clone(), FileWatch::Arm),
+                (a.clone(), FileWatch::Arm),
+                (d.clone(), FileWatch::Arm)
+            ]
+        );
+        // The window moves to another vault with a and d still held for their saves.
+        // d's save fails and it comes back as a tab, still a note of the vault left.
+        // b is closed in the vault opened, where c is open.
+        desk.switched(Instant::now());
+        let mut settled = Settled::default();
+        for request in pump(&mut desk, &mut groups) {
+            if matches!(&request, Request::Save(job) if job.path == d) {
+                settled.merge(desk.answer(serve(request), &mut groups, 2));
+            }
+        }
+        assert!(settled.returned);
+        close_edited(&mut desk, &b, 300);
+        assert_eq!(
+            watched(&desk, &groups),
+            [
+                (c, FileWatch::Arm),
+                (d, FileWatch::Keep),
+                (a, FileWatch::Keep),
+                (b, FileWatch::Arm)
+            ]
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_closed_tabs_follow_goes_again_when_the_lane_moves_to_a_new_thread() {
+        let dir = temp_dir("held-follow");
+        let (left, opened) = (dir.join("left"), dir.join("opened"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&opened).unwrap();
+        let (a, a2, a3) = (left.join("a.md"), left.join("a2.md"), left.join("a3.md"));
+        let (b, c) = (opened.join("b.md"), opened.join("c.md"));
+        for path in [&a, &a2, &b] {
+            std::fs::write(path, "x\n").unwrap();
+        }
+        let mut old = open(&a);
+        old[0].active_doc_mut().text.insert_str("left ");
+        old[0].want_saves();
+        let mut desk = FileDesk::default();
+        let t0 = Instant::now();
+        // The save for the vault being left goes out, and holds the lane's thread.
+        let held = pump(&mut desk, &mut old);
+        assert!(matches!(held.as_slice(), [Request::Save(_)]));
+        old[1].open_loaded(&a2);
+        old[1].active_doc_mut().text.insert_str("left ");
+        old[1].want_saves();
+        let [old_a, old_b] = old;
+        let mut groups = [
+            PaneGroup::with_seed(old_a.next_seed()),
+            PaneGroup::with_seed(old_b.next_seed()),
+        ];
+        desk.leave(old_a, 0);
+        desk.leave(old_b, 1);
+        desk.switched(t0);
+        // In the vault opened, a note is edited and closed, and then it and a note
+        // left behind are moved outside. Each one's save waits for its follow,
+        // which queues behind the held save.
+        groups[0].open_loaded(&b);
+        groups[0].active_doc_mut().text.insert_str("kept ");
+        groups[0].want_saves();
+        let Closing::Departs(doc) = groups[0].close_tab(0) else {
+            panic!("the tab leaves with a save to make");
+        };
+        desk.depart(*doc, 0);
+        std::fs::rename(&b, &c).unwrap();
+        std::fs::rename(&a2, &a3).unwrap();
+        desk.want_follows(&[
+            Moved {
+                from: b.clone(),
+                to: c.clone(),
+            },
+            Moved {
+                from: a2.clone(),
+                to: a3.clone(),
+            },
+        ]);
+        let tagged = |desk: &mut FileDesk, groups: &mut [PaneGroup]| {
+            let mut sent = Vec::new();
+            desk.pump(groups, 0, t0, &mut |tag, request| {
+                sent.push((tag, request));
+                Ok(())
+            });
+            sent
+        };
+        let behind = tagged(&mut desk, &mut groups);
+        let tags: Vec<(u64, bool)> = behind
+            .iter()
+            .map(|(tag, r)| (*tag, matches!(r, Request::Follow { .. })))
+            .collect();
+        assert_eq!(tags, [(1, true), (0, true)]);
+        // The lane moves to a new thread. The open vault's follow is asked again
+        // there and the one left behind stays with the old thread. The save goes
+        // out after the follow, at the path the file moved to.
+        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| true);
+        let again = tagged(&mut desk, &mut groups);
+        assert!(
+            matches!(again.as_slice(), [(1, Request::Follow { .. })]),
+            "{} sent",
+            again.len()
+        );
+        for (_, request) in again {
+            desk.answer(serve(request), &mut groups, 2);
+        }
+        let save = pump(&mut desk, &mut groups);
+        assert!(matches!(save.as_slice(), [Request::Save(_)]));
+        for request in save {
+            desk.answer(serve(request), &mut groups, 2);
+        }
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "kept x\n");
+        assert!(!b.exists(), "nothing is made at the old path");
+        assert_eq!(desk.saving(&groups), 2, "the two left behind");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1099,6 +1909,98 @@ mod tests {
         }
         let check = pump(&mut desk, &mut groups);
         assert!(matches!(check.as_slice(), [Request::Check { .. }]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tab_whose_text_is_not_read_yet_follows_an_outside_rename() {
+        let moved = |from: &Path, to: &Path| Moved {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+        };
+        // The rename lands before the tab's read goes out, and after.
+        for read_sent in [false, true] {
+            let dir = temp_dir(&format!("follow-unread-{read_sent}"));
+            let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+            std::fs::write(&a, "mine\n").unwrap();
+            let tab = PaneSession {
+                path: Some(a.clone()),
+                ..PaneSession::default()
+            };
+            let mut groups = [restore_group(&[tab], 0, None, 0), PaneGroup::with_seed(1)];
+            let mut desk = FileDesk::default();
+            let read = match read_sent {
+                true => pump(&mut desk, &mut groups),
+                false => Vec::new(),
+            };
+            std::fs::rename(&a, &b).unwrap();
+            assert!(groups[0].want_follows(&[moved(&a, &b)]));
+            let follow = pump(&mut desk, &mut groups);
+            assert!(
+                matches!(follow.as_slice(), [Request::Follow { known: None, .. }]),
+                "the read waits for the move: {read_sent}"
+            );
+            // The lane answers in the order it was asked: a read sent first finds
+            // nothing at the old name.
+            for request in read.into_iter().chain(follow) {
+                desk.answer(serve(request), &mut groups, 2);
+            }
+            assert_eq!(groups[0].path.as_deref(), Some(b.as_path()));
+            desk.serve_inline(&mut groups, 0);
+            assert_eq!(groups[0].text.text(), "mine\n", "read sent: {read_sent}");
+            assert!(!groups[0].text.is_modified());
+            assert!(!a.exists(), "nothing is made at the old name");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_note_typed_into_while_its_move_is_checked_stays_at_its_name() {
+        let dir = temp_dir("follow-typed");
+        let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+        std::fs::write(&a, "mine\n").unwrap();
+        let tab = PaneSession {
+            path: Some(a.clone()),
+            ..PaneSession::default()
+        };
+        let mut groups = [restore_group(&[tab], 0, None, 0), PaneGroup::with_seed(1)];
+        let mut desk = FileDesk::default();
+        let read = pump(&mut desk, &mut groups);
+        std::fs::rename(&a, &b).unwrap();
+        assert!(groups[0].want_follows(&[Moved {
+            from: a.clone(),
+            to: b.clone(),
+        }]));
+        let follow = pump(&mut desk, &mut groups);
+        // The read finds nothing at the old name, so the tab shows an empty note,
+        // and the user types into it before the move's check answers.
+        for request in read {
+            desk.answer(serve(request), &mut groups, 2);
+        }
+        groups[0].active_doc_mut().text.insert_str("new");
+        for request in follow {
+            desk.answer(serve(request), &mut groups, 2);
+        }
+        assert_eq!(groups[0].path.as_deref(), Some(a.as_path()));
+        assert_eq!(groups[0].text.text(), "new");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "mine\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_note_being_written_where_no_file_was_stays_at_its_name() {
+        let dir = temp_dir("follow-new-note");
+        let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+        let mut groups = open(&a);
+        groups[0].active_doc_mut().text.insert_str("draft");
+        // Another file is made at the name and moved away.
+        std::fs::write(&b, "other\n").unwrap();
+        let moves = [Moved {
+            from: a.clone(),
+            to: b.clone(),
+        }];
+        assert!(!groups[0].want_follows(&moves));
+        assert_eq!(groups[0].path.as_deref(), Some(a.as_path()));
         std::fs::remove_dir_all(&dir).ok();
     }
 

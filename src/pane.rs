@@ -1434,6 +1434,11 @@ impl EditorPane {
         self.work.left_under.unwrap_or(current)
     }
 
+    /// Whether a save of this document is on the lane.
+    pub(crate) fn save_in_flight(&self) -> bool {
+        self.work.save.in_flight.is_some()
+    }
+
     /// Whether a save of the document is in flight, or wanted with something to
     /// write.
     pub(crate) fn saving(&self) -> bool {
@@ -1487,7 +1492,10 @@ impl EditorPane {
     /// carry this document, and ask the lane whether its file is there. A move
     /// that changes the extension, as a save's backup does, is not followed.
     pub(crate) fn want_follow(&mut self, moves: &[Moved]) -> bool {
-        let (Some(path), Some(_)) = (self.path.as_deref(), self.disk) else {
+        if !self.follows() {
+            return false;
+        }
+        let Some(path) = self.path.as_deref() else {
             return false;
         };
         let start = self.work.follow.as_ref().map_or(path, |f| f.to.as_path());
@@ -1503,6 +1511,16 @@ impl EditorPane {
             ticket: None,
         });
         true
+    }
+
+    /// Whether a move of the document's file is one to follow: it tracks the file
+    /// the buffer was read from, or it holds no text and no file yet, a note still
+    /// to be read or one read where no file was.
+    fn follows(&self) -> bool {
+        self.disk.is_some()
+            || (!matches!(self.work.load, LoadState::Failed { .. })
+                && !self.text.is_modified()
+                && self.text.rope().len() == 0)
     }
 
     /// Keep the buffer's version over the file's, the banner's Keep mine. The next
@@ -1562,15 +1580,17 @@ impl EditorPane {
     /// The identity check for a move this document wants followed, once no save of
     /// it is in flight.
     pub(crate) fn take_follow(&mut self) -> Option<Request> {
+        let follows = self.follows();
         let work = &mut self.work;
         let follow = work.follow.as_ref()?;
         if follow.ticket.is_some() || work.save.in_flight.is_some() {
             return None;
         }
-        let Some(known) = self.disk else {
+        if !follows {
             work.follow = None;
             return None;
-        };
+        }
+        let known = self.disk;
         let ticket = work.next();
         let follow = work.follow.as_mut()?;
         follow.ticket = Some(ticket);
@@ -1617,9 +1637,13 @@ impl EditorPane {
         })
     }
 
-    /// The read this document wants: its text, or a reload the user asked for.
+    /// The read this document wants: its text, or a reload the user asked for,
+    /// once no move of its file is being checked.
     pub(crate) fn take_load(&mut self) -> Option<Request> {
         let work = &mut self.work;
+        if work.follow.is_some() {
+            return None;
+        }
         let reload = work.reload.is_some_and(|r| r.ticket.is_none());
         if !reload && !matches!(work.load, LoadState::Wanted { .. }) {
             return None;
@@ -1691,6 +1715,7 @@ impl EditorPane {
                     work.load = LoadState::Wanted { view };
                 }
             }
+            Request::WritePicture(_) | Request::Entry { .. } | Request::OpenLink { .. } => {}
         }
     }
 
@@ -1706,6 +1731,9 @@ impl EditorPane {
             Answer::Followed {
                 ticket, same_file, ..
             } => self.finish_follow(ticket, same_file),
+            Answer::PictureWritten { .. }
+            | Answer::EntryDone { .. }
+            | Answer::LinkOpened { .. } => Settled::default(),
         }
     }
 
@@ -1855,7 +1883,7 @@ impl EditorPane {
         let Some(follow) = self.work.follow.take_if(|f| f.ticket == Some(ticket)) else {
             return Settled::default();
         };
-        if !same_file || self.path.as_deref() != Some(follow.from.as_path()) {
+        if !same_file || self.path.as_deref() != Some(follow.from.as_path()) || !self.follows() {
             return Settled::default();
         }
         self.relocate(&follow.from, &follow.to);
@@ -1863,11 +1891,53 @@ impl EditorPane {
         if self.conflict == Some(DiskConflict::Deleted) {
             self.conflict = None;
         }
+        if self.disk.is_none() {
+            self.read_again();
+        }
         Settled {
             changed: true,
             moved: true,
             ..Settled::default()
         }
+    }
+
+    /// Ask for the text again at the path the document has now, its file having
+    /// turned up there before any of it was read.
+    fn read_again(&mut self) {
+        match &mut self.work.load {
+            LoadState::Loading { view, .. } => {
+                let view = std::mem::take(view);
+                self.work.load = LoadState::Wanted { view };
+            }
+            LoadState::Ready => self.want_reload(),
+            LoadState::Wanted { .. } | LoadState::Failed { .. } => {}
+        }
+    }
+
+    /// Insert an embed of the picture filed as name at the caret, on a line of its
+    /// own: a picture only renders when nothing shares its line, so a line is opened
+    /// for it when the caret is mid-text, and the caret is left on the next one.
+    pub(crate) fn insert_embed(&mut self, name: &str, replaces: Option<(u64, (usize, usize))>) {
+        // The embed takes the selection the paste was made over. One made since is
+        // the user's, and the embed goes in at the caret beside it.
+        let current = (self.text.version(), self.text.selection());
+        if replaces.is_none_or(|(version, range)| current != (version, Some(range))) {
+            self.text.set_cursor(self.text.cursor(), false);
+        }
+        let at = self
+            .text
+            .selection()
+            .map_or(self.text.cursor(), |(start, _)| start);
+        let rope = self.text.rope();
+        let start = rope.line_to_byte(rope.byte_to_line(at));
+        // A single-leaf range hands back a borrowed str.
+        let blank_before = rope
+            .slice(start..at)
+            .as_cow()
+            .chars()
+            .all(char::is_whitespace);
+        let lead = if blank_before { "" } else { "\n" };
+        self.text.insert_str(&format!("{lead}![[{name}]]\n"));
     }
 
     /// Follow a rename or move on disk from from to to, when this document is from
@@ -3984,12 +4054,6 @@ impl PaneGroup {
         }
     }
 
-    /// Every open document tab's file path, for the file watcher's set of directories
-    /// to watch. Scratch tabs (no path) and non-document tabs contribute nothing.
-    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.docs().filter_map(|d| d.path.as_deref())
-    }
-
     /// Every open document tab, for what the whole group has to answer for rather than
     /// just the tab on top: saving each with unsaved edits, and watching each for one.
     pub(crate) fn docs_mut(&mut self) -> impl Iterator<Item = &mut EditorPane> {
@@ -4005,14 +4069,6 @@ impl PaneGroup {
     /// (a search wanting the buffer's text, which is what is on screen).
     pub(crate) fn docs(&self) -> impl Iterator<Item = &EditorPane> {
         self.tabs.iter().filter_map(Tab::as_doc)
-    }
-
-    /// Follow a rename or move on disk: every document at from, or inside it when
-    /// it is a folder, moves to the matching path under to.
-    pub(crate) fn relocate(&mut self, from: &Path, to: &Path) {
-        for doc in self.docs_mut() {
-            doc.relocate(from, to);
-        }
     }
 
     /// Ask for every document the renames and moves made outside the editor would
@@ -4392,6 +4448,9 @@ pub(crate) struct TreePane {
     /// Why the last move or rename of an entry was refused, under the entry's row
     /// until the next press or key.
     pub(crate) notice: Option<TreeNotice>,
+    /// A dropped entry the file lane is moving: the tree edit's number and the
+    /// entry's path, whose row is dimmed until the lane answers.
+    pub(crate) moving: Option<(u32, PathBuf)>,
 }
 
 impl TreePane {
@@ -4531,6 +4590,22 @@ impl TreePane {
         true
     }
 
+    /// Open the folders over the row the name is typed in and make it the active
+    /// row. False when the row is not listed even then: no name is being typed, or
+    /// its entry is gone.
+    pub(crate) fn show_naming(&mut self) -> bool {
+        let (Some(naming), Some(tree)) = (&self.naming, &mut self.tree) else {
+            return false;
+        };
+        match &naming.edit {
+            tree::EntryEdit::Rename { path, .. } => tree.reveal(path, false),
+            edit => tree.set_pending(edit.pending()),
+        }
+        self.selected = naming.row(tree);
+        self.hovered = None;
+        self.selected.is_some()
+    }
+
     /// Show or take away the row a new entry is named in.
     pub(crate) fn set_pending(&mut self, pending: Option<tree::Pending>) {
         if let Some(tree) = &mut self.tree {
@@ -4561,6 +4636,12 @@ pub(crate) struct Naming {
     /// The row that was active before naming started, active again if it is
     /// cancelled.
     pub(crate) return_to: Option<PathBuf>,
+    /// The number of the tree edit the name went out with. The field takes no
+    /// edits while the file lane makes it.
+    pub(crate) sent: Option<u32>,
+    /// Escape was pressed while the edit was out, so the field closes whatever the
+    /// lane answers.
+    pub(crate) dropped: bool,
 }
 
 impl Naming {
@@ -4575,6 +4656,29 @@ impl Naming {
             scroll_x: 0,
             dragging: false,
             return_to,
+            sent: None,
+            dropped: false,
+        }
+    }
+
+    /// Whether the field takes the keys. A name being typed holds the keyboard;
+    /// one the file lane is making holds it only while the tree has the focus,
+    /// since a press elsewhere acts there.
+    pub(crate) fn holds_keyboard(&self, tree_focused: bool) -> bool {
+        self.sent.is_none() || tree_focused
+    }
+
+    /// The file lane answered the name sent, refusing it or not, and the field
+    /// takes edits again. Returns whether it closes: a refusal leaves it up with
+    /// the reason under the row, unless Escape was pressed while it waited.
+    pub(crate) fn answered(&mut self, refusal: Option<&tree::EntryError>) -> bool {
+        self.sent = None;
+        match refusal {
+            Some(why) if !self.dropped => {
+                self.error = Some(why.to_string());
+                false
+            }
+            _ => true,
         }
     }
 
@@ -4798,9 +4902,10 @@ mod tests {
         assert_eq!(ed.save_now().unwrap(), Saved::Unchanged);
 
         // Nothing was rewritten: the file's identity is untouched.
-        let before = file::DiskSnapshot::of(&path);
+        let identity = || file::DiskSnapshot::from_metadata(&std::fs::metadata(&path).unwrap());
+        let before = identity();
         assert_eq!(ed.save_now().unwrap(), Saved::Unchanged);
-        assert_eq!(file::DiskSnapshot::of(&path), before);
+        assert_eq!(identity(), before);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
@@ -6604,6 +6709,26 @@ ran the numbers
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Carry out a tree edit through the file lane's own work and apply its answer,
+    /// as the tree does, returning where the entry went.
+    fn through_lane(group: &mut PaneGroup, edit: tree::EntryOp) -> PathBuf {
+        let mut desk = FileDesk::default();
+        let mut sent = Vec::new();
+        desk.start_entry(edit).expect("started");
+        desk.pump(&mut [], 0, std::time::Instant::now(), &mut |_, request| {
+            sent.push(request);
+            Ok(())
+        });
+        let Some(crate::lane::file::Answer::EntryDone { op, result }) =
+            sent.pop().map(crate::lane::file::serve)
+        else {
+            panic!("a tree edit's answer");
+        };
+        desk.entry_done(op, &result, std::slice::from_mut(group))
+            .expect("the edit in flight");
+        result.expect("the edit is made")
+    }
+
     #[test]
     fn a_renamed_folder_carries_its_open_notes_along() {
         let root = std::env::temp_dir().join(format!("bnknotes_relocate_{}", std::process::id()));
@@ -6636,16 +6761,14 @@ ran the numbers
         group.active_doc_mut().images.ensure("pic.png");
 
         let from = root.join("notes");
-        let to = tree::EntryEdit::Rename {
+        let rename = tree::EntryEdit::Rename {
             path: from.clone(),
             is_dir: true,
-        }
-        .apply("journal")
-        .expect("rename the folder");
-        group.relocate(&from, &to);
+        };
+        let to = through_lane(&mut group, rename.op("journal").unwrap().unwrap());
 
         // Every tab inside the folder follows it; notes2 only shares a prefix.
-        let paths: Vec<PathBuf> = group.paths().map(Path::to_path_buf).collect();
+        let paths: Vec<PathBuf> = group.docs().filter_map(|d| d.path.clone()).collect();
         assert_eq!(paths, [to.join("a.md"), to.join("sub/b.md"), c.clone()]);
         // Each file is where its tab says, untouched, so a check against disk finds
         // nothing to reload or flag.
@@ -6681,13 +6804,11 @@ ran the numbers
 
         let mut group = PaneGroup::empty();
         group.open_loaded(&a);
-        let to = tree::EntryEdit::Rename {
+        let rename = tree::EntryEdit::Rename {
             path: a.clone(),
             is_dir: false,
-        }
-        .apply("final")
-        .expect("rename the note");
-        group.relocate(&a, &to);
+        };
+        let to = through_lane(&mut group, rename.op("final").unwrap().unwrap());
 
         assert_eq!(tab_labels(&group), vec!["final"]);
         assert_eq!(group.active_doc_mut().path.as_deref(), Some(to.as_path()));
@@ -6738,8 +6859,10 @@ ran the numbers
 
         // Moved alone, the note draws the picture its new folder holds, measured as
         // a fresh open there would measure it.
-        let moved = tree::move_entry(&a, &root.join("journal")).expect("move a");
-        group.relocate(&a, &moved);
+        let moved = through_lane(
+            &mut group,
+            tree::EntryOp::moving(&a, &root.join("journal"), false).unwrap(),
+        );
         let doc = group.active_doc_mut();
         doc.ensure_index(&fonts, rect);
         assert_eq!(doc.images.dimensions("pic.png"), Some((16, 16)));
@@ -6747,8 +6870,10 @@ ran the numbers
         assert_eq!(doc.content_height, fresh_height(&moved));
 
         // Into a folder without one, the picture is missing.
-        let again = tree::move_entry(&moved, &root.join("empty")).expect("move a again");
-        group.relocate(&moved, &again);
+        let again = through_lane(
+            &mut group,
+            tree::EntryOp::moving(&moved, &root.join("empty"), false).unwrap(),
+        );
         let doc = group.active_doc_mut();
         doc.ensure_index(&fonts, rect);
         assert!(doc.images.get("pic.png").is_none());
@@ -6792,8 +6917,10 @@ ran the numbers
         assert_eq!(doc.images.dimensions("../pic.png"), Some((2, 2)));
 
         let from = root.join("notes/a");
-        let to = tree::move_entry(&from, &root.join("journal")).expect("move the folder");
-        group.relocate(&from, &to);
+        let to = through_lane(
+            &mut group,
+            tree::EntryOp::moving(&from, &root.join("journal"), true).unwrap(),
+        );
         let doc = group.active_doc_mut();
         doc.ensure_index(&fonts, rect);
         assert_eq!(doc.images.dimensions("../pic.png"), Some((16, 16)));
@@ -7272,6 +7399,19 @@ ran the numbers
     }
 
     #[test]
+    fn a_name_with_the_lane_holds_the_keyboard_only_while_the_tree_has_focus() {
+        let edit = tree::EntryEdit::NewNote {
+            dir: PathBuf::from("/home/user/vault"),
+        };
+        let mut naming = Naming::new(edit, None);
+        assert!(naming.holds_keyboard(false), "a name being typed holds it");
+        naming.sent = Some(1);
+        assert!(naming.holds_keyboard(true));
+        // A press in a note while the name waits takes the keys there.
+        assert!(!naming.holds_keyboard(false));
+    }
+
+    #[test]
     fn only_the_keyboard_owner_draws_a_caret() {
         let mut t = Instant::now();
         let mut b = doc_blink(t);
@@ -7732,7 +7872,7 @@ ran the numbers
         let to = v.0.join("archive/a.md");
         std::fs::rename(&a, &to).unwrap();
         assert!(group.follow_now(&[moved(&a, &to)]));
-        let paths: Vec<PathBuf> = group.paths().map(Path::to_path_buf).collect();
+        let paths: Vec<PathBuf> = group.docs().filter_map(|d| d.path.clone()).collect();
         assert_eq!(
             paths,
             [other.clone(), to.clone()],
@@ -7872,6 +8012,7 @@ ran the numbers
             naming: None,
             clicks: ClickChain::new(),
             notice: None,
+            moving: None,
         };
         pane.selected = pane.index_of(&v.0.join("alpha/a.md"));
 

@@ -6,7 +6,7 @@
 #   LAT_US  microseconds slept per storage round trip; 0 counts without sleeping.
 #   SLOWIO_EXTRA_PREFIXES  more label=/path pairs; other=/ labels every call.
 #
-# Needs labwc, grim and the build make slowio does first.
+# Needs labwc, grim, wl-copy and the build make slowio does first.
 set -eu
 cd "$(dirname "$0")/../.."
 root=$(pwd -P)
@@ -19,8 +19,11 @@ small=$root/target/slowio/small
 config=$run/home/.config/bnknotes
 
 rm -rf target/slowio/run target/slowio/vault target/slowio/small
-mkdir -p "$run/xdg" "$run/shots" "$config"
+mkdir -p "$run/xdg" "$run/shots" "$run/bin" "$config"
 chmod 700 "$run/xdg"
+# The editor's link opener, which records what it was asked to open.
+printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "%s"\n' "$run/opened" > "$run/bin/xdg-open"
+chmod 755 "$run/bin/xdg-open"
 "$app" --slowio-vault "$vault"
 "$app" --slowio-vault "$small" --small
 printf 'vault %s\nvault %s\n' "$vault" "$small" > "$config/config"
@@ -54,7 +57,7 @@ up() {
 	"$app" --slowio-drive mark "$step"
 	(cd "$run" && LD_PRELOAD="$root/target/slowio/slowfs.so" SLOWFS_LAT_US="$lat" \
 		SLOWFS_PREFIXES="vault=$vault,small=$small,config=$config,fonts=/usr/share/fonts${SLOWIO_EXTRA_PREFIXES:+,$SLOWIO_EXTRA_PREFIXES}" \
-		exec "$app" "$@") > "$run/app.log" 2>&1 &
+		PATH="$run/bin:$PATH" exec "$app" "$@") >> "$run/app.log" 2>&1 &
 	editor=$!
 	"$app" --slowio-drive quiet
 }
@@ -163,8 +166,33 @@ grim "$run/shots/09-relaunch.png"
 gone
 down
 
+# A file: link at the end of Home, for the last session to click.
+printf '\n[the photo](file://%s/photo.png)\n\nEnd.\n' "$vault" >> "$vault/Home.md"
 up "relaunch with the saved tabs"
 grim "$run/shots/11-saved-tabs.png"
+# Edit the tree, paste a picture and follow the file: link in Home, checking
+# each step on disk. The picture adds an attachments folder at the top of the
+# tree, which moves the rows below it down by one.
+topic="$vault/Notes/Area 01/Topic 01"
+"$app" --slowio-drive \
+	move 640 400 click 640 600 quiet \
+	mark "tree: new note" rclick 136 133 quiet click 160 152 quiet \
+	type "A new note" tap enter quiet \
+	sh "test -f '$topic/A new note.md'" \
+	sh "wl-copy --type image/png < '$vault/Assets/Batch 1500/diagram.png' 2>/dev/null" \
+	mark "paste a picture" click 550 300 quiet ctrl v quiet \
+	sh "grim $run/shots/12-paste.png" \
+	sh "ls '$vault/attachments/Pasted image '*.png > /dev/null" \
+	mark "tree: rename" rclick 150 185 quiet click 180 261 quiet \
+	type "B renamed" tap enter quiet \
+	sh "test -f '$topic/B renamed.md' && test ! -e '$topic/A new note.md'" \
+	mark "tree: drag a note onto a folder" press 150 185 move 150 175 move 130 150 \
+	move 110 134 release 110 133 quiet \
+	sh "grim $run/shots/13-moved.png" \
+	sh "grep -q 'Pasted image' '$vault/Notes/Area 01/B renamed.md'" \
+	mark "switch to the tab with the link" click 343 17 quiet \
+	mark "click a file: link" click 386 434 quiet \
+	sh "grep -qx 'file://$vault/photo.png' '$run/opened'"
 down
 trap - EXIT
 echo "log: $run/slow.log"

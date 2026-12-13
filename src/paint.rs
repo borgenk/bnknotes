@@ -1922,14 +1922,23 @@ pub(crate) fn push_tree(
         // A name longer than the column is cut at its edge rather than run on into
         // whatever is beside it. The pane to the right does paint over an overhang,
         // but only when it has something to paint: an empty one has no background of
-        // its own, and a name is not the sidebar's to put there either way.
+        // its own, and a name is not the sidebar's to put there either way. An entry
+        // the file lane is moving reads dim until it lands.
+        let moving = tree
+            .moving
+            .as_ref()
+            .is_some_and(|(_, from)| row.path.starts_with(from));
         list.push(clip_text_x(
             text_cmd(
                 face,
                 g.name_x,
                 g.baseline,
                 g.name_right,
-                TREE_TEXT_COLOR,
+                if moving {
+                    TREE_MARKER_COLOR
+                } else {
+                    TREE_TEXT_COLOR
+                },
                 row.name.clone(),
                 m,
             ),
@@ -2050,7 +2059,10 @@ fn push_tree_field_text(
     let x_at = |at: usize| origin + shape::text_advance(measure, &text[..at]).round() as i32;
     let ink_top = g.baseline - m.ascent;
     let ink_h = m.ascent + m.descent;
-    if let Some((start, end)) = naming.field.selection() {
+    // A name the file lane is making reads dim, with no selection and no caret,
+    // until the lane answers.
+    let waiting = naming.sent.is_some();
+    if let Some((start, end)) = naming.field.selection().filter(|_| !waiting) {
         let x0 = x_at(start).max(g.name_x);
         let x1 = x_at(end).min(g.name_right);
         if x1 > x0 {
@@ -2072,7 +2084,11 @@ fn push_tree_field_text(
                 origin,
                 g.baseline,
                 x_at(text.len()),
-                FOREGROUND,
+                if waiting {
+                    TREE_MARKER_COLOR
+                } else {
+                    FOREGROUND
+                },
                 text.to_string(),
                 m,
             ),
@@ -2080,7 +2096,7 @@ fn push_tree_field_text(
             g.name_right,
         ));
     }
-    if caret {
+    if caret && !waiting {
         list.push(DrawCmd::Fill {
             rect: Rect {
                 x: x_at(naming.field.caret()),
@@ -6446,6 +6462,7 @@ mod tests {
             naming: None,
             clicks: crate::pane::ClickChain::new(),
             notice: None,
+            moving: None,
         }
     }
 
@@ -6814,8 +6831,7 @@ mod tests {
         let mut tree = tree_pane(&fx.0, None);
         measure_tree(&mut tree, column, m, Scale::ONE);
         // A note that sorts last, made after the frame measured the rows.
-        let path = crate::tree::EntryEdit::NewNote { dir: fx.0.clone() }
-            .apply("zzz")
+        let path = crate::lane::file::entry(&crate::tree::EntryOp::NewNote(fx.0.join("zzz.md")))
             .expect("make zzz");
         tree.made(&path, false);
         tree.reveal(&path, false);

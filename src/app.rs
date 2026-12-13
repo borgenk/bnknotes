@@ -1193,6 +1193,7 @@ impl State {
             naming: None,
             clicks: ClickChain::new(),
             notice: None,
+            moving: None,
         };
         let panes = PaneLayout {
             tree_width: session.tree_width as i32,
@@ -1717,7 +1718,16 @@ impl State {
             self.editors[g].set_scale(scale, body_size);
         }
         self.lanes.vault().open(&root, layout.expanded.clone(), now);
-        self.files.switched(now);
+        if let Some(edit) = self.files.switched(now) {
+            let path = match &edit {
+                tree::EntryOp::NewNote(path) | tree::EntryOp::NewFolder(path) => path,
+                tree::EntryOp::Rename { from, .. } | tree::EntryOp::Move { from, .. } => from,
+            };
+            eprintln!(
+                "bnknotes: {} is left as it was: the vault changed before the edit went out",
+                path.display()
+            );
+        }
         self.tree.tree = Some(tree::Tree::new(
             Index::new(root, Caps::VAULT),
             layout.expanded.iter().cloned().collect(),
@@ -1728,6 +1738,7 @@ impl State {
         self.tree.hovered = None;
         self.tree.naming = None;
         self.tree.notice = None;
+        self.tree.moving = None;
         // Transients that name a tab or a row of the vault being left. A picture
         // opened over the window is one of them: it belongs to a note that is no
         // longer open, and the store it was drawn from goes with the pane.
@@ -2504,6 +2515,21 @@ impl State {
             match answer {
                 lane::Answer::State(answer) => self.apply_state(answer),
                 lane::Answer::Vault(event) => self.apply_vault(event),
+                lane::Answer::File(lane::file::Answer::PictureWritten {
+                    doc,
+                    replaces,
+                    result,
+                }) => {
+                    self.picture_written(doc, replaces, result);
+                }
+                lane::Answer::File(lane::file::Answer::EntryDone { op, result }) => {
+                    self.entry_done(op, result);
+                }
+                lane::Answer::File(lane::file::Answer::LinkOpened { result }) => {
+                    if let Err(e) = result {
+                        eprintln!("bnknotes: {e}");
+                    }
+                }
                 lane::Answer::File(answer) => {
                     let shown = if self.panes.second_open { 2 } else { 1 };
                     let settled = self.files.answer(answer, &mut self.editors, shown);
@@ -2582,7 +2608,7 @@ impl State {
         let mut rows_changed = false;
         if stale {
             let hovering = self.tree.hovered.is_some();
-            rows_changed = self.tree.apply(&moves);
+            rows_changed = entries::apply_moves(&mut self.tree, &mut self.files, &moves);
             if rows_changed && hovering {
                 // The rows shifted under a pointer resting on the tree.
                 self.update_tree_hover();
@@ -2770,14 +2796,12 @@ impl State {
         }
     }
 
-    /// Align the set of watched directories with the open tabs. The steady state
-    /// (no tab opened or closed since last time) allocates nothing.
+    /// Align the set of watched directories with the open tabs and the documents
+    /// held for their saves. The steady state (no tab opened or closed since last
+    /// time) allocates nothing.
     fn sync_watches(&mut self) {
         let (editors, files) = (&self.editors, &self.files);
-        self.lanes.vault().watch_files(|| {
-            let departing = files.departing().filter_map(|d| d.path.as_deref());
-            editors.iter().flat_map(PaneGroup::paths).chain(departing)
-        });
+        self.lanes.vault().watch_files(|| files.watched(editors));
     }
 
     /// Wait for the compositor socket or the file watcher to become ready, up to
@@ -3258,8 +3282,11 @@ impl State {
         if self.ai.is_some() || self.image_view.is_some() {
             return None;
         }
-        if self.tree.naming.is_some() {
-            return Some(CaretOwner::TreeField);
+        if let Some(naming) = &self.tree.naming
+            && naming.holds_keyboard(self.focus == Focus::Tree)
+        {
+            // A name the file lane is making takes no edits, so no caret blinks.
+            return naming.sent.is_none().then_some(CaretOwner::TreeField);
         }
         if self.palette.is_some() {
             return Some(CaretOwner::Palette);
@@ -3348,10 +3375,6 @@ impl State {
         }
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the file lane opens a link target"
-    )]
     fn handle(&mut self, msg: Message) -> Result<()> {
         let mut r = Reader::new(msg.body());
 
@@ -3578,9 +3601,9 @@ impl State {
             if msg.opcode == xdg_activation_token_v1::EV_DONE {
                 let token = r.string()?;
                 if let Some(target) = self.link_tokens.done(msg.object) {
-                    if let Err(e) = crate::platform::browser::launch(&target, Some(token)) {
-                        eprintln!("bnknotes: {e}");
-                    }
+                    // The token is short-lived, so the opener starts the moment it
+                    // arrives.
+                    self.launch_link(target, Some(token.to_string()));
                     self.conn
                         .request(msg.object, xdg_activation_token_v1::DESTROY, &[]);
                 }

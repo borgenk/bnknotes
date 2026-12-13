@@ -14,6 +14,7 @@
     reason = "the lanes are where storage calls and blocking waits run"
 )]
 
+mod disk;
 pub(crate) mod file;
 pub(crate) mod state;
 pub(crate) mod vault;

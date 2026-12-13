@@ -1,13 +1,14 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::app::State;
 use crate::file;
+use crate::lane::file::{PictureJob, Request};
 use crate::markdown;
+use crate::pane::{DocId, PaneGroup};
 use crate::platform::error::{Error, Result};
 use crate::platform::ffi;
 use crate::platform::protocol::{
@@ -352,8 +353,9 @@ impl State {
             .is_some_and(is_plain_text_mime)
     }
 
-    /// File the clipboard's image in the vault's attachment folder and embed it at
-    /// the cursor.
+    /// Send the clipboard's image to be filed in the vault's attachment folder. Its
+    /// embed goes in at the caret of the note it was pasted into once the file is
+    /// written.
     fn paste_image(&mut self) -> Result<()> {
         let Some(bytes) = self.clipboard_image()? else {
             return Ok(());
@@ -362,9 +364,66 @@ impl State {
         // or nothing. This also runs the bytes past the dimension limits, so a
         // hostile or absurd image is refused here rather than at every later layout.
         image::Image::decode(&bytes, image::Limits::default())?;
-        let name = self.write_attachment(&bytes)?;
-        self.insert_embed(&name);
-        Ok(())
+        let ext = image::extension(&bytes)
+            .ok_or_else(|| Error::msg("the clipboard's image is not a PNG or a JPEG"))?;
+        let vault = self
+            .tree
+            .root()
+            .ok_or_else(|| Error::msg("no vault is open to file the image in"))?
+            .to_path_buf();
+        let doc = &self.editors[self.active_editor()];
+        if !doc.is_ready() {
+            return Err(Error::msg("the note is still loading"));
+        }
+        let replaces = doc
+            .text
+            .selection()
+            .map(|range| (doc.text.version(), range));
+        let job = PictureJob {
+            doc: doc.id,
+            replaces,
+            vault,
+            bytes,
+            ext,
+            stamp: timestamp()?,
+        };
+        if self
+            .files
+            .send_once(Request::WritePicture(Box::new(job)), &mut |tag, request| {
+                self.lanes.send_file(tag, request)
+            })
+        {
+            Ok(())
+        } else {
+            Err(Error::msg("the file lane is busy"))
+        }
+    }
+
+    /// A pasted picture's file is written, or could not be: its embed goes in at
+    /// the caret of the note it was pasted into. A note closed since keeps no
+    /// embed, and the file stays in the vault.
+    pub(super) fn picture_written(
+        &mut self,
+        doc: DocId,
+        replaces: Option<(u64, (usize, usize))>,
+        result: std::result::Result<String, String>,
+    ) {
+        let name = match result {
+            Ok(name) => name,
+            Err(e) => {
+                eprintln!("bnknotes: could not paste the image: {e}");
+                return;
+            }
+        };
+        if !embed_picture(&mut self.editors, doc, &name, replaces) {
+            eprintln!("bnknotes: the pasted image is saved as {name}, but its note is closed");
+            return;
+        }
+        if self.editors[self.active_editor()].id == doc {
+            self.after_edit();
+        } else {
+            self.dirty = true;
+        }
     }
 
     /// The clipboard's image bytes, if it holds an image. Mirrors
@@ -385,62 +444,6 @@ impl State {
             return Ok(None);
         };
         Ok(Some(self.receive_offer(&mime)?))
-    }
-
-    /// Write `bytes` into the active vault's attachment folder, under a fresh name,
-    /// and report that name for the embed to point at.
-    ///
-    /// The name is `Pasted image <local timestamp>.<ext>`, the usual name for a pasted
-    /// attachment, and the folder is whichever attachment folder the vault already
-    /// keeps (see [`image::attachment_dir`]), so the file lands beside the vault's
-    /// other pasted images.
-    #[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
-    fn write_attachment(&mut self, bytes: &[u8]) -> Result<String> {
-        let ext = image::extension(bytes)
-            .ok_or_else(|| Error::msg("the clipboard's image is not a PNG or a JPEG"))?;
-        let root = self
-            .tree
-            .root()
-            .ok_or_else(|| Error::msg("no vault is open to file the image in"))?;
-        let dir = image::attachment_dir(root);
-        std::fs::create_dir_all(&dir)?;
-        let stamp = timestamp()?;
-        let (name, path) = free_attachment_name(&dir, &stamp, ext)
-            .ok_or_else(|| Error::msg("no free name for the pasted image"))?;
-        file::save_atomic(&path, bytes)?;
-        Ok(name)
-    }
-
-    /// Insert an embed of `name` at the cursor, on a line of its own: a picture only
-    /// renders when nothing shares its line, so this opens a line for it when the
-    /// cursor is mid-text and leaves the caret on the next one, ready to keep typing
-    /// under the image.
-    fn insert_embed(&mut self, name: &str) {
-        let i = self.active_editor();
-        let lead = if self.active_line_is_blank_before_cursor(i) {
-            ""
-        } else {
-            "\n"
-        };
-        self.editors[i]
-            .text
-            .insert_str(&format!("{lead}![[{name}]]\n"));
-        self.after_edit();
-    }
-
-    /// Whether the cursor in editor `i` has nothing but blanks before it on its line,
-    /// so an embed can start where it stands rather than on a new line.
-    fn active_line_is_blank_before_cursor(&self, i: usize) -> bool {
-        let text = &self.editors[i].text;
-        let cursor = text.cursor();
-        let rope = text.rope();
-        let start = rope.line_to_byte(rope.byte_to_line(cursor));
-        // Borrowed: the run before a cursor is one line's head, and a single-leaf
-        // range hands back a `&str` without copying it.
-        rope.slice(start..cursor)
-            .as_cow()
-            .chars()
-            .all(char::is_whitespace)
     }
 
     /// The clipboard's text, if it holds any. If we own the clipboard, our own
@@ -556,27 +559,21 @@ fn timestamp() -> Result<String> {
     ))
 }
 
-/// A name no file in `dir` has yet, and the path to write it at: `Pasted image
-/// <stamp>.<ext>`, then the same with a counter. The stamp only counts to the
-/// second, so a counter is what a second paste inside one second needs; past
-/// [`MAX_ATTACHMENT_TRIES`] of them, `None`.
-#[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
-fn free_attachment_name(dir: &Path, stamp: &str, ext: &str) -> Option<(String, PathBuf)> {
-    (0..MAX_ATTACHMENT_TRIES)
-        .map(|n| match n {
-            0 => format!("Pasted image {stamp}.{ext}"),
-            _ => format!("Pasted image {stamp} {n}.{ext}"),
-        })
-        .map(|name| {
-            let path = dir.join(&name);
-            (name, path)
-        })
-        .find(|(_, path)| !path.exists())
+/// Put an embed of the picture filed as name at the caret of document doc, on a
+/// line of its own. False when doc is no longer open, or cannot take an edit.
+fn embed_picture(
+    groups: &mut [PaneGroup],
+    doc: DocId,
+    name: &str,
+    replaces: Option<(u64, (usize, usize))>,
+) -> bool {
+    groups
+        .iter_mut()
+        .find_map(|g| g.doc_by_id_mut(doc))
+        .filter(|d| d.is_ready())
+        .map(|d| d.insert_embed(name, replaces))
+        .is_some()
 }
-
-/// How many same-second names a paste tries before giving up. A second paste inside
-/// one second takes the first counter; a hundred of them is not a person pasting.
-const MAX_ATTACHMENT_TRIES: u32 = 100;
 
 /// Write data to a target's pipe on a worker thread, so a target that reads
 /// slowly, or not at all, cannot stall the event loop. Past MAX_SERVES transfers in
@@ -627,6 +624,77 @@ impl Drop for ServeSlot {
 #[cfg(test)]
 mod tests {
     use crate::app::clipboard::*;
+
+    #[test]
+    fn a_picture_pasted_into_a_tab_that_closed_is_kept_and_reported() {
+        let dir = std::env::temp_dir().join(format!("bnknotes-embed-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pasted, other) = (dir.join("pasted.md"), dir.join("other.md"));
+        std::fs::write(&pasted, "text").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        groups[0].open_loaded(&pasted);
+        groups[1].open_loaded(&other);
+        let doc = groups[0].id;
+        // Its note open, the embed goes at that note's caret, whichever pane has focus.
+        assert!(embed_picture(&mut groups, doc, "Pasted image 1.png", None));
+        assert_eq!(groups[0].text.text(), "![[Pasted image 1.png]]\ntext");
+        // Its note closed, nothing is inserted anywhere.
+        groups[0].close(0);
+        assert!(!embed_picture(&mut groups, doc, "Pasted image 2.png", None));
+        assert_eq!(groups[1].text.text(), "other\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_embed_takes_the_selection_it_was_pasted_over_and_no_other() {
+        let dir = std::env::temp_dir().join(format!("bnknotes-embed-sel-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |seed: u64, text: &str| {
+            let path = dir.join(format!("{seed}.md"));
+            std::fs::write(&path, text).unwrap();
+            let mut groups = [PaneGroup::with_seed(seed), PaneGroup::with_seed(seed + 100)];
+            groups[0].open_loaded(&path);
+            groups
+        };
+        let select = |groups: &mut [PaneGroup; 2], from: usize, to: usize| {
+            groups[0].text.set_cursor(from, false);
+            groups[0].text.set_cursor(to, true);
+            let text = &groups[0].text;
+            text.selection().map(|range| (text.version(), range))
+        };
+        // The selection the paste was made over, still there: the embed replaces it.
+        let mut groups = open(1, "one two\nthree");
+        let replaces = select(&mut groups, 4, 7);
+        let doc = groups[0].id;
+        assert!(embed_picture(&mut groups, doc, "a.png", replaces));
+        assert_eq!(groups[0].text.text(), "one \n![[a.png]]\n\nthree");
+        // No selection at the paste, and one made while the file was written: the
+        // selected words stay, and the embed goes in at the caret.
+        let mut groups = open(2, "one two\nthree");
+        select(&mut groups, 4, 7);
+        let doc = groups[0].id;
+        assert!(embed_picture(&mut groups, doc, "b.png", None));
+        assert_eq!(groups[0].text.text(), "one two\n![[b.png]]\n\nthree");
+        // The same range selected again after an edit is not the paste's.
+        let mut groups = open(3, "one two\nthree");
+        let replaces = select(&mut groups, 4, 7);
+        groups[0].text.set_cursor(13, false);
+        groups[0].text.insert_str("!");
+        select(&mut groups, 4, 7);
+        let doc = groups[0].id;
+        assert!(embed_picture(&mut groups, doc, "c.png", replaces));
+        assert_eq!(groups[0].text.text(), "one two\n![[c.png]]\n\nthree!");
+        // A selection that ends at a line's start leaves the embed a line of its own.
+        let mut groups = open(4, "abc def\nghi");
+        let replaces = select(&mut groups, 4, 8);
+        let doc = groups[0].id;
+        assert!(embed_picture(&mut groups, doc, "d.png", replaces));
+        assert_eq!(groups[0].text.text(), "abc \n![[d.png]]\nghi");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// A copied image runs to megabytes, past a pipe's 64 KiB buffer, and the
     /// target may not read for a while. Serving must not wait for it, and the
@@ -684,52 +752,6 @@ mod tests {
         // text mime while losing to an image.
         assert!(is_text_mime("text/html"));
         assert!(!is_plain_text_mime("text/html"));
-    }
-
-    /// A scratch attachment folder, unique per test name.
-    fn tmp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-paste-{}-{}", std::process::id(), name));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
-
-    #[test]
-    fn an_attachment_is_named_pasted_image_and_a_stamp() {
-        let dir = tmp_dir("name");
-        let (name, path) =
-            free_attachment_name(&dir, "20260717041530", "png").expect("a free name");
-        assert_eq!(name, "Pasted image 20260717041530.png");
-        assert_eq!(path, dir.join(&name));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_second_paste_in_the_same_second_takes_a_counter() {
-        // The stamp only counts to the second, so two quick pastes would otherwise
-        // write the same name twice and the first picture would be gone.
-        let dir = tmp_dir("counter");
-        std::fs::write(dir.join("Pasted image 20260717041530.png"), b"first").expect("write");
-        let (name, _) = free_attachment_name(&dir, "20260717041530", "png").expect("a free name");
-        assert_eq!(name, "Pasted image 20260717041530 1.png");
-
-        std::fs::write(dir.join(&name), b"second").expect("write");
-        let (name, _) = free_attachment_name(&dir, "20260717041530", "png").expect("a free name");
-        assert_eq!(name, "Pasted image 20260717041530 2.png");
-        // The first paste is still there under its own name.
-        assert_eq!(
-            std::fs::read(dir.join("Pasted image 20260717041530.png")).expect("read"),
-            b"first"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_name_carries_the_images_own_extension() {
-        let dir = tmp_dir("ext");
-        let (name, _) = free_attachment_name(&dir, "20260717041530", "jpg").expect("a free name");
-        assert!(name.ends_with(".jpg"));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

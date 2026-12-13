@@ -8,7 +8,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::index::{Below, Index, Progress, shown};
-use crate::platform::ffi;
 
 /// The longest name a Linux filesystem takes for one entry, in bytes.
 const MAX_NAME_BYTES: usize = 255;
@@ -199,6 +198,23 @@ impl Tree {
             return false;
         };
         self.index.has_entry(dir, name)
+    }
+
+    /// Whether the index still lists what edit works on: the entry a rename
+    /// renames, or the folder a new entry goes in. A row a closed folder hides is
+    /// still listed.
+    pub fn holds(&self, edit: &EntryEdit) -> bool {
+        let path = match edit {
+            EntryEdit::NewNote { dir } | EntryEdit::NewFolder { dir } => dir,
+            EntryEdit::Rename { path, .. } => path,
+        };
+        if path == self.index.root() {
+            return true;
+        }
+        match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => self.index.has_entry(dir, name),
+            _ => false,
+        }
     }
 
     /// List an entry the editor just made, before the watch reports it.
@@ -425,31 +441,61 @@ impl EntryEdit {
         }
     }
 
-    /// Carry the change out under name, returning the path it made or renamed to.
-    /// Nothing on disk is replaced: a name already taken is EntryError::Exists.
-    #[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
-    pub fn apply(&self, name: &str) -> Result<PathBuf, EntryError> {
-        let target = self.target(name)?;
-        match (self, target) {
-            (EntryEdit::Rename { path, .. }, None) => Ok(path.clone()),
-            (EntryEdit::NewNote { .. }, Some(path)) => {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)?;
-                Ok(path)
-            }
-            (EntryEdit::NewFolder { .. }, Some(path)) => {
-                std::fs::create_dir(&path)?;
-                Ok(path)
-            }
-            (EntryEdit::Rename { path, .. }, Some(to)) => {
-                ffi::rename_no_replace(path, &to)?;
-                Ok(to)
-            }
-            (EntryEdit::NewNote { .. } | EntryEdit::NewFolder { .. }, None) => {
-                Err(EntryError::Empty)
-            }
+    /// The change to make under name, its paths worked out and checked, or None
+    /// for a rename that leaves the entry where it is.
+    pub fn op(&self, name: &str) -> Result<Option<EntryOp>, EntryError> {
+        let Some(to) = self.target(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(match self {
+            EntryEdit::NewNote { .. } => EntryOp::NewNote(to),
+            EntryEdit::NewFolder { .. } => EntryOp::NewFolder(to),
+            EntryEdit::Rename { path, is_dir } => EntryOp::Rename {
+                from: path.clone(),
+                to,
+                is_dir: *is_dir,
+            },
+        }))
+    }
+}
+
+/// A change to the vault's notes and folders with its paths worked out, as the
+/// file lane carries it out. Nothing on disk is replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryOp {
+    /// Make an empty note at the path.
+    NewNote(PathBuf),
+    NewFolder(PathBuf),
+    /// Rename the entry at from to to, in its own folder.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        is_dir: bool,
+    },
+    /// Move the entry at from into another folder, as to.
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        is_dir: bool,
+    },
+}
+
+impl EntryOp {
+    /// Move the entry at from into folder dir under the same name.
+    pub fn moving(from: &Path, dir: &Path, is_dir: bool) -> Result<Self, EntryError> {
+        let name = from.file_name().ok_or(EntryError::Empty)?;
+        Ok(EntryOp::Move {
+            from: from.to_path_buf(),
+            to: dir.join(name),
+            is_dir,
+        })
+    }
+
+    /// The entry a rename or move takes from its place, and where it goes.
+    pub fn renames(&self) -> Option<(&Path, &Path)> {
+        match self {
+            EntryOp::Rename { from, to, .. } | EntryOp::Move { from, to, .. } => Some((from, to)),
+            EntryOp::NewNote(_) | EntryOp::NewFolder(_) => None,
         }
     }
 }
@@ -467,16 +513,6 @@ pub fn drop_dir(from: &Path, row: Option<&Row>, root: &Path) -> Option<PathBuf> 
         return None;
     }
     Some(dir.to_path_buf())
-}
-
-/// Move the entry at from into folder dir under the same name, returning where it
-/// went. Nothing there is replaced: a name already taken is EntryError::Exists.
-#[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
-pub fn move_entry(from: &Path, dir: &Path) -> Result<PathBuf, EntryError> {
-    let name = from.file_name().ok_or(EntryError::Empty)?;
-    let to = dir.join(name);
-    ffi::rename_no_replace(from, &to)?;
-    Ok(to)
 }
 
 /// The reason the entry at path cannot be renamed or moved, when one of vaults is
@@ -577,6 +613,26 @@ fn note_name(name: &str) -> Result<&str, EntryError> {
 mod tests {
     use crate::tree::*;
 
+    /// Carry an edit out under a name through the file lane's own work. A rename
+    /// to the name the entry has goes nowhere and names the entry.
+    trait Apply {
+        fn apply(&self, name: &str) -> Result<PathBuf, EntryError>;
+    }
+
+    impl Apply for EntryEdit {
+        fn apply(&self, name: &str) -> Result<PathBuf, EntryError> {
+            match (self.op(name)?, self) {
+                (Some(op), _) => crate::lane::file::entry(&op),
+                (None, EntryEdit::Rename { path, .. }) => Ok(path.clone()),
+                (None, _) => Err(EntryError::Empty),
+            }
+        }
+    }
+
+    fn move_entry(from: &Path, dir: &Path) -> Result<PathBuf, EntryError> {
+        crate::lane::file::entry(&EntryOp::moving(from, dir, from.is_dir())?)
+    }
+
     /// A throwaway directory tree under the temp dir, removed on drop.
     struct Fixture(PathBuf);
 
@@ -611,6 +667,20 @@ mod tests {
     /// The names of the visible rows, in order.
     fn names(tree: &Tree) -> Vec<&str> {
         tree.rows().iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_rename_the_watch_reported_first_lists_the_entry_once() {
+        let fx = Fixture::new("watch-first");
+        let mut tree = tree_at(&fx.0);
+        let (from, to) = (fx.0.join("alpha"), fx.0.join("omega"));
+        std::fs::rename(&from, &to).expect("rename alpha");
+        tree.renamed(&from, &to, true);
+        let once: Vec<String> = names(&tree).into_iter().map(String::from).collect();
+        // The lane's answer arrives after the watch's report and changes nothing.
+        tree.renamed(&from, &to, true);
+        assert_eq!(names(&tree), once);
+        assert_eq!(once, ["omega", "zeta", "readme"]);
     }
 
     #[test]

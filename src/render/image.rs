@@ -206,25 +206,6 @@ pub fn extension(bytes: &[u8]) -> Option<&'static str> {
     Format::sniff(bytes).map(|f| f.extension())
 }
 
-/// The folder `vault` files its attachments in: whichever of the folders searched
-/// for embeds ([`ATTACHMENT_DIRS`]) the vault already has, else the first as a
-/// default for a vault with none.
-///
-/// Following the vault rather than naming one folder is what keeps pasted images
-/// in the folder the vault already uses for them. The read side searches all of
-/// them regardless, so a vault with two only decides which the next paste joins.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the file lane probes the attachment folders"
-)]
-pub fn attachment_dir(vault: &Path) -> PathBuf {
-    ATTACHMENT_DIRS
-        .iter()
-        .map(|name| vault.join(name))
-        .find(|dir| dir.is_dir())
-        .unwrap_or_else(|| vault.join(ATTACHMENT_DIRS[0]))
-}
-
 /// Reject a zero or over-limit image up front, so [`pack`] and the decoders only
 /// ever see dimensions we are willing to allocate a buffer for.
 fn check_dimensions(w: usize, h: usize, limits: Limits) -> Result<()> {
@@ -379,7 +360,7 @@ const PIXEL_BUDGET: usize = 512 * 1024 * 1024 / 4;
 /// Attachment subfolders tried under the vault root when a relative embed name is
 /// not beside the note: the folder names notes apps commonly default to. The vault
 /// root itself is tried before these.
-const ATTACHMENT_DIRS: [&str; 3] = ["attachments", "assets", "@attachment"];
+pub(crate) const ATTACHMENT_DIRS: [&str; 3] = ["attachments", "assets", "@attachment"];
 
 impl ImageStore {
     /// An empty store resolving relative paths against `dir` (or only absolute
@@ -808,52 +789,6 @@ mod tests {
         // Nothing this cannot draw gets a name at all, so a paste refuses it.
         assert_eq!(extension(b"GIF89a...."), None);
         assert_eq!(extension(b""), None);
-    }
-
-    /// A scratch vault directory, unique per test name.
-    fn tmp_vault(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-attach-{}-{}", std::process::id(), name));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
-
-    #[test]
-    fn an_attachment_goes_where_the_vault_already_files_them() {
-        // A vault keeps its own convention: whichever folder it has is the one the
-        // next paste joins, so no second attachment folder appears beside it.
-        let vault = tmp_vault("existing");
-        std::fs::create_dir_all(vault.join("@attachment")).expect("mkdir");
-        assert_eq!(attachment_dir(&vault), vault.join("@attachment"));
-        std::fs::remove_dir_all(&vault).ok();
-    }
-
-    #[test]
-    fn a_vault_with_no_attachment_folder_gets_the_default() {
-        let vault = tmp_vault("fresh");
-        assert_eq!(attachment_dir(&vault), vault.join(ATTACHMENT_DIRS[0]));
-        std::fs::remove_dir_all(&vault).ok();
-    }
-
-    #[test]
-    fn the_search_order_decides_between_two_attachment_folders() {
-        // A vault with more than one only decides which the next paste joins; the read
-        // side still finds an embed in either.
-        let vault = tmp_vault("both");
-        std::fs::create_dir_all(vault.join("@attachment")).expect("mkdir");
-        std::fs::create_dir_all(vault.join("assets")).expect("mkdir");
-        assert_eq!(attachment_dir(&vault), vault.join("assets"));
-        std::fs::remove_dir_all(&vault).ok();
-    }
-
-    #[test]
-    fn a_file_named_like_an_attachment_folder_is_not_one() {
-        // A note called `attachments` must not become the place pictures are written.
-        let vault = tmp_vault("file-not-dir");
-        std::fs::write(vault.join(ATTACHMENT_DIRS[0]), b"not a folder").expect("write");
-        std::fs::create_dir_all(vault.join("@attachment")).expect("mkdir");
-        assert_eq!(attachment_dir(&vault), vault.join("@attachment"));
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]

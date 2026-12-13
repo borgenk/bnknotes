@@ -52,5 +52,4 @@ disallowed-methods = [
     { path = "bnknotes::platform::ffi::rename_no_replace", reason = "file I/O runs on a lane" },
     { path = "bnknotes::platform::ffi::read_to_end", reason = "a blocking read of another process's pipe" },
     { path = "bnknotes::platform::browser::vet", reason = "checking a link target touches the filesystem" },
-    { path = "bnknotes::platform::browser::launch", reason = "starting a link's opener waits for the exec" },
 ]

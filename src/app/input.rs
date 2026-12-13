@@ -25,7 +25,7 @@ use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{Arg, Reader};
 use crate::text::SOFT_TAB;
 use crate::theme::{DRAG_THRESHOLD, SCROLL_MIN_THUMB, TREE_PAD};
-use crate::tree::{self, EntryError};
+use crate::tree;
 
 /// Pixels scrolled per unit of wl_pointer.axis value (wheel/touchpad). One wheel
 /// detent is ~15 axis units, so this lands a notch at roughly three body lines.
@@ -341,13 +341,9 @@ impl State {
         self.seat_version = 0;
     }
 
-    /// Open a vetted link target. With xdg-activation, the browser launches once
-    /// the compositor answers with a token for this click, so its window comes to
-    /// the front; without it, or with too many links waiting, it launches now.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the file lane checks and opens a link target"
-    )]
+    /// Open a link target judged openable. With xdg-activation, the opener starts
+    /// once the compositor answers with a token for this click, so its window comes
+    /// to the front; without it, or with too many links waiting, it starts now.
     fn open_link(&mut self, target: String) {
         if let (Some(activation), Some(seat), false) =
             (self.activation, self.seat, self.link_tokens.is_full())
@@ -373,7 +369,23 @@ impl State {
             self.link_tokens.wait(token, target);
             return;
         }
-        if let Err(e) = crate::platform::browser::launch(&target, None) {
+        self.launch_link(target, None);
+    }
+
+    /// Start the opener for target. A file: target goes to the file lane, which
+    /// checks what it reaches on disk and starts the opener if it passes; a web or
+    /// mail target starts it here, on a thread of its own.
+    pub(super) fn launch_link(&mut self, target: String, token: Option<String>) {
+        if target.starts_with("file://") {
+            let lanes = &self.lanes;
+            let request = crate::lane::file::Request::OpenLink { url: target, token };
+            if !self
+                .files
+                .send_once(request, &mut |tag, request| lanes.send_file(tag, request))
+            {
+                eprintln!("bnknotes: the file lane is full; the link did not open");
+            }
+        } else if let Err(e) = crate::platform::browser::launch(&target, token.as_deref()) {
             eprintln!("bnknotes: {e}");
         }
     }
@@ -482,7 +494,9 @@ impl State {
         }
         // A name being typed into the file tree holds the keyboard until Enter takes
         // it or Escape drops it.
-        if self.tree.naming.is_some() {
+        if let Some(naming) = &self.tree.naming
+            && naming.holds_keyboard(self.focus == Focus::Tree)
+        {
             self.bump_field_caret(&action);
             self.tree_field_key(action);
             return Ok(());
@@ -2212,44 +2226,9 @@ impl State {
         self.dirty = true;
     }
 
-    /// Move a dropped tree entry into dir. It keeps its name and stays open in the
-    /// tree, every tab on it (or inside it) follows it, and it becomes the active row
-    /// in its new folder. A refusal (the name is taken there, or a vault pins the
-    /// entry) says why under the entry, which stays where it was.
-    fn drop_tree_entry(&mut self, from: &Path, dir: &Path) {
-        let moved = self
-            .entry_pinned(from)
-            .map_or_else(|| tree::move_entry(from, dir), Err);
-        let to = match moved {
-            Ok(to) => to,
-            Err(e) => {
-                if let EntryError::Io(io) = &e {
-                    eprintln!("bnknotes: cannot move {}: {io}", from.display());
-                }
-                self.refuse_tree_entry(from, "move", &e);
-                return;
-            }
-        };
-        let is_dir = self.tree.is_folder(from);
-        self.tree.renamed(from, &to, is_dir);
-        self.tree.reveal(&to, false);
-        for group in &mut self.editors {
-            group.relocate(from, &to);
-        }
-        self.refresh_title();
-        self.tree.selected = self.tree.index_of(&to);
-        self.reveal_tree_selection();
-        self.save_session();
-        self.dirty = true;
-    }
-
     /// A text press in editor `i`'s column: chain the click count and act on it,
     /// after handling image/checkbox/rule/link interactions. Routed from
     /// [`Self::on_left_press`] once the pane is chosen and focused.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the file lane checks a link target"
-    )]
     pub(super) fn editor_press(&mut self, i: usize, rect: Rect, px: f32, py: f32) {
         let shift = self.xkb.shift_active();
         // A click takes focus back from this editor's find bar.
@@ -2321,20 +2300,16 @@ impl State {
             self.bump_caret();
             return;
         }
-        // A plain, un-chained click on a rendered link follows it. One the opener
-        // refuses says why and lands as an ordinary click.
+        // A plain, un-chained click on a rendered link follows it. Only a link the
+        // editor would open is offered; a file: target that fails its check on disk
+        // is reported when the file lane answers.
         if !chained
             && !shift
             && let Some(dest) = self.editors[i].link_under_pointer(&self.fonts, rect, px, py)
         {
-            match crate::platform::browser::vet(&dest) {
-                Ok(target) => {
-                    self.open_link(target);
-                    self.editors[i].end_drag();
-                    return;
-                }
-                Err(e) => eprintln!("bnknotes: {e}"),
-            }
+            self.open_link(dest);
+            self.editors[i].end_drag();
+            return;
         }
         match click_count {
             1 => {

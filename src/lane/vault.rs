@@ -2,7 +2,7 @@
 //! each listing, and the settle window that turns a burst of events into one
 //! answer. inotify can drop events, so open files are checked on disk too.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::index::{Caps, Cut, Listing};
+use crate::lane::disk;
 use crate::lane::{HELD_AFTER, Inbox, Lane, Next, Outbox, Wake};
 use crate::platform::error::Result;
 use crate::platform::ffi::PollSet;
@@ -93,7 +94,7 @@ pub(crate) enum Request {
     },
     /// Watch exactly these folders for the open files. Not answered: the frame
     /// thread holds nothing waiting on it.
-    WatchFiles { dirs: Vec<PathBuf> },
+    WatchFiles { dirs: Vec<(PathBuf, FileWatch)> },
     /// Read dir next, ahead of the rest of the walk: a folder opened in the tree
     /// before the walk reached it.
     Prioritize { generation: u64, dir: PathBuf },
@@ -435,15 +436,26 @@ enum Arm {
     Failed,
 }
 
+/// How an open file's folder is watched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileWatch {
+    /// A file of the vault open: its folder is watched, armed if it is not yet.
+    Arm,
+    /// A file a vault switch left behind, on storage that may have stopped
+    /// answering: a watch the thread already holds stays, and none is armed, since
+    /// arming one there would hold the lane for the vault opened.
+    Keep,
+}
+
 /// The lane's watches: the vault's folders and the open files' folders.
 struct Watcher {
     /// The kernel watches, or None when the kernel would not grant an inotify
     /// instance. The lane then walks with no watch, and the editor leans on the
     /// save-time guard alone.
     watches: Option<Watches>,
-    /// The open files' folders as the last WatchFiles named them, and the watch
-    /// each holds; None for one that could not be watched.
-    file_dirs: HashMap<PathBuf, Option<Wd>>,
+    /// The open files' folders as the last WatchFiles named them, the watch each
+    /// holds (None for one not watched) and how it is watched.
+    file_dirs: HashMap<PathBuf, (Option<Wd>, FileWatch)>,
     vault: Option<VaultDirs>,
     leaving: Leaving,
     /// Reusable read buffer, so draining a burst of events allocates nothing.
@@ -617,19 +629,21 @@ impl Watcher {
     /// Watch exactly dirs for the open files. Each new folder is watched before an
     /// old one is let go of, so a folder shared by an outgoing and an incoming file
     /// never drops to no holders in between.
-    fn watch_files(&mut self, dirs: Vec<PathBuf>) {
+    fn watch_files(&mut self, dirs: Vec<(PathBuf, FileWatch)>) {
         let Some(watches) = self.watches.as_mut() else {
             return;
         };
         let mut next = HashMap::with_capacity(dirs.len());
-        for dir in dirs {
-            let wd = match self.file_dirs.remove(&dir) {
-                Some(Some(wd)) => Some(wd),
-                _ => watch_file_dir(watches, &dir),
+        for (dir, how) in dirs {
+            let held = self.file_dirs.remove(&dir).and_then(|(wd, _)| wd);
+            let wd = match (held, how) {
+                (Some(wd), _) => Some(wd),
+                (None, FileWatch::Arm) => watch_file_dir(watches, &dir),
+                (None, FileWatch::Keep) => None,
             };
-            next.insert(dir, wd);
+            next.insert(dir, (wd, how));
         }
-        for wd in self.file_dirs.drain().filter_map(|(_, wd)| wd) {
+        for wd in self.file_dirs.drain().filter_map(|(_, (wd, _))| wd) {
             watches.release(wd);
         }
         self.file_dirs = next;
@@ -641,8 +655,8 @@ impl Watcher {
         let Some(watches) = self.watches.as_mut() else {
             return;
         };
-        for (dir, wd) in &mut self.file_dirs {
-            if wd.is_none() {
+        for (dir, (wd, how)) in &mut self.file_dirs {
+            if wd.is_none() && *how == FileWatch::Arm {
                 *wd = watch_file_dir(watches, dir);
             }
         }
@@ -673,7 +687,7 @@ impl Watcher {
                 });
             }
         }
-        for held in self.file_dirs.values_mut() {
+        for (held, _) in self.file_dirs.values_mut() {
             if *held == Some(wd) {
                 *held = None;
             }
@@ -1092,7 +1106,12 @@ impl Sink<'_> {
         }
         let path = dir.join(e.name);
         if e.mask & IN_MOVED_FROM != 0 {
-            self.leaving.leave(e.cookie, path);
+            // The file a save stages its bytes in, leaving for its target's name:
+            // the target changed, and nothing was renamed.
+            let temporary = !is_dir && e.name.to_str().is_some_and(disk::is_save_temp);
+            if !temporary {
+                self.leaving.leave(e.cookie, path);
+            }
         } else if let Some(from) = self.leaving.arrive(e.cookie) {
             if is_dir {
                 // The watches inside a renamed folder stay on it, so the events
@@ -1619,36 +1638,72 @@ impl VaultDesk {
 /// opened or closed costs a compare and no allocation.
 #[derive(Default)]
 pub(crate) struct OpenFiles {
-    /// Each path with the last same pass that counted it.
-    files: HashMap<PathBuf, u64>,
+    files: HashMap<PathBuf, Sent>,
     pass: u64,
 }
 
+/// An open file as last sent: how its folder is watched, and the last same pass
+/// that counted it and that yielded it as armed.
+struct Sent {
+    how: FileWatch,
+    seen: u64,
+    armed: u64,
+}
+
 impl OpenFiles {
-    /// Whether paths are exactly the set last sent. One note open in two panes is
-    /// yielded twice, so each entry is stamped with this pass and counted once.
-    pub fn same<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) -> bool {
+    /// Whether paths are exactly the set last sent, each watched the same way.
+    /// One note open in two panes is yielded twice, so each entry is stamped with
+    /// this pass and counted once. A path yielded both armed and kept is armed.
+    pub fn same<'a>(&mut self, paths: impl Iterator<Item = (&'a Path, FileWatch)>) -> bool {
         self.pass += 1;
         let pass = self.pass;
         let mut distinct = 0;
-        for p in paths {
-            let Some(seen) = self.files.get_mut(p) else {
+        for (p, how) in paths {
+            let Some(sent) = self.files.get_mut(p) else {
                 return false;
             };
-            if *seen != pass {
-                *seen = pass;
+            if sent.seen != pass {
+                sent.seen = pass;
                 distinct += 1;
+            }
+            if how == FileWatch::Arm {
+                sent.armed = pass;
             }
         }
         distinct == self.files.len()
+            && self
+                .files
+                .values()
+                .all(|sent| (sent.how == FileWatch::Arm) == (sent.armed == pass))
     }
 
     /// Take paths as the set sent, and return the folders they are watched
-    /// through, each once.
-    pub fn replace<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
-        self.files = paths.map(|p| (p.to_path_buf(), 0)).collect();
-        let dirs: HashSet<&Path> = self.files.keys().map(|f| file_dir(f)).collect();
-        dirs.into_iter().map(Path::to_path_buf).collect()
+    /// through, each once, armed when any file in it is.
+    pub fn replace<'a>(
+        &mut self,
+        paths: impl Iterator<Item = (&'a Path, FileWatch)>,
+    ) -> Vec<(PathBuf, FileWatch)> {
+        self.files.clear();
+        for (p, how) in paths {
+            let sent = self.files.entry(p.to_path_buf()).or_insert(Sent {
+                how,
+                seen: 0,
+                armed: 0,
+            });
+            if how == FileWatch::Arm {
+                sent.how = how;
+            }
+        }
+        let mut dirs: HashMap<&Path, FileWatch> = HashMap::new();
+        for (file, sent) in &self.files {
+            let how = dirs.entry(file_dir(file)).or_insert(sent.how);
+            if sent.how == FileWatch::Arm {
+                *how = FileWatch::Arm;
+            }
+        }
+        dirs.into_iter()
+            .map(|(dir, how)| (dir.to_path_buf(), how))
+            .collect()
     }
 }
 
@@ -1662,7 +1717,7 @@ pub(crate) struct VaultLane {
     /// The vault open and its open folders, and the open files' folders: what a
     /// new thread is sent when the lane is replaced.
     root: Option<(PathBuf, Vec<PathBuf>)>,
-    dirs: Vec<PathBuf>,
+    dirs: Vec<(PathBuf, FileWatch)>,
     /// Requests the queue had no room for, sent again each pass of the loop.
     waiting_open: Option<Request>,
     waiting_files: Option<Request>,
@@ -1707,8 +1762,12 @@ impl VaultLane {
     }
 
     /// Keep the watched folders in line with the open files. paths yields every
-    /// open tab's path; a pass with no tab opened or closed allocates nothing.
-    pub fn watch_files<'a, I: Iterator<Item = &'a Path>>(&mut self, paths: impl Fn() -> I) {
+    /// open file's path and how its folder is watched; a pass with no tab opened
+    /// or closed allocates nothing.
+    pub fn watch_files<'a, I>(&mut self, paths: impl Fn() -> I)
+    where
+        I: Iterator<Item = (&'a Path, FileWatch)>,
+    {
         self.retry();
         if self.files.same(paths()) {
             return;
@@ -1880,6 +1939,15 @@ mod tests {
         }
 
         fn files(&mut self, files: &[&Path]) {
+            self.files_as(
+                &files
+                    .iter()
+                    .map(|f| (*f, FileWatch::Arm))
+                    .collect::<Vec<_>>(),
+            );
+        }
+
+        fn files_as(&mut self, files: &[(&Path, FileWatch)]) {
             let mut open = OpenFiles::default();
             let dirs = open.replace(files.iter().copied());
             self.core.serve(Request::WatchFiles { dirs }, &self.out);
@@ -2057,15 +2125,15 @@ mod tests {
     fn one_file_open_twice_still_reads_as_in_sync() {
         let file = Path::new("/home/user/notes/note.md");
         let mut open = OpenFiles::default();
-        open.replace([file].into_iter());
+        open.replace(arm(&[file]));
         // The same note open in both panes yields its path once per tab. The fast
         // path must still hold, or every loop pass would send the folders again.
         assert!(
-            open.same([file, file].into_iter()),
+            open.same(arm(&[file, file])),
             "a path yielded twice must count once against the watched set"
         );
         assert!(
-            open.same([file, file].into_iter()),
+            open.same(arm(&[file, file])),
             "the compare must hold on every later pass too"
         );
     }
@@ -2074,12 +2142,96 @@ mod tests {
     fn a_changed_open_set_breaks_the_fast_path() {
         let (a, b) = (Path::new("/v/a.md"), Path::new("/v/b.md"));
         let mut open = OpenFiles::default();
-        open.replace([a].into_iter());
-        assert!(
-            !open.same([a, b].into_iter()),
-            "a newly opened file must be sent"
-        );
+        open.replace(arm(&[a]));
+        assert!(!open.same(arm(&[a, b])), "a newly opened file must be sent");
         assert!(!open.same(std::iter::empty()), "a closed file must be sent");
+    }
+
+    fn arm<'a>(paths: &[&'a Path]) -> impl Iterator<Item = (&'a Path, FileWatch)> {
+        paths.iter().map(|p| (*p, FileWatch::Arm))
+    }
+
+    #[test]
+    fn a_file_left_behind_keeps_a_held_watch_and_arms_none() {
+        let s = Scratch::new("keep");
+        s.dirs(&["a", "b"]);
+        let (a, b) = (s.0.join("a"), s.0.join("b"));
+        let (in_a, in_b) = (a.join("n.md"), b.join("n.md"));
+        fs::write(&in_a, b"a").unwrap();
+        fs::write(&in_b, b"b").unwrap();
+        let mut d = Driven::new();
+        d.files(&[&in_a]);
+        // A vault switch leaves both files behind. The watch the thread holds stays
+        // and reports a change; the folder not watched yet is not armed.
+        let left = [
+            (in_a.as_path(), FileWatch::Keep),
+            (in_b.as_path(), FileWatch::Keep),
+        ];
+        d.files_as(&left);
+        assert_eq!(d.watch_count(), 1);
+        fs::write(&in_a, b"changed").unwrap();
+        assert_eq!(d.settled().touched, std::slice::from_ref(&a));
+        // A thread the lane moved to holds no watch, and arms none for them.
+        let mut moved = Driven::new();
+        moved.files_as(&left);
+        assert_eq!(moved.watch_count(), 0);
+        // Opened again in the vault open, a file's folder is armed.
+        moved.files_as(&[(in_b.as_path(), FileWatch::Arm)]);
+        assert_eq!(moved.watch_count(), 1);
+    }
+
+    #[test]
+    fn a_folder_made_again_is_watched_again_only_for_a_file_of_the_open_vault() {
+        for how in [FileWatch::Arm, FileWatch::Keep] {
+            let s = Scratch::new(&format!("rearm-{how:?}"));
+            s.dirs(&["inbox"]);
+            let inbox = s.0.join("inbox");
+            let note = inbox.join("n.md");
+            fs::write(&note, b"x").unwrap();
+            let mut d = Driven::new();
+            d.files(&[&note]);
+            d.files_as(&[(&note, how)]);
+            assert_eq!(d.watch_count(), 1);
+            // The folder goes and comes back before the lane reads the events, so the
+            // kernel's dropped watch is seen with the folder there again.
+            fs::remove_dir_all(&inbox).unwrap();
+            fs::create_dir(&inbox).unwrap();
+            d.settled();
+            let expected = usize::from(how == FileWatch::Arm);
+            assert_eq!(d.watch_count(), expected, "{how:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_file_left_behind_and_one_open_is_armed() {
+        let (kept, open) = (
+            Path::new("/home/user/notes/a.md"),
+            Path::new("/home/user/notes/b.md"),
+        );
+        // The folders are gathered from a map, so the order varies with each one.
+        for _ in 0..32 {
+            let mut files = OpenFiles::default();
+            assert_eq!(
+                files.replace([(kept, FileWatch::Keep), (open, FileWatch::Arm)].into_iter()),
+                [(PathBuf::from("/home/user/notes"), FileWatch::Arm)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_both_open_and_left_behind_is_armed_and_stays_in_sync() {
+        let file = Path::new("/home/user/notes/note.md");
+        let both = [(file, FileWatch::Keep), (file, FileWatch::Arm)];
+        let mut open = OpenFiles::default();
+        assert_eq!(
+            open.replace(both.into_iter()),
+            [(PathBuf::from("/home/user/notes"), FileWatch::Arm)]
+        );
+        assert!(open.same(both.into_iter()));
+        assert!(
+            !open.same([(file, FileWatch::Keep)].into_iter()),
+            "a file no longer open in the vault is sent as kept"
+        );
     }
 
     #[test]
@@ -2090,8 +2242,8 @@ mod tests {
         fs::write(&b, b"b").unwrap();
         let mut open = OpenFiles::default();
         assert_eq!(
-            open.replace([a.as_path(), b.as_path()].into_iter()),
-            std::slice::from_ref(&s.0),
+            open.replace(arm(&[a.as_path(), b.as_path()])),
+            [(s.0.clone(), FileWatch::Arm)],
             "two files in a folder name it once"
         );
         let mut d = Driven::new();
@@ -3110,6 +3262,37 @@ mod tests {
         assert_eq!((walker.queue.len(), walker.cut), (2, None));
         walker.add(root, vec![root.join("c"), root.join("d")], 2, Caps::VAULT);
         assert_eq!((walker.queue.len(), walker.cut), (2, Some(Cut::Folders)));
+    }
+
+    #[test]
+    fn a_note_written_through_a_temporary_file_is_no_rename() {
+        let s = Scratch::new("vault-temporary");
+        let note = s.0.join("a.md");
+        fs::write(&note, b"x").unwrap();
+        fs::write(s.0.join(".draft.md"), b"x").unwrap();
+        let mut d = Driven::new();
+        d.open(&s.0, &[]);
+        d.events();
+        // An atomic save: a hidden file beside the note, renamed over it.
+        crate::lane::disk::save_atomic(&note, b"saved").unwrap();
+        let saved = d.settled();
+        assert_eq!(saved.moves, []);
+        assert_eq!(saved.touched, std::slice::from_ref(&s.0));
+        assert_eq!(saved.listed, std::slice::from_ref(&s.0));
+        // A hidden file given a shown name is a rename all the same, a note or
+        // not: a tab open on it follows.
+        fs::rename(s.0.join(".draft.md"), s.0.join("draft.md")).unwrap();
+        assert_eq!(
+            d.settled().moves,
+            [moved(&s.0.join(".draft.md"), &s.0.join("draft.md"))]
+        );
+        fs::write(s.0.join(".todo.txt"), b"x").unwrap();
+        d.settled();
+        fs::rename(s.0.join(".todo.txt"), s.0.join("todo.txt")).unwrap();
+        assert_eq!(
+            d.settled().moves,
+            [moved(&s.0.join(".todo.txt"), &s.0.join("todo.txt"))]
+        );
     }
 
     #[test]

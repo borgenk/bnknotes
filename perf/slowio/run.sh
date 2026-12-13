@@ -19,11 +19,21 @@ small=$root/target/slowio/small
 config=$run/home/.config/bnknotes
 
 rm -rf target/slowio/run target/slowio/vault target/slowio/small
-mkdir -p "$run/xdg" "$run/shots" "$run/bin" "$config"
+mkdir -p "$run/xdg" "$run/shots" "$run/bin" "$run/slowcat" "$config"
 chmod 700 "$run/xdg"
 # The editor's link opener, which records what it was asked to open.
 printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "%s"\n' "$run/opened" > "$run/bin/xdg-open"
 chmod 755 "$run/bin/xdg-open"
+# The cat wl-copy serves a paste with: the first 4 bytes, then the rest a second
+# later, a clipboard owner that sends slowly.
+cat > "$run/slowcat/cat" <<'SLOWCAT'
+#!/bin/sh
+if [ $# -gt 0 ]; then exec < "$1"; fi
+dd bs=4 count=1 2>/dev/null
+sleep 1
+exec /usr/bin/cat
+SLOWCAT
+chmod 755 "$run/slowcat/cat"
 "$app" --slowio-vault "$vault"
 "$app" --slowio-vault "$small" --small
 printf 'vault %s\nvault %s\n' "$vault" "$small" > "$config/config"
@@ -170,9 +180,9 @@ down
 printf '\n[the photo](file://%s/photo.png)\n\nEnd.\n' "$vault" >> "$vault/Home.md"
 up "relaunch with the saved tabs"
 grim "$run/shots/11-saved-tabs.png"
-# Edit the tree, paste a picture and follow the file: link in Home, checking
-# each step on disk. The picture adds an attachments folder at the top of the
-# tree, which moves the rows below it down by one.
+# Edit the tree, paste a picture and slowly sent text, and follow the file: link
+# in Home, checking each step on disk. The picture adds an attachments folder at
+# the top of the tree, which moves the rows below it down by one.
 topic="$vault/Notes/Area 01/Topic 01"
 "$app" --slowio-drive \
 	move 640 400 click 640 600 quiet \
@@ -183,6 +193,8 @@ topic="$vault/Notes/Area 01/Topic 01"
 	mark "paste a picture" click 550 300 quiet ctrl v quiet \
 	sh "grim $run/shots/12-paste.png" \
 	sh "ls '$vault/attachments/Pasted image '*.png > /dev/null" \
+	sh "PATH='$run/slowcat:$PATH' wl-copy ' sent slowly' 2>/dev/null" \
+	mark "paste text from a slow sender" ctrl v type "x" quiet \
 	mark "tree: rename" rclick 150 185 quiet click 180 261 quiet \
 	type "B renamed" tap enter quiet \
 	sh "test -f '$topic/B renamed.md' && test ! -e '$topic/A new note.md'" \
@@ -190,6 +202,7 @@ topic="$vault/Notes/Area 01/Topic 01"
 	move 110 134 release 110 133 quiet \
 	sh "grim $run/shots/13-moved.png" \
 	sh "grep -q 'Pasted image' '$vault/Notes/Area 01/B renamed.md'" \
+	sh "grep -q ' sent slowlyx' '$vault/Notes/Area 01/B renamed.md'" \
 	mark "switch to the tab with the link" click 343 17 quiet \
 	mark "click a file: link" click 386 434 quiet \
 	sh "grep -qx 'file://$vault/photo.png' '$run/opened'"

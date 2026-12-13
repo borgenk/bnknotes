@@ -2,7 +2,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::app::clipboard::PasteMode;
+use crate::app::clipboard::{PasteMode, PasteTarget};
 use crate::app::{State, TabDrag, TabHover, TreeDrag, VaultDrag};
 use crate::confirm::Confirm;
 use crate::find;
@@ -13,6 +13,7 @@ use crate::palette::{Palette, PaletteLayout, Rows, Submit};
 use crate::pane::{
     CaretAnim, Columns, DeleteKey, DiskConflict, EditorPane, Focus, Hit, ImagePress, SPLITTER,
 };
+use crate::paste::Modifiers;
 use crate::platform::error::{Error, Result};
 use crate::platform::ffi;
 use crate::platform::freetype::{Fonts, Metrics};
@@ -247,11 +248,7 @@ impl State {
             }
             wl_keyboard::EV_MODIFIERS => {
                 self.last_serial = r.u32()?;
-                let depressed = r.u32()?;
-                let latched = r.u32()?;
-                let locked = r.u32()?;
-                let group = r.u32()?;
-                self.xkb.update_modifiers(depressed, latched, locked, group);
+                self.modifiers.in_turn(Modifiers::read(r)?, &self.xkb);
             }
             wl_keyboard::EV_REPEAT_INFO => {
                 let rate = r.u32()?;
@@ -283,7 +280,7 @@ impl State {
     /// Keyboard focus is gone, by leave or because the keyboard itself went away.
     fn keyboard_left(&mut self) {
         self.stop_repeat();
-        self.xkb.reset_held_state();
+        self.modifiers.left(&self.xkb);
         // Lost keyboard focus: hide the caret, stop blinking, and let the loop go
         // idle (no 500ms blink wake-ups while unfocused).
         self.caret.focus_out();
@@ -655,9 +652,7 @@ impl State {
                 } else {
                     PasteMode::Verbatim
                 };
-                if let Err(e) = self.paste(mode) {
-                    eprintln!("bnknotes: paste failed: {e}");
-                }
+                self.paste(mode);
                 false
             }
             KeyAction::Save => {
@@ -755,19 +750,8 @@ impl State {
                 return;
             }
             KeyAction::Paste | KeyAction::PastePlain => {
-                let pasted = match self.clipboard_text() {
-                    Ok(Some(pasted)) => pasted,
-                    Ok(None) => return,
-                    Err(e) => {
-                        eprintln!("bnknotes: paste failed: {e}");
-                        return;
-                    }
-                };
-                if let Some(palette) = &mut self.palette {
-                    palette.push_str(&pasted);
-                }
-                self.answer_palette_query();
-                self.dirty = true;
+                let epoch = self.palette_epoch;
+                self.begin_paste(PasteTarget::Palette { epoch });
                 return;
             }
             _ => {}
@@ -815,7 +799,7 @@ impl State {
     /// Re-answer the palette's query, for a palette whose rows are an answer rather
     /// than a list to rank. A ranked palette (the vaults) filters its own rows and has
     /// nothing to ask the app for.
-    fn answer_palette_query(&mut self) {
+    pub(super) fn answer_palette_query(&mut self) {
         if self.palette.as_ref().map(Palette::mode) == Some(Rows::AsGiven) {
             self.refresh_search();
         }
@@ -859,17 +843,11 @@ impl State {
                 self.editors[i].find.select_all();
                 None
             }
-            KeyAction::Paste | KeyAction::PastePlain => match self.clipboard_text() {
-                Ok(Some(pasted)) => {
-                    let ed = self.editors[i].active_doc_mut();
-                    ed.find.push_str(&pasted, &ed.text)
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    eprintln!("bnknotes: paste failed: {e}");
-                    None
-                }
-            },
+            KeyAction::Paste | KeyAction::PastePlain => {
+                let doc = self.editors[i].id;
+                self.begin_paste(PasteTarget::Find { doc });
+                return;
+            }
             KeyAction::Enter if ctrl => {
                 self.replace_all_matches();
                 return;
@@ -2407,6 +2385,14 @@ impl State {
             return Ok(());
         };
         let now = Instant::now();
+        // A key held down repeats into whatever the paste lands in only once it has
+        // landed; the repeats due meanwhile are skipped.
+        if self.pastes.is_receiving() {
+            if at <= now {
+                self.key_repeat.at = Some(now + interval);
+            }
+            return Ok(());
+        }
         let mut fired = 0;
         while at <= now && fired < REPEAT_CATCHUP_CAP {
             self.apply_action(keymap::action(&self.xkb, keycode))?;

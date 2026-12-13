@@ -1,6 +1,6 @@
-//! The window's way out once its close is taken. Note saves in flight are waited
-//! for with no time limit, then the last layout snapshot for LAYOUT_WAIT and the
-//! worker threads for WORKERS_WAIT.
+//! The window's way out once its close is taken. Note saves and pasted pictures
+//! in flight are waited for with no time limit, then the last layout snapshot for
+//! LAYOUT_WAIT and the worker threads for WORKERS_WAIT.
 
 use std::time::{Duration, Instant};
 
@@ -160,20 +160,20 @@ impl Quit {
         Confirm::new(subject, confirm::at_risk(groups))
     }
 
-    /// Take a pass of the wait: saving counts the notes with a save wanted or in
-    /// flight, layout_idle says the last layout snapshot is written, workers counts
-    /// the threads waited for, and open is the panel up.
+    /// Take a pass of the wait: saving and pasting count the notes and pasted
+    /// pictures still on their way, layout_idle says the last layout snapshot is
+    /// written, workers counts the threads waited for, and open is the panel up.
     pub fn step(
         &mut self,
         now: Instant,
-        saving: usize,
+        (saving, pasting): (usize, usize),
         layout_idle: bool,
         workers: usize,
         open: Option<&Subject>,
     ) -> Step {
         let asking = open.is_some_and(|subject| *subject != Subject::Saving);
         match *self {
-            Quit::Saving { .. } if saving == 0 && !asking => {
+            Quit::Saving { .. } if saving == 0 && pasting == 0 && !asking => {
                 *self = Quit::Layout {
                     until: now + LAYOUT_WAIT,
                 };
@@ -229,24 +229,29 @@ impl Quit {
     }
 
     /// What the window says while it waits, given the names of the notes still being
-    /// saved: one line, and after STALLED_AFTER a second naming them.
+    /// saved and how many pasted pictures are on their way: one line, and after
+    /// STALLED_AFTER a second naming the notes.
     pub fn notice<'a>(
         &self,
         names: impl Iterator<Item = &'a str>,
+        pasting: usize,
     ) -> Option<(String, Option<String>)> {
         let Quit::Saving { stalled, .. } = *self else {
             return None;
         };
         let names: Vec<&str> = names.collect();
-        let heading = match names.len() {
-            1 => "Saving 1 note".to_string(),
-            n => format!("Saving {n} notes"),
+        let heading = match (names.len(), pasting) {
+            (0, 1) => "Saving 1 pasted picture".to_string(),
+            (0, n) if n > 1 => format!("Saving {n} pasted pictures"),
+            (1, _) => "Saving 1 note".to_string(),
+            (n, _) => format!("Saving {n} notes"),
         };
-        let detail = stalled.then(|| {
-            format!(
+        let detail = stalled.then(|| match names.is_empty() {
+            true => "The storage is not answering.".to_string(),
+            false => format!(
                 "The storage is not answering. Still saving: {}",
                 names.join(", ")
-            )
+            ),
         });
         Some((heading, detail))
     }
@@ -298,7 +303,7 @@ mod tests {
         });
         assert_eq!(sent.len(), 1);
         assert_eq!(
-            quit.step(t0, desk.saving(&groups), true, 0, None),
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
             Step::Nothing
         );
 
@@ -330,11 +335,11 @@ mod tests {
         // wait for it: it asks only whether to stop waiting.
         let mut under_its_panel = quit;
         assert_eq!(
-            under_its_panel.step(t0, 0, true, 0, Some(&Subject::Saving)),
+            under_its_panel.step(t0, (0, 0), true, 0, Some(&Subject::Saving)),
             Step::SaveLayout
         );
         assert_eq!(
-            quit.step(t0, desk.saving(&groups), true, 0, None),
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
             Step::SaveLayout
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -372,15 +377,27 @@ mod tests {
         // No save is out now, but the wait holds while the panel asks.
         assert_eq!(desk.saving(&groups), 0);
         assert_eq!(
-            quit.step(t0, 0, true, 0, Some(asked.subject())),
+            quit.step(t0, (0, 0), true, 0, Some(asked.subject())),
             Step::Nothing
         );
         assert_eq!(
-            quit.step(t0 + STALLED_AFTER * 2, 0, true, 0, Some(asked.subject())),
+            quit.step(
+                t0 + STALLED_AFTER * 2,
+                (0, 0),
+                true,
+                0,
+                Some(asked.subject())
+            ),
             Step::Repaint
         );
         assert_eq!(
-            quit.step(t0 + STALLED_AFTER * 2, 0, true, 0, Some(asked.subject())),
+            quit.step(
+                t0 + STALLED_AFTER * 2,
+                (0, 0),
+                true,
+                0,
+                Some(asked.subject())
+            ),
             Step::Nothing
         );
         // Discard lets the note go, and the wait ends with nothing written.
@@ -389,7 +406,7 @@ mod tests {
             Next::Wait
         ));
         assert_eq!(
-            quit.step(t0, desk.saving(&groups), true, 0, None),
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
             Step::SaveLayout
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
@@ -435,23 +452,55 @@ mod tests {
     }
 
     #[test]
+    fn the_quit_waits_for_a_pasted_picture_and_says_so() {
+        let mut quit = Quit::Running;
+        let t0 = Instant::now();
+        quit.begin(t0);
+        // No note is saving, and one pasted picture is still being written.
+        assert_eq!(quit.step(t0, (0, 1), true, 0, None), Step::Nothing);
+        let (heading, detail) = quit.notice(std::iter::empty(), 1).unwrap();
+        assert_eq!(heading, "Saving 1 pasted picture");
+        assert_eq!(detail, None);
+        assert_eq!(
+            quit.notice(std::iter::empty(), 3).unwrap().0,
+            "Saving 3 pasted pictures"
+        );
+        // A note saving is what the notice counts, with or without a picture.
+        assert_eq!(
+            quit.notice(["Plans"].into_iter(), 1).unwrap().0,
+            "Saving 1 note"
+        );
+        assert_eq!(
+            quit.step(t0 + STALLED_AFTER, (0, 1), true, 0, None),
+            Step::Repaint
+        );
+        let (_, detail) = quit.notice(std::iter::empty(), 1).unwrap();
+        assert_eq!(detail.as_deref(), Some("The storage is not answering."));
+        // The picture lands and its note is saved: the wait moves on.
+        assert_eq!(
+            quit.step(t0 + STALLED_AFTER, (0, 0), true, 0, None),
+            Step::SaveLayout
+        );
+    }
+
+    #[test]
     fn the_saving_notice_names_the_notes_after_ten_seconds() {
         let t0 = Instant::now();
         let mut quit = Quit::Running;
         quit.begin(t0);
         let names = ["Plans", "Inbox"];
-        let (heading, detail) = quit.notice(names.into_iter()).unwrap();
+        let (heading, detail) = quit.notice(names.into_iter(), 0).unwrap();
         assert_eq!((heading.as_str(), detail), ("Saving 2 notes", None));
         assert_eq!(quit.deadline(), Some(t0 + STALLED_AFTER));
         assert_eq!(
-            quit.step(t0 + STALLED_AFTER / 2, 2, true, 0, None),
+            quit.step(t0 + STALLED_AFTER / 2, (2, 0), true, 0, None),
             Step::Nothing
         );
         assert_eq!(
-            quit.step(t0 + STALLED_AFTER, 2, true, 0, None),
+            quit.step(t0 + STALLED_AFTER, (2, 0), true, 0, None),
             Step::Repaint
         );
-        let (_, detail) = quit.notice(names.into_iter()).unwrap();
+        let (_, detail) = quit.notice(names.into_iter(), 0).unwrap();
         assert_eq!(
             detail.as_deref(),
             Some("The storage is not answering. Still saving: Plans, Inbox")
@@ -459,7 +508,7 @@ mod tests {
         assert_eq!(quit.deadline(), None, "nothing more to wake for");
         // No time limit ends the wait while a save is out.
         let much_later = t0 + Duration::from_secs(3600);
-        assert_eq!(quit.step(much_later, 2, true, 0, None), Step::Nothing);
+        assert_eq!(quit.step(much_later, (2, 0), true, 0, None), Step::Nothing);
         assert!(matches!(quit, Quit::Saving { .. }));
     }
 
@@ -470,7 +519,7 @@ mod tests {
         quit.begin(t0);
         let mut sessions = SessionDesk::default();
         assert_eq!(
-            quit.step(t0, 0, sessions.is_idle(), 0, None),
+            quit.step(t0, (0, 0), sessions.is_idle(), 0, None),
             Step::SaveLayout
         );
         sessions.want(Session::default());
@@ -480,21 +529,24 @@ mod tests {
         // The state lane holds it and never answers: the quit waits, then goes.
         let half = t0 + LAYOUT_WAIT / 2;
         assert_eq!(
-            quit.step(half, 0, sessions.is_idle(), 0, None),
+            quit.step(half, (0, 0), sessions.is_idle(), 0, None),
             Step::Nothing
         );
         assert_eq!(quit.deadline(), Some(t0 + LAYOUT_WAIT));
         assert_eq!(
-            quit.step(t0 + LAYOUT_WAIT, 0, sessions.is_idle(), 0, None),
+            quit.step(t0 + LAYOUT_WAIT, (0, 0), sessions.is_idle(), 0, None),
             Step::Exit
         );
         assert_eq!(quit, Quit::Done);
         // A snapshot that is written ends the wait at once.
         let mut quit = Quit::Running;
         quit.begin(t0);
-        quit.step(t0, 0, true, 0, None);
+        quit.step(t0, (0, 0), true, 0, None);
         sessions.saved(seq);
-        assert_eq!(quit.step(t0, 0, sessions.is_idle(), 0, None), Step::Exit);
+        assert_eq!(
+            quit.step(t0, (0, 0), sessions.is_idle(), 0, None),
+            Step::Exit
+        );
     }
 
     #[test]
@@ -502,29 +554,32 @@ mod tests {
         let t0 = Instant::now();
         let mut quit = Quit::Running;
         quit.begin(t0);
-        assert_eq!(quit.step(t0, 0, true, 1, None), Step::SaveLayout);
+        assert_eq!(quit.step(t0, (0, 0), true, 1, None), Step::SaveLayout);
         // The layout is written and a transfer is still running.
-        assert_eq!(quit.step(t0, 0, true, 1, None), Step::Nothing);
+        assert_eq!(quit.step(t0, (0, 0), true, 1, None), Step::Nothing);
         assert_eq!(quit.deadline(), Some(t0 + WORKERS_WAIT));
         let half = t0 + WORKERS_WAIT / 2;
-        assert_eq!(quit.step(half, 0, true, 1, None), Step::Nothing);
-        assert_eq!(quit.step(t0 + WORKERS_WAIT, 0, true, 1, None), Step::Exit);
+        assert_eq!(quit.step(half, (0, 0), true, 1, None), Step::Nothing);
+        assert_eq!(
+            quit.step(t0 + WORKERS_WAIT, (0, 0), true, 1, None),
+            Step::Exit
+        );
         // A worker that ends lets the quit go at once.
         let mut quit = Quit::Running;
         quit.begin(t0);
-        quit.step(t0, 0, true, 1, None);
-        quit.step(t0, 0, true, 1, None);
-        assert_eq!(quit.step(half, 0, true, 0, None), Step::Exit);
+        quit.step(t0, (0, 0), true, 1, None);
+        quit.step(t0, (0, 0), true, 1, None);
+        assert_eq!(quit.step(half, (0, 0), true, 0, None), Step::Exit);
         // With none, the layout's end is the quit's.
         let mut quit = Quit::Running;
         quit.begin(t0);
-        quit.step(t0, 0, true, 0, None);
-        assert_eq!(quit.step(t0, 0, true, 0, None), Step::Exit);
+        quit.step(t0, (0, 0), true, 0, None);
+        assert_eq!(quit.step(t0, (0, 0), true, 0, None), Step::Exit);
         // A second close while the workers run quits without asking.
         let mut quit = Quit::Running;
         quit.begin(t0);
-        quit.step(t0, 0, true, 1, None);
-        quit.step(t0, 0, true, 1, None);
+        quit.step(t0, (0, 0), true, 1, None);
+        quit.step(t0, (0, 0), true, 1, None);
         assert!(matches!(
             quit.close(t0, &mut [], std::iter::empty()),
             Next::Exit
@@ -539,13 +594,16 @@ mod tests {
         quit.begin(t0);
         quit.exit(t0);
         assert_eq!(quit.deadline(), Some(t0 + WORKERS_WAIT));
-        assert_eq!(quit.step(t0, 2, false, 1, None), Step::Nothing);
-        assert_eq!(quit.step(t0 + WORKERS_WAIT, 2, false, 1, None), Step::Exit);
+        assert_eq!(quit.step(t0, (2, 0), false, 1, None), Step::Nothing);
+        assert_eq!(
+            quit.step(t0 + WORKERS_WAIT, (2, 0), false, 1, None),
+            Step::Exit
+        );
         // With no worker running, the next pass leaves.
         let mut quit = Quit::Running;
         quit.begin(t0);
         quit.exit(t0);
-        assert_eq!(quit.step(t0, 2, false, 0, None), Step::Exit);
+        assert_eq!(quit.step(t0, (2, 0), false, 0, None), Step::Exit);
         // A second close during the wait keeps its deadline.
         let mut quit = Quit::Running;
         quit.begin(t0);

@@ -76,6 +76,8 @@ pub(crate) enum SaveOutcome {
 
 /// A pasted picture to file in a vault.
 pub(crate) struct PictureJob {
+    /// The paste's number, which the answer carries back.
+    pub op: u32,
     /// The document whose caret the embed goes at once the file is written.
     pub doc: DocId,
     /// The text version and the selection the paste was made over, if any. The
@@ -169,6 +171,7 @@ pub(crate) enum Answer {
     /// The name a pasted picture was filed under and the file written, for the
     /// embed in doc over the selection the paste replaces.
     PictureWritten {
+        op: u32,
         doc: DocId,
         replaces: Option<(u64, (usize, usize))>,
         image: Image,
@@ -261,12 +264,14 @@ pub(crate) fn serve(request: Request) -> Answer {
         Request::WritePicture(job) => {
             let result = write_picture(&job);
             let PictureJob {
+                op,
                 doc,
                 replaces,
                 image,
                 ..
             } = *job;
             Answer::PictureWritten {
+                op,
                 doc,
                 replaces,
                 image,
@@ -594,21 +599,22 @@ impl FileDesk {
 
     /// When due, look for a call that holds the lane for a vault the window has
     /// left; look moves the lane to a new thread when one has. Repeats while the
-    /// thread has requests left.
+    /// thread has requests left. Returns whether the lane moved.
     pub fn check_held(
         &mut self,
         now: Instant,
         groups: &mut [PaneGroup],
         look: &mut dyn FnMut(u64) -> Look,
-    ) {
+    ) -> bool {
         if !self.held_check.is_some_and(|at| now >= at) {
-            return;
+            return false;
         }
         let found = look(self.vault);
         self.held_check = (found != Look::Idle).then_some(now + HELD_AFTER);
         if found == Look::Replaced {
             self.replaced(groups);
         }
+        found == Look::Replaced
     }
 
     /// The lane moved to a new thread. What was in flight stays with the old
@@ -1278,6 +1284,7 @@ mod tests {
         )
         .unwrap();
         let job = PictureJob {
+            op: 0,
             doc: DocId::from_raw(1),
             replaces: None,
             vault: vault.clone(),
@@ -2208,10 +2215,10 @@ mod tests {
         desk.leave(old_b, 1);
         assert_eq!(desk.switched(t0), None);
         assert!(desk.entry_pending());
-        desk.check_held(t0, &mut groups, &mut |_| Look::Replaced);
+        assert!(!desk.check_held(t0, &mut groups, &mut |_| Look::Replaced));
         // The lane moves to a new thread, and the tree takes its next edit, which
         // goes out there.
-        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| Look::Replaced);
+        assert!(desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| { Look::Replaced }));
         assert!(!desk.entry_pending());
         let made = EntryOp::NewNote(new_vault.join("b.md"));
         let making = desk.start_entry(made.clone()).unwrap();

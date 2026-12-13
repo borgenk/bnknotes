@@ -3,7 +3,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::Instant;
 
 use crate::app::State;
 use crate::file;
@@ -11,13 +11,20 @@ use crate::lane::file::{PictureJob, Request};
 use crate::lane::image::{Copying, Paste};
 use crate::markdown;
 use crate::pane::{DocId, PaneGroup};
+use crate::paste::{self, Hold, Limits, Modifiers};
 use crate::platform::error::{Error, Result};
 use crate::platform::ffi;
+use crate::platform::freetype::Fonts;
+use crate::platform::geom::Rect;
 use crate::platform::protocol::{
-    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard,
+    xdg_toplevel,
 };
-use crate::platform::wire::{Arg, Reader};
+use crate::platform::wire::{Arg, Message, Reader};
+use crate::quit::Quit;
 use crate::render::image;
+use crate::text::TextBuffer;
+use crate::tree::EntryEdit;
 
 /// How pasted text meets the line it lands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,17 +45,60 @@ pub(super) const CLIPBOARD_MIMES: &[&str] = &["text/plain;charset=utf-8", "text/
 /// PNG first, the lossless form a screenshot tool and a browser both offer.
 pub(super) const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg"];
 
-/// Largest clipboard payload a paste will take. Another app decides what it puts on
-/// the clipboard and how big it is, so the read is bounded; this is the same ceiling
-/// the editor opens a file at, since a paste lands in the same rope (and, for an
-/// image, the same vault) that a file would.
-const MAX_PASTE_BYTES: usize = 64 * 1024 * 1024;
+/// What a paste lands in, named so it can be found again when the bytes arrive.
+pub(super) enum PasteTarget {
+    /// A note's text, where the paste was made.
+    Text {
+        doc: DocId,
+        mode: PasteMode,
+        at: Spot,
+    },
+    /// A picture filed in the vault and embedded in its note.
+    Picture(Paste),
+    /// A vault chip's picture.
+    Icon { vault: PathBuf },
+    /// The tree's name field, while it makes this edit.
+    NameField(EntryEdit),
+    /// The palette's query, while the palette open at the paste is.
+    Palette { epoch: u64 },
+    /// A note's find bar.
+    Find { doc: DocId },
+}
 
-/// How long a paste waits for the clipboard owner to send more, and for the whole
-/// payload. The read runs on the event loop, so an owner that accepts and never
-/// writes would otherwise freeze the editor.
-const PASTE_IDLE: Duration = Duration::from_secs(3);
-const PASTE_TOTAL: Duration = Duration::from_secs(30);
+impl PasteTarget {
+    fn wants_image(&self) -> bool {
+        matches!(self, Self::Picture(_) | Self::Icon { .. })
+    }
+}
+
+/// Where in a note a text paste was made: the caret and the selection's fixed end,
+/// at the note's text version then.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Spot {
+    version: u64,
+    anchor: usize,
+    cursor: usize,
+}
+
+impl Spot {
+    fn of(text: &TextBuffer) -> Self {
+        Self {
+            version: text.version(),
+            anchor: text.selection_anchor(),
+            cursor: text.cursor(),
+        }
+    }
+
+    /// Put the caret and selection back where the paste was made, when the note is
+    /// unedited since: a click or a selection made while the paste arrived does
+    /// not move it. After an edit the offsets are stale, and the caret stays.
+    fn restore(self, text: &mut TextBuffer) {
+        if text.version() == self.version {
+            text.set_cursor(self.anchor, false);
+            text.set_cursor(self.cursor, true);
+        }
+    }
+}
 
 /// Transfers of our selection allowed in flight at once. Each is a thread blocked
 /// on a target's pipe, so a target that never reads holds one until it closes.
@@ -95,16 +145,22 @@ impl ClipboardState {
     pub(super) fn serving(&self) -> usize {
         self.serving.load(Ordering::Acquire)
     }
+
+    /// Our own selection's bytes, when it is an image or text as image asks.
+    fn own_copy(&self, image: bool) -> Option<&[u8]> {
+        let has = |m: &&str| match image {
+            true => IMAGE_MIMES.contains(m),
+            false => is_text_mime(m),
+        };
+        (self.source != 0 && self.mimes.iter().any(has)).then_some(&self.data[..])
+    }
 }
 
 impl State {
-    /// Ask the selection's offer for mime and read what its source sends, to the
-    /// end. The read waits on the source, so the request has to have gone first.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the paste pipe joins the frame thread's poll set"
-    )]
-    fn receive_offer(&mut self, mime: &str) -> Result<Vec<u8>> {
+    /// Ask the selection's offer for mime, returning the pipe its source sends
+    /// through. The request has to have reached the compositor before anything can
+    /// arrive, so it is flushed, waiting on the socket for room if it has to.
+    fn receive_offer(&mut self, mime: &str) -> Result<paste::Receive> {
         let (read_end, write_end) = ffi::pipe()?;
         self.conn.request_with_fd(
             self.clipboard.selection_offer,
@@ -113,17 +169,12 @@ impl State {
             write_end.as_raw_fd(),
         )?;
         drop(write_end);
-        if !self.conn.flush_within(PASTE_IDLE)? {
+        if !self.conn.flush_within(Limits::CLIPBOARD.idle)? {
             return Err(Error::msg(
                 "the compositor is not reading, so the paste could not be asked for",
             ));
         }
-        ffi::read_to_end(
-            read_end.as_raw_fd(),
-            MAX_PASTE_BYTES,
-            PASTE_IDLE,
-            PASTE_TOTAL,
-        )
+        paste::Receive::new(read_end, Limits::CLIPBOARD, Instant::now())
     }
 
     /// Create the data device that drives the clipboard, once both the seat and
@@ -350,8 +401,8 @@ impl State {
         self.clipboard.mimes = mimes;
     }
 
-    /// Insert the clipboard at the cursor: its text, fitted to the line or exactly
-    /// as copied by the paste mode, or an image filed into the vault and embedded.
+    /// Paste the clipboard at the caret: its text, fitted to the line or exactly as
+    /// copied by the paste mode, or an image filed into the vault and embedded.
     ///
     /// Which one is not simply "an image if there is one". A source offers every
     /// flavor it can produce, so the flavors together say what was copied better
@@ -360,19 +411,19 @@ impl State {
     /// image alongside only markup means the image was copied and the markup is a tag
     /// pointing at it (a browser's "Copy Image"). So plain text wins over an image,
     /// and an image wins over rich text alone.
-    pub(super) fn paste(&mut self, mode: PasteMode) -> Result<()> {
+    pub(super) fn paste(&mut self, mode: PasteMode) {
         if self.clipboard_offers_image() && !self.clipboard_offers_plain_text() {
             // A paste that cannot be filed says so and stops, rather than quietly
             // pasting an <img> tag's markup instead of the picture it names.
-            if let Err(e) = self.paste_image() {
-                eprintln!("bnknotes: could not paste the image: {e}");
+            match self.picture_paste() {
+                Ok(paste) => self.begin_paste(PasteTarget::Picture(paste)),
+                Err(e) => eprintln!("bnknotes: could not paste the image: {e}"),
             }
-            return Ok(());
+            return;
         }
-        if let Some(text) = self.clipboard_text()? {
-            self.insert_clipboard(&text, mode);
-        }
-        Ok(())
+        let d = &self.editors[self.active_editor()];
+        let (doc, at) = (d.id, Spot::of(&d.text));
+        self.begin_paste(PasteTarget::Text { doc, mode, at });
     }
 
     /// Whether the clipboard holds an image this can decode.
@@ -395,16 +446,169 @@ impl State {
             .is_some_and(is_plain_text_mime)
     }
 
-    /// Send a pasted image to be decoded on the image lane before it is filed in
-    /// the vault's attachment folder, so a picture the editor cannot draw, or one
-    /// past the dimension limits, is never written.
-    fn paste_image(&mut self) -> Result<()> {
-        let Some(bytes) = self.clipboard_image()? else {
+    /// Paste the clipboard into target. The editor's own selection is answered from
+    /// its own copy; another program's is received from the poll loop and lands
+    /// when the last byte arrives. One paste is received at a time.
+    pub(super) fn begin_paste(&mut self, target: PasteTarget) {
+        if self.pastes.is_receiving() {
+            eprintln!("bnknotes: a paste is still arriving, so this one is not made");
+            return;
+        }
+        let image = target.wants_image();
+        if self.clipboard.source != 0 {
+            if let Some(bytes) = self.clipboard.own_copy(image).map(<[u8]>::to_vec) {
+                self.land_paste(target, Ok(bytes));
+            }
+            return;
+        }
+        let mime = match image {
+            true => &self.clipboard.selection_image_mime,
+            false => &self.clipboard.selection_text_mime,
+        };
+        let (Some(mime), true) = (mime.clone(), self.clipboard.selection_offer != 0) else {
+            return;
+        };
+        match self.receive_offer(&mime) {
+            Ok(receive) => {
+                if self.pastes.begin(receive, target).is_err() {
+                    eprintln!("bnknotes: a paste is still arriving, so this one is not made");
+                }
+            }
+            Err(e) => eprintln!("bnknotes: paste failed: {e}"),
+        }
+    }
+
+    /// Read what the paste's sender has sent. A paste that is whole lands, one given
+    /// up says why, and either way the keys typed behind it are applied after.
+    pub(super) fn pump_paste(&mut self, now: Instant) -> Result<()> {
+        let Some((target, result)) = self.pastes.read(now) else {
             return Ok(());
         };
-        if image::extension(&bytes).is_none() {
-            return Err(Error::msg("the clipboard's image is not a PNG or a JPEG"));
+        self.land_paste(target, result);
+        self.replay_held()
+    }
+
+    /// Take a keyboard event, held while a paste is received so keys typed after
+    /// the paste land after it. A keymap carries a descriptor and is taken at once.
+    /// A change of modifiers is applied at once and also held.
+    pub(super) fn take_keyboard(&mut self, event: Message) -> Result<()> {
+        if event.opcode == wl_keyboard::EV_KEYMAP {
+            return self.on_keyboard(event.opcode, &mut Reader::new(event.body()));
         }
+        if event.opcode == wl_keyboard::EV_MODIFIERS && self.pastes.is_receiving() {
+            let mut r = Reader::new(event.body());
+            self.last_serial = r.u32()?;
+            self.modifiers.ahead(Modifiers::read(&mut r)?, &self.xkb);
+        }
+        self.take_in_order(event)
+    }
+
+    /// Take an event that keeps its place behind a paste being received: a keyboard
+    /// event, or the window's close, which would otherwise save and quit before the
+    /// paste and the keys typed behind it land.
+    pub(super) fn take_in_order(&mut self, event: Message) -> Result<()> {
+        match self.pastes.hold(event) {
+            Hold::Held => Ok(()),
+            Hold::Now(event) => self.apply_in_order(&event),
+            Hold::Full(event) => {
+                eprintln!("bnknotes: paste given up: too many keys pressed while it arrived");
+                self.replay_held()?;
+                self.take_in_order(event)
+            }
+        }
+    }
+
+    fn apply_in_order(&mut self, event: &Message) -> Result<()> {
+        if self.keyboard != 0 && event.object == self.keyboard {
+            return self.on_keyboard(event.opcode, &mut Reader::new(event.body()));
+        }
+        if event.object == self.toplevel && event.opcode == xdg_toplevel::EV_CLOSE {
+            self.request_quit();
+        }
+        Ok(())
+    }
+
+    /// Apply the events held behind a paste, in order, until none are left or one
+    /// of them begins another paste.
+    fn replay_held(&mut self) -> Result<()> {
+        while let Some(event) = self.pastes.next_held(&mut self.modifiers, &self.xkb) {
+            self.apply_in_order(&event)?;
+        }
+        Ok(())
+    }
+
+    /// Land a paste's bytes in its target, if the target is still there.
+    fn land_paste(&mut self, target: PasteTarget, result: std::result::Result<Vec<u8>, String>) {
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                eprintln!("bnknotes: paste failed: {why}");
+                return;
+            }
+        };
+        // Text that is not UTF-8 pastes lossily, as our own selection does.
+        let text = |bytes: Vec<u8>| {
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        };
+        match target {
+            PasteTarget::Text { doc, mode, at } => self.land_text(doc, mode, at, &text(bytes)),
+            PasteTarget::Picture(paste) => {
+                if let Err(e) = self.land_picture(paste, bytes) {
+                    eprintln!("bnknotes: could not paste the image: {e}");
+                }
+            }
+            PasteTarget::Icon { vault } => self.set_icon(&vault, bytes),
+            PasteTarget::NameField(edit) => {
+                let Some(naming) = self
+                    .tree
+                    .naming
+                    .as_mut()
+                    .filter(|n| n.edit == edit && n.sent.is_none())
+                else {
+                    eprintln!("bnknotes: the name field closed before the paste arrived");
+                    return;
+                };
+                if naming.field.insert(&text(bytes)) {
+                    naming.error = None;
+                    self.dirty = true;
+                }
+            }
+            PasteTarget::Palette { epoch } => {
+                let Some(palette) = self
+                    .palette
+                    .as_mut()
+                    .filter(|_| epoch == self.palette_epoch)
+                else {
+                    eprintln!("bnknotes: the palette closed before the paste arrived");
+                    return;
+                };
+                palette.push_str(&text(bytes));
+                self.answer_palette_query();
+                self.dirty = true;
+            }
+            PasteTarget::Find { doc } => {
+                let Some(d) = self
+                    .editors
+                    .iter_mut()
+                    .find_map(|g| g.doc_by_id_mut(doc))
+                    .filter(|d| d.find.is_open())
+                else {
+                    eprintln!("bnknotes: the find bar closed before the paste arrived");
+                    return;
+                };
+                let target = d.find.push_str(&text(bytes), &d.text);
+                if self.editors[self.active_editor()].id == doc {
+                    self.land_on_match(target);
+                } else {
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// The picture paste the clipboard's image would make, into the focused note.
+    fn picture_paste(&self) -> Result<Paste> {
         let vault = self
             .tree
             .root()
@@ -418,12 +622,28 @@ impl State {
             .text
             .selection()
             .map(|range| (doc.text.version(), range));
-        let paste = Paste {
+        Ok(Paste {
             doc: doc.id,
             replaces,
             vault,
             stamp: timestamp()?,
-        };
+        })
+    }
+
+    /// Send a pasted image to be decoded on the image lane before it is filed in
+    /// the vault's attachment folder, so a picture the editor cannot draw, or one
+    /// past the dimension limits, is never written.
+    fn land_picture(&mut self, paste: Paste, bytes: Vec<u8>) -> Result<()> {
+        if image::extension(&bytes).is_none() {
+            return Err(Error::msg("the clipboard's image is not a PNG or a JPEG"));
+        }
+        if !self
+            .editors
+            .iter()
+            .any(|g| g.docs().any(|d| d.id == paste.doc))
+        {
+            return Err(Error::msg("its note was closed before it arrived"));
+        }
         let lanes = &self.lanes;
         self.pictures
             .paste(
@@ -445,20 +665,22 @@ impl State {
         let Some(paste) = self.pictures.pasted(op) else {
             return;
         };
-        if let Err(e) = self.write_picture(paste, result) {
-            self.pictures.paste_done();
+        if let Err(e) = self.write_picture(op, paste, result) {
+            self.pictures.paste_done(op);
             eprintln!("bnknotes: could not paste the image: {e}");
         }
     }
 
     fn write_picture(
         &mut self,
+        op: u32,
         paste: Paste,
         result: std::result::Result<(image::Image, Vec<u8>), String>,
     ) -> std::result::Result<(), String> {
         let (image, bytes) = result?;
         let ext = image::extension(&bytes).ok_or("the image is not a PNG or a JPEG")?;
         let job = PictureJob {
+            op,
             doc: paste.doc,
             replaces: paste.replaces,
             vault: paste.vault,
@@ -485,12 +707,13 @@ impl State {
     /// embed, and the file stays in the vault.
     pub(super) fn picture_written(
         &mut self,
+        op: u32,
         doc: DocId,
         replaces: Option<(u64, (usize, usize))>,
         image: image::Image,
         result: std::result::Result<(String, PathBuf), String>,
     ) {
-        self.pictures.paste_done();
+        self.pictures.paste_done(op);
         let (name, path) = match result {
             Ok(written) => written,
             Err(e) => {
@@ -498,7 +721,8 @@ impl State {
                 return;
             }
         };
-        if !embed_picture(&mut self.editors, doc, &name, replaces, (image, path)) {
+        let written = (image, path);
+        if !embed_picture(&mut self.editors, doc, &name, replaces, written, &self.quit) {
             eprintln!("bnknotes: the pasted image is saved as {name}, but its note is closed");
             return;
         }
@@ -507,54 +731,6 @@ impl State {
         } else {
             self.dirty = true;
         }
-    }
-
-    /// The clipboard's image bytes, if it holds an image. Mirrors
-    /// [`Self::clipboard_text`], including why our own selection is answered from our
-    /// own copy rather than through the compositor: receiving would block on a pipe
-    /// only we can fill.
-    pub(super) fn clipboard_image(&mut self) -> Result<Option<Vec<u8>>> {
-        if self.clipboard.source != 0 {
-            if self.clipboard.mimes.iter().any(|m| IMAGE_MIMES.contains(m)) {
-                return Ok(Some(self.clipboard.data.to_vec()));
-            }
-            return Ok(None);
-        }
-        let (Some(mime), true) = (
-            self.clipboard.selection_image_mime.clone(),
-            self.clipboard.selection_offer != 0,
-        ) else {
-            return Ok(None);
-        };
-        Ok(Some(self.receive_offer(&mime)?))
-    }
-
-    /// The clipboard's text, if it holds any. If we own the clipboard, our own
-    /// data is returned directly: going through the compositor would deadlock,
-    /// blocking on the pipe while also needing to service our own source's
-    /// send event. Otherwise the data is received through a pipe (hand the
-    /// write end to the compositor, close our copy, read the read end to EOF).
-    /// A copied image has no text representation and yields `None`.
-    pub(super) fn clipboard_text(&mut self) -> Result<Option<String>> {
-        if self.clipboard.source != 0 {
-            if self.clipboard.mimes.iter().any(|m| is_text_mime(m)) {
-                return Ok(Some(
-                    String::from_utf8_lossy(&self.clipboard.data).into_owned(),
-                ));
-            }
-            return Ok(None);
-        }
-        let (Some(mime), true) = (
-            self.clipboard.selection_text_mime.clone(),
-            self.clipboard.selection_offer != 0,
-        ) else {
-            return Ok(None);
-        };
-        let bytes = self.receive_offer(&mime)?;
-        // Text that is not UTF-8 pastes lossily, as our own selection does.
-        Ok(Some(String::from_utf8(bytes).unwrap_or_else(|e| {
-            String::from_utf8_lossy(e.as_bytes()).into_owned()
-        })))
     }
 
     /// Destroy our data source, if there is one. A send already on its way for it
@@ -577,24 +753,54 @@ impl State {
         );
     }
 
-    fn insert_clipboard(&mut self, text: &str, mode: PasteMode) {
-        if text.is_empty() {
+    /// Land pasted text in note doc, in whichever pane holds it.
+    fn land_text(&mut self, doc: DocId, mode: PasteMode, at: Spot, text: &str) {
+        let rects = [self.editor_rect(0), self.editor_rect(1)];
+        let fonts = &self.fonts;
+        if !paste_text_into(&mut self.editors, (&rects, fonts), doc, (mode, at), text) {
+            eprintln!("bnknotes: the paste's note is closed or still loading");
             return;
-        }
-        // Pasted text can carry CRLF or lone CR (from another app or platform);
-        // the buffer only ever holds '\n' (file load normalizes the same way), so
-        // normalize here too rather than let a stray '\r' into the rope.
-        let text = file::normalize_newlines(text);
-        let i = self.active_editor();
-        let rect = self.editor_rect(i);
-        match mode {
-            PasteMode::Fit => self.editors[i].paste_text(&self.fonts, rect, &text),
-            PasteMode::Verbatim => self.editors[i].insert_text(&self.fonts, rect, &text),
         }
         // A paste is an edit like any other: the same settling every keystroke gets,
         // so the title's modified marker is not left reading clean over pasted text.
-        self.after_edit();
+        if self.editors[self.active_editor()].id == doc {
+            self.after_edit();
+        } else {
+            self.dirty = true;
+        }
     }
+}
+
+/// Paste text into note doc where the paste was made, fitted to its line or
+/// exactly as copied by mode. rects are the groups' editor columns, in order.
+/// False when the note is closed or not loaded.
+fn paste_text_into(
+    groups: &mut [PaneGroup],
+    (rects, fonts): (&[Rect], &Fonts),
+    doc: DocId,
+    (mode, at): (PasteMode, Spot),
+    text: &str,
+) -> bool {
+    let Some((d, rect)) = groups
+        .iter_mut()
+        .zip(rects)
+        .find_map(|(g, rect)| g.doc_by_id_mut(doc).map(|d| (d, *rect)))
+        .filter(|(d, _)| d.is_ready())
+    else {
+        return false;
+    };
+    if text.is_empty() {
+        return true;
+    }
+    at.restore(&mut d.text);
+    // Pasted text can carry CRLF or lone CR (from another program or platform); the
+    // buffer only ever holds '\n', as a file load makes it.
+    let text = file::normalize_newlines(text);
+    match mode {
+        PasteMode::Fit => d.paste_text(fonts, rect, &text),
+        PasteMode::Verbatim => d.insert_text(fonts, rect, &text),
+    }
+    true
 }
 
 /// Whether a clipboard MIME type carries text we can paste.
@@ -636,6 +842,7 @@ fn embed_picture(
     name: &str,
     replaces: Option<(u64, (usize, usize))>,
     (image, path): (image::Image, PathBuf),
+    quit: &Quit,
 ) -> bool {
     let Some(d) = groups
         .iter_mut()
@@ -646,6 +853,11 @@ fn embed_picture(
     };
     d.insert_embed(name, replaces);
     d.images.insert_file(name.to_string(), image, path);
+    // No autosave runs while the window waits to quit, so the note is asked for
+    // its save here and the wait covers the embed.
+    if !quit.is_running() {
+        d.want_save();
+    }
     true
 }
 
@@ -707,6 +919,8 @@ impl Drop for ServeSlot {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::app::clipboard::*;
     use crate::render::image::{Lookup, Waiting};
 
@@ -738,7 +952,14 @@ mod tests {
         // Its note open, the embed goes at that note's caret, whichever pane has focus,
         // and draws the decoded picture with no read of the file.
         let name = "Pasted image 1.png";
-        assert!(embed_picture(&mut groups, doc, name, None, written(name)));
+        assert!(embed_picture(
+            &mut groups,
+            doc,
+            name,
+            None,
+            written(name),
+            &Quit::Running
+        ));
         assert_eq!(groups[0].text.text(), "![[Pasted image 1.png]]\ntext");
         let store = &mut groups[0].images;
         assert_eq!(store.ensure(name, Waiting::Placeholder), Lookup::Ready);
@@ -747,8 +968,68 @@ mod tests {
         // Its note closed, nothing is inserted anywhere.
         groups[0].close(0);
         let name = "Pasted image 2.png";
-        assert!(!embed_picture(&mut groups, doc, name, None, written(name)));
+        assert!(!embed_picture(
+            &mut groups,
+            doc,
+            name,
+            None,
+            written(name),
+            &Quit::Running
+        ));
         assert_eq!(groups[1].text.text(), "other\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_embed_landing_while_the_window_waits_to_quit_is_saved_before_it_goes() {
+        use crate::lane::file::FileDesk;
+        use crate::quit::Step;
+        let dir = std::env::temp_dir().join(format!("bnknotes-embed-quit-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "text").unwrap();
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        groups[0].open_loaded(&note);
+        let doc = groups[0].id;
+        let mut desk = FileDesk::default();
+        // The window was closed with the picture still on its way: no note is at
+        // risk, so the wait begins, and it holds for the picture.
+        let mut quit = Quit::Running;
+        let t0 = Instant::now();
+        assert!(matches!(
+            quit.close(t0, &mut groups, desk.departing()),
+            crate::quit::Next::Wait
+        ));
+        assert_eq!(
+            quit.step(t0, (desk.saving(&groups), 1), true, 0, None),
+            Step::Nothing
+        );
+        // The picture is written and its embed lands: the note has a save to wait
+        // for, and the file on disk has the embed when the wait moves on.
+        let name = "Pasted image 1.png";
+        assert!(embed_picture(
+            &mut groups,
+            doc,
+            name,
+            None,
+            written(name),
+            &quit
+        ));
+        assert_eq!(desk.saving(&groups), 1);
+        assert_eq!(
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
+            Step::Nothing
+        );
+        desk.serve_inline(&mut groups, 0);
+        assert_eq!(
+            quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
+            Step::SaveLayout
+        );
+        assert_eq!(
+            std::fs::read_to_string(&note).unwrap(),
+            "![[Pasted image 1.png]]\ntext"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -779,7 +1060,8 @@ mod tests {
             doc,
             "a.png",
             replaces,
-            written("a.png")
+            written("a.png"),
+            &Quit::Running
         ));
         assert_eq!(groups[0].text.text(), "one \n![[a.png]]\n\nthree");
         // No selection at the paste, and one made while the file was written: the
@@ -792,7 +1074,8 @@ mod tests {
             doc,
             "b.png",
             None,
-            written("b.png")
+            written("b.png"),
+            &Quit::Running
         ));
         assert_eq!(groups[0].text.text(), "one two\n![[b.png]]\n\nthree");
         // The same range selected again after an edit is not the paste's.
@@ -807,7 +1090,8 @@ mod tests {
             doc,
             "c.png",
             replaces,
-            written("c.png")
+            written("c.png"),
+            &Quit::Running
         ));
         assert_eq!(groups[0].text.text(), "one two\n![[c.png]]\n\nthree!");
         // A selection that ends at a line's start leaves the embed a line of its own.
@@ -819,10 +1103,112 @@ mod tests {
             doc,
             "d.png",
             replaces,
-            written("d.png")
+            written("d.png"),
+            &Quit::Running
         ));
         assert_eq!(groups[0].text.text(), "abc \n![[d.png]]\nghi");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_paste_whose_document_closed_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("bnknotes-paste-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (pasted, other) = (dir.join("pasted.md"), dir.join("other.md"));
+        std::fs::write(&pasted, "> quote").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        groups[0].open_loaded(&pasted);
+        groups[1].open_loaded(&other);
+        groups[0].text.set_cursor(7, false);
+        let fonts = Fonts::new(&markdown::all_sizes(crate::theme::FONT_SIZE)).expect("a font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        let doc = groups[0].id;
+        let rects = [rect; 2];
+        let paste = |groups: &mut [PaneGroup; 2], mode: PasteMode, text: &str| {
+            let at = Spot::of(&groups[0].text);
+            paste_text_into(groups, (&rects, &fonts), doc, (mode, at), text)
+        };
+        // Its note open, the text lands at that note's caret, fitted to the quote
+        // or exactly as copied, with CRLF made plain.
+        assert!(paste(&mut groups, PasteMode::Fit, " a\r\nb"));
+        assert_eq!(groups[0].text.text(), "> quote a\n> b");
+        assert!(paste(&mut groups, PasteMode::Verbatim, "\nc"));
+        assert_eq!(groups[0].text.text(), "> quote a\n> b\nc");
+        // Its note closed, nothing lands anywhere.
+        groups[0].close(0);
+        assert!(!paste(&mut groups, PasteMode::Fit, "lost"));
+        assert_eq!(groups[1].text.text(), "other\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_paste_lands_where_ctrl_v_was_pressed() {
+        let dir = std::env::temp_dir().join(format!("bnknotes-spot-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.md");
+        std::fs::write(&path, "one two three").unwrap();
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        groups[0].open_loaded(&path);
+        let fonts = Fonts::new(&markdown::all_sizes(crate::theme::FONT_SIZE)).expect("a font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        let doc = groups[0].id;
+        let rects = [rect; 2];
+        let mode = PasteMode::Fit;
+        // Ctrl+V with "two" selected; then, while the paste arrives, a click
+        // selects "three". The paste replaces "two" and "three" stays.
+        groups[0].text.select_range(4, 7);
+        let at = Spot::of(&groups[0].text);
+        groups[0].text.select_range(8, 13);
+        assert!(paste_text_into(
+            &mut groups,
+            (&rects, &fonts),
+            doc,
+            (mode, at),
+            "2"
+        ));
+        assert_eq!(groups[0].text.text(), "one 2 three");
+        // An edit while it arrives makes the offsets stale: it lands at the caret.
+        groups[0].text.set_cursor(0, false);
+        let at = Spot::of(&groups[0].text);
+        groups[0].text.set_cursor(11, false);
+        groups[0].text.insert_str("!");
+        assert!(paste_text_into(
+            &mut groups,
+            (&rects, &fonts),
+            doc,
+            (mode, at),
+            "?"
+        ));
+        assert_eq!(groups[0].text.text(), "one 2 three!?");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_editors_own_selection_is_pasted_from_its_own_copy() {
+        let mut clipboard = ClipboardState::new();
+        clipboard.data = Arc::from(&b"copied"[..]);
+        clipboard.mimes = CLIPBOARD_MIMES.to_vec();
+        // Another program's selection is received, not answered from here.
+        assert_eq!(clipboard.own_copy(false), None);
+        clipboard.source = 9;
+        assert_eq!(clipboard.own_copy(false), Some(&b"copied"[..]));
+        assert_eq!(clipboard.own_copy(true), None, "text is no picture");
+        clipboard.mimes = IMAGE_MIMES.to_vec();
+        assert_eq!(clipboard.own_copy(true), Some(&b"copied"[..]));
+        assert_eq!(clipboard.own_copy(false), None, "a picture is no text");
     }
 
     /// A copied image runs to megabytes, past a pipe's 64 KiB buffer, and the
@@ -846,8 +1232,8 @@ mod tests {
             "serving does not block"
         );
 
-        let (idle, total) = (Duration::from_secs(10), Duration::from_secs(30));
-        let got = ffi::read_to_end(read_end.as_raw_fd(), 2 << 20, idle, total)
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut std::fs::File::from(read_end), &mut got)
             .expect("the whole selection, then end of data");
         assert_eq!(&got[..], &data[..]);
         // The transfer's end wakes the loop, with the count already down.

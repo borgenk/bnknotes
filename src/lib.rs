@@ -47,6 +47,7 @@ mod menu;
 mod paint;
 mod palette;
 mod pane;
+mod paste;
 mod platform;
 mod quit;
 mod regex;

@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use self::clipboard::{CLIPBOARD_MIMES, ClipboardState, IMAGE_MIMES, is_text_mime};
+use self::clipboard::{CLIPBOARD_MIMES, ClipboardState, IMAGE_MIMES, PasteTarget, is_text_mime};
 use self::input::KeyRepeat;
 use self::present::GpuPresentation;
 use crate::ai::{self, Preview};
@@ -41,6 +41,7 @@ use crate::pane::{
     CaretAnim, CaretBlink, CaretFrame, CaretOwner, ClickChain, Closing, Columns, EditorPane, Focus,
     Hit, PaneGroup, PaneLayout, TreePane, restore_group,
 };
+use crate::paste;
 use crate::platform::conn::{self, Connection, Fill};
 use crate::platform::error::{Error, Result};
 use crate::platform::ffi::PollSet;
@@ -652,6 +653,13 @@ struct State {
     /// The open palette, `None` when none is. It floats over the window and takes
     /// every key while it is up (see [`crate::palette`]).
     palette: Option<Palette>,
+    /// Counts palette closes, so a paste begun in one palette lands in no other.
+    palette_epoch: u64,
+    /// The clipboard paste being received, and the keys held behind it.
+    pastes: paste::Desk<PasteTarget>,
+    /// The modifiers the keyboard state reads: the ones each key was typed with,
+    /// and the ones held down now while keys wait behind a paste.
+    modifiers: paste::ModifierState,
     /// The question asked before text is let go, while it waits for an answer. It
     /// floats over everything and holds the keyboard and the pointer.
     confirm: Option<Confirm>,
@@ -1199,6 +1207,9 @@ impl State {
             ai_provider: config.ai.provider,
             ai_jobs: lane::ai::Running::default(),
             palette: None,
+            palette_epoch: 0,
+            pastes: paste::Desk::default(),
+            modifiers: paste::ModifierState::default(),
             confirm: None,
             search: search::Results::default(),
             last_vault: None,
@@ -2045,6 +2056,7 @@ impl State {
         let Some(palette) = self.palette.take() else {
             return false;
         };
+        self.palette_epoch += 1;
         if palette.mode() == Rows::AsGiven {
             let lanes = &self.lanes;
             self.searches
@@ -2327,17 +2339,22 @@ impl State {
     /// 34px square should show than anything here could be. The chip shows the middle
     /// square of what was pasted, since that is what the snip was aimed at. The state
     /// lane keeps the picture and bakes it; the chip wears its old look until then.
+    /// The menu only offers this while the clipboard holds a picture; when it no
+    /// longer does, the clipboard changed under the open menu and the chip stays as
+    /// it was.
     pub(super) fn paste_icon(&mut self, i: usize) {
-        let bytes = match self.clipboard_image() {
-            Ok(Some(bytes)) => bytes,
-            // The menu only offers this while the clipboard holds a picture, so
-            // there is nothing to say when it does not: the clipboard changed under
-            // the open menu, and the chip stays as it was.
-            Ok(None) => return,
-            Err(e) => {
-                eprintln!("bnknotes: could not read the clipboard: {e}");
-                return;
-            }
+        if let Some(chip) = self.vaults.get(i) {
+            let vault = chip.path.clone();
+            self.begin_paste(PasteTarget::Icon { vault });
+        }
+    }
+
+    /// Put bytes, a pasted picture, on the chip of the vault at path vault. A vault
+    /// left since the paste began gets nothing.
+    pub(super) fn set_icon(&mut self, vault: &Path, bytes: Vec<u8>) {
+        let Some(i) = self.vaults.iter().position(|v| v.path == vault) else {
+            eprintln!("bnknotes: the vault left before its picture arrived");
+            return;
         };
         let Some(chip) = self.vaults.get(i) else {
             return;
@@ -2505,12 +2522,13 @@ impl State {
                 lane::Answer::State(answer) => self.apply_state(answer),
                 lane::Answer::Vault(event) => self.apply_vault(event),
                 lane::Answer::File(lane::file::Answer::PictureWritten {
+                    op,
                     doc,
                     replaces,
                     image,
                     result,
                 }) => {
-                    self.picture_written(doc, replaces, image, result);
+                    self.picture_written(op, doc, replaces, image, result);
                 }
                 lane::Answer::File(lane::file::Answer::EntryDone { op, result }) => {
                     self.entry_done(op, result);
@@ -2777,6 +2795,7 @@ impl State {
             while let Some(msg) = self.conn.next_message()? {
                 self.handle(msg)?;
             }
+            self.pump_paste(Instant::now())?;
             self.fire_repeats()?;
             self.fire_autoscroll();
             self.fire_caret_blink();
@@ -2793,9 +2812,12 @@ impl State {
             }
             self.lanes.vault().check_held(now);
             let lanes = &mut self.lanes;
-            self.files.check_held(now, &mut self.editors, &mut |vault| {
+            let moved = self.files.check_held(now, &mut self.editors, &mut |vault| {
                 lanes.look_file(now, vault)
             });
+            if moved {
+                self.pictures.file_lane_moved();
+            }
             self.pictures
                 .check_held(now, &mut self.editors, &mut |vault| {
                     lanes.look_image(now, vault)
@@ -2854,6 +2876,11 @@ impl State {
             self.poll.add(conn_fd)
         };
         let wake = self.poll.add(self.lanes.wake().fd());
+        // The paste being received wakes the loop as its bytes arrive; the pass
+        // reads them.
+        if let Some(fd) = self.pastes.fd() {
+            self.poll.add(fd);
+        }
         self.poll.wait(timeout)?;
         if self.poll.writable(socket) {
             self.conn.flush()?;
@@ -3222,7 +3249,7 @@ impl State {
                 .chain(self.files.departing())
                 .filter(|d| d.saving())
                 .map(EditorPane::tab_name);
-            if let Some((heading, detail)) = self.quit.notice(names) {
+            if let Some((heading, detail)) = self.quit.notice(names, self.pictures.pasting()) {
                 let ctx = BarCtx::new(&self.fonts, scale, self.body_size);
                 let window = (self.width as i32, self.height as i32);
                 push_quit_notice(&mut list, &ctx, &heading, detail.as_deref(), window);
@@ -3545,7 +3572,9 @@ impl State {
                         self.pending_size = Some((w.min(MAX_DIMENSION), h.min(MAX_DIMENSION)));
                     }
                 }
-                xdg_toplevel::EV_CLOSE => self.request_quit(),
+                xdg_toplevel::EV_CLOSE => {
+                    return self.take_in_order(Message::new(msg.object, msg.opcode, msg.body()));
+                }
                 _ => {}
             }
             return Ok(());
@@ -3596,7 +3625,7 @@ impl State {
         }
 
         if self.keyboard != 0 && msg.object == self.keyboard {
-            return self.on_keyboard(msg.opcode, &mut r);
+            return self.take_keyboard(msg);
         }
 
         if self.pointer != 0 && msg.object == self.pointer {
@@ -3845,12 +3874,12 @@ impl State {
         if self.quit.is_running() {
             return;
         }
-        let saving = self.files.saving(&self.editors);
+        let unwritten = (self.files.saving(&self.editors), self.pictures.pasting());
         let open = self.confirm.as_ref().map(Confirm::subject);
         let workers = self.clipboard.serving() + self.ai_jobs.count();
         match self
             .quit
-            .step(now, saving, self.sessions.is_idle(), workers, open)
+            .step(now, unwritten, self.sessions.is_idle(), workers, open)
         {
             quit::Step::Nothing => {}
             quit::Step::Repaint => self.dirty = true,
@@ -4094,6 +4123,7 @@ impl State {
             self.pictures.check_at().map(until),
             self.searches.check_at().map(until),
             self.quit.deadline().map(until),
+            self.pastes.deadline().map(until),
         ]
         .into_iter()
         .flatten()

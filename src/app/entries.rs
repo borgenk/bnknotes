@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::app::State;
-use crate::app::clipboard::CLIPBOARD_MIMES;
+use crate::app::clipboard::{CLIPBOARD_MIMES, PasteTarget};
 use crate::keymap::KeyAction;
 use crate::lane::file::FileDesk;
 use crate::lane::vault::Moved;
@@ -236,19 +236,9 @@ impl State {
                 return;
             }
             KeyAction::Paste | KeyAction::PastePlain => {
-                let pasted = match self.clipboard_text() {
-                    Ok(Some(pasted)) => pasted,
-                    Ok(None) => return,
-                    Err(e) => {
-                        eprintln!("bnknotes: paste failed: {e}");
-                        return;
-                    }
-                };
-                if let Some(naming) = &mut self.tree.naming
-                    && naming.field.insert(&pasted)
-                {
-                    naming.error = None;
-                    self.dirty = true;
+                if let Some(naming) = &self.tree.naming {
+                    let edit = naming.edit.clone();
+                    self.begin_paste(PasteTarget::NameField(edit));
                 }
                 return;
             }

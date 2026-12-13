@@ -197,6 +197,16 @@ pub(crate) struct Paste {
     pub stamp: String,
 }
 
+/// A pasted picture on its way into a note.
+struct Pending {
+    op: u32,
+    /// The paste, until its bytes are decoded and its write is asked for.
+    paste: Option<Paste>,
+    /// Whether its request is on a thread its lane has left. It may still answer,
+    /// and no longer counts against MAX_PASTES.
+    left: bool,
+}
+
 /// The frame side of the image lane: the decodes in flight on its thread, and the
 /// copies and pastes waiting for their answers.
 #[derive(Default)]
@@ -214,10 +224,10 @@ pub(crate) struct ImageDesk {
     next_op: u32,
     /// The latest copy asked for. An earlier one's answer is dropped.
     copy: Option<u32>,
-    /// The pastes whose bytes are decoding.
-    pastes: Vec<(u32, Paste)>,
-    /// The pastes decoded and handed to the file lane, not yet written.
-    writing: usize,
+    /// The pasted pictures decoding on this lane or being written on the file
+    /// lane. Past the MAX_PASTES that count, it holds only those on threads the
+    /// lanes have left, which the cap on such threads bounds.
+    pastes: Vec<Pending>,
 }
 
 impl ImageDesk {
@@ -358,6 +368,19 @@ impl ImageDesk {
                 doc.images.want_again(&sent.key);
             }
         }
+        // A paste's bytes went with its request, so its decode stays with the old
+        // thread.
+        for pending in self.pastes.iter_mut().filter(|p| p.paste.is_some()) {
+            pending.left = true;
+        }
+    }
+
+    /// The file lane moved to a new thread: the pictures being written stay with
+    /// the old one.
+    pub fn file_lane_moved(&mut self) {
+        for pending in self.pastes.iter_mut().filter(|p| p.paste.is_none()) {
+            pending.left = true;
+        }
     }
 
     fn op(&mut self) -> u32 {
@@ -400,27 +423,39 @@ impl ImageDesk {
         limits: Limits,
         send: &mut ToLane,
     ) -> Result<(), &'static str> {
-        if self.pastes.len() + self.writing >= MAX_PASTES {
+        if self.pasting() >= MAX_PASTES {
             return Err("four pasted pictures are still being decoded or written");
         }
         let op = self.op();
         let request = Request::DecodeBytes { op, bytes, limits };
         send(self.vault, request).map_err(|_| "the image lane is busy")?;
-        self.pastes.push((op, paste));
+        self.pastes.push(Pending {
+            op,
+            paste: Some(paste),
+            left: false,
+        });
         Ok(())
     }
 
-    /// The paste whose bytes op decoded. It counts against MAX_PASTES until
-    /// paste_done.
+    /// The paste whose bytes op decoded, its write asked for next. It counts
+    /// against MAX_PASTES until paste_done.
     pub fn pasted(&mut self, op: u32) -> Option<Paste> {
-        let k = self.pastes.iter().position(|(o, _)| *o == op)?;
-        self.writing += 1;
-        Some(self.pastes.swap_remove(k).1)
+        let pending = self.pastes.iter_mut().find(|p| p.op == op)?;
+        let paste = pending.paste.take()?;
+        pending.left = false;
+        Some(paste)
     }
 
-    /// A paste taken by pasted is written, or failed before its write.
-    pub fn paste_done(&mut self) {
-        self.writing = self.writing.saturating_sub(1);
+    /// Paste op, taken by pasted, is written, or failed before its write.
+    pub fn paste_done(&mut self, op: u32) {
+        self.pastes.retain(|p| p.op != op);
+    }
+
+    /// How many pasted pictures are decoding or being written, their embeds not
+    /// yet in a note. One on a thread its lane has left is not counted: storage
+    /// that never answers would hold its place for good.
+    pub fn pasting(&self) -> usize {
+        self.pastes.iter().filter(|p| !p.left).count()
     }
 
     /// Pump and answer the decodes inline, the lane's work run on this thread,
@@ -761,15 +796,64 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for op in ops {
-            assert!(desk.pasted(op).is_some());
+        for op in &ops {
+            assert!(desk.pasted(*op).is_some());
         }
         assert!(
             !paste(&mut desk, &mut sent),
             "and while their files are written"
         );
-        desk.paste_done();
+        desk.paste_done(ops[0]);
         assert!(paste(&mut desk, &mut sent), "a written one makes room");
+        assert_eq!(desk.pasting(), MAX_PASTES);
+    }
+
+    #[test]
+    fn pastes_on_a_thread_a_lane_left_make_room_and_still_land() {
+        let mut desk = ImageDesk::default();
+        let mut sent = Vec::new();
+        let mut paste = |desk: &mut ImageDesk| {
+            let paste = Paste {
+                doc: DocId::from_raw(1),
+                replaces: None,
+                vault: PathBuf::from("/home/user/vault"),
+                stamp: "20261206120000".to_string(),
+            };
+            let bytes = TINY_PNG.to_vec();
+            desk.paste(paste, bytes, Limits::default(), &mut |_, request| {
+                sent.push(request);
+                Ok(())
+            })
+            .is_ok()
+        };
+        // Two decoded and out for their writes, two still decoding: the cap is met.
+        let first = desk.next_op;
+        for _ in 0..MAX_PASTES {
+            assert!(paste(&mut desk));
+        }
+        let (writing, decoding) = ([first, first + 1], [first + 2, first + 3]);
+        for op in writing {
+            assert!(desk.pasted(op).is_some());
+        }
+        assert!(!paste(&mut desk));
+        // The file lane moves off a thread that storage holds: the two writes stay
+        // with that thread, and their places are free.
+        desk.file_lane_moved();
+        assert_eq!(desk.pasting(), 2);
+        assert!(paste(&mut desk) && paste(&mut desk) && !paste(&mut desk));
+        // The image lane moves too: every decode out stays with its old thread.
+        desk.switched(Instant::now());
+        let at = Instant::now() + HELD_AFTER;
+        desk.check_held(at, &mut [], &mut |_| Look::Replaced);
+        assert_eq!(desk.pasting(), 0);
+        // A decode the old thread still answers goes on to its write, and counts
+        // again until that is done. A write the old thread answers ends as any.
+        assert!(desk.pasted(decoding[0]).is_some());
+        assert_eq!(desk.pasting(), 1);
+        desk.paste_done(decoding[0]);
+        desk.paste_done(writing[0]);
+        assert_eq!(desk.pasting(), 0);
+        assert!(desk.pasted(writing[1]).is_none(), "a paste is decoded once");
     }
 
     #[test]

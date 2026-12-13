@@ -32,6 +32,7 @@
 0	relaunch with the saved tabs
 0	tree: new note
 0	paste a picture
+0	paste text from a slow sender
 0	tree: rename
 0	tree: drag a note onto a folder
 0	switch to the tab with the link

@@ -82,6 +82,8 @@ const P_PID: c_int = 1;
 const WEXITED: c_int = 4;
 /// waitid: leave the process waitable, so it is not reaped.
 const WNOWAIT: c_int = 0x0100_0000;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
 
 /// Resolve a path argument against the working directory, the way rename does.
 const AT_FDCWD: c_int = -100;
@@ -172,6 +174,7 @@ unsafe extern "C" {
     #[link_name = "kill"]
     fn kill_raw(pid: c_int, sig: c_int) -> c_int;
     fn waitid(idtype: c_int, id: c_uint, infop: *mut c_void, options: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn renameat2(
         olddirfd: c_int,
         oldpath: *const c_char,
@@ -645,6 +648,18 @@ pub fn eventfd() -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Make reads on fd return at once rather than wait. The flag belongs to the open
+/// file, so only an fd no other process holds should be given it.
+pub fn set_nonblocking(fd: RawFd) -> Result<()> {
+    // SAFETY: F_GETFL and F_SETFL take and return plain ints.
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    // SAFETY: as above.
+    if flags < 0 || unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } < 0 {
+        return Err(Error::msg(format!("fcntl failed: errno {}", errno())));
+    }
+    Ok(())
+}
+
 /// Send SIGKILL to every process in group pgid. A group already gone is not an
 /// error. The id names the caller's child's group only while that child, its
 /// leader, is unreaped, which the caller ensures.
@@ -757,42 +772,6 @@ pub fn write_all(fd: RawFd, bytes: &[u8]) -> Result<()> {
         sent += n as usize;
     }
     Ok(())
-}
-
-/// Read `fd` to end-of-file, returning all bytes, or an error once they would pass
-/// `cap`, the sender goes `idle` without sending, or the whole read passes `total`.
-/// Used to pull a paste payload out of the pipe the compositor writes into: the
-/// payload is another app's, of a size and at a pace it chooses, and the read runs
-/// on the event loop, so both are bounded. The idle limit restarts after every
-/// read, so a slow sender that keeps sending (an image encoded as it goes) is not
-/// cut off.
-pub fn read_to_end(fd: RawFd, cap: usize, idle: Duration, total: Duration) -> Result<Vec<u8>> {
-    let end = Instant::now() + total;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let now = Instant::now();
-        let wait = idle.min(end.saturating_duration_since(now));
-        if !wait_for_events(fd, POLLIN, wait) {
-            return Err(Error::msg(if Instant::now() >= end {
-                format!("the sender took longer than {total:?}")
-            } else {
-                format!("the sender sent nothing for {idle:?}")
-            }));
-        }
-        let n = match read_once(fd, &mut buf)? {
-            Some(0) => break,
-            Some(n) => n,
-            None => continue,
-        };
-        // What the far end sends is its choice, not ours, so the read is bounded:
-        // refuse past the cap rather than grow a buffer until the editor dies.
-        if out.len() + n > cap {
-            return Err(Error::msg(format!("more than {cap} bytes to read")));
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,52 +1367,6 @@ mod tests {
             "woke after {:?}",
             started.elapsed()
         );
-    }
-
-    #[test]
-    fn a_paste_read_gives_up_on_a_sender_that_never_writes() {
-        // The write end stays open and silent, as a clipboard owner that accepted
-        // the receive and then hung would leave it.
-        let (read_end, _write_end) = pipe().expect("pipe");
-        let idle = Duration::from_millis(30);
-        let started = Instant::now();
-        assert!(read_to_end(read_end.as_raw_fd(), 1024, idle, Duration::from_secs(10)).is_err());
-        let waited = started.elapsed();
-        assert!(waited >= idle, "the read waits out its idle limit");
-        assert!(waited < Duration::from_secs(2), "and no longer");
-    }
-
-    #[test]
-    fn a_paste_read_keeps_a_slow_sender_that_keeps_sending() {
-        // Each chunk comes after a pause shorter than the idle limit, and the whole
-        // send takes longer than one idle limit, so only a limit that restarts after
-        // each read lets it through.
-        let (read_end, write_end) = pipe().expect("pipe");
-        let sender = std::thread::spawn(move || {
-            for _ in 0..4 {
-                std::thread::sleep(Duration::from_millis(40));
-                write_all(write_end.as_raw_fd(), b"chunk").expect("write");
-            }
-        });
-        let idle = Duration::from_millis(100);
-        let got = read_to_end(read_end.as_raw_fd(), 1024, idle, Duration::from_secs(10));
-        sender.join().expect("the sender finishes");
-        assert_eq!(got.expect("the whole send"), b"chunkchunkchunkchunk");
-    }
-
-    #[test]
-    fn a_paste_read_returns_what_was_sent_and_refuses_past_its_cap() {
-        let (read_end, write_end) = pipe().expect("pipe");
-        write_all(write_end.as_raw_fd(), b"pasted").expect("write");
-        drop(write_end);
-        let (idle, total) = (Duration::from_secs(5), Duration::from_secs(10));
-        let bytes = read_to_end(read_end.as_raw_fd(), 1024, idle, total);
-        assert_eq!(bytes.expect("read to the end"), b"pasted");
-
-        let (read_end, write_end) = pipe().expect("pipe");
-        write_all(write_end.as_raw_fd(), &[0; 64]).expect("write");
-        drop(write_end);
-        assert!(read_to_end(read_end.as_raw_fd(), 63, idle, total).is_err());
     }
 
     #[test]

@@ -8,11 +8,13 @@
 //      the file exists.
 // Unit model (a cold cache or a network round trip per operation):
 //   open/stat/opendir/rename/unlink/mkdir/rmdir/realpath/readlink/flock/inotify_add_watch = 1
+//   a stat of an open descriptor = 1; a rename is charged to either end's label
 //   readdir = 1 per 128 entries; first read on an fd = 1, then 1 per MiB
 //   write = 0 (buffered); close of a written fd = 1 (flush); fsync/fdatasync = 2
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <link.h>
@@ -71,8 +73,9 @@ static int match(const char *p) {
 static int classify(int dirfd, const char *path) {
     if (!ready || guard || !path) return 0;
     if (path[0] == '/') return match(path);
-    if (path[0] == 0) return 0;
+    // An empty path names the descriptor itself, as fstat through statx does.
     if (dirfd != AT_FDCWD) return (dirfd >= 0 && dirfd < MAXFD) ? fdlabel[dirfd] : 0;
+    if (path[0] == 0) return 0;
     char cwd[PATH_MAX], full[2 * PATH_MAX + 2];
     if (!getcwd(cwd, sizeof cwd)) return 0;
     snprintf(full, sizeof full, "%s/%s", cwd, path);
@@ -93,8 +96,11 @@ static void hold(int label) {
     }
 }
 
+// Count a call. errno is left as the caller had it: readdir's caller tells the
+// end of a folder from a failed read by it.
 static void charge(int label, const char *op, int units, int fd, const char *path) {
     if (!label || units <= 0) return;
+    int saved = errno;
     guard = 1;
     hold(label);
     int main = is_main();
@@ -102,7 +108,7 @@ static void charge(int label, const char *op, int units, int fd, const char *pat
     if (lat_us > 0) {
         long long us = (long long)units * lat_us;
         struct timespec ts = {us / 1000000, (us % 1000000) * 1000};
-        while (nanosleep(&ts, &ts) == -1) {}
+        while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
     }
     char line[8192];
     int n = snprintf(line, sizeof line, "OP %lld %c %s %s %d %d %s |", t, main ? 'M' : 'B',
@@ -121,6 +127,7 @@ static void charge(int label, const char *op, int units, int fd, const char *pat
     line[n++] = '\n';
     logline(line, n);
     guard = 0;
+    errno = saved;
 }
 
 static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
@@ -179,9 +186,15 @@ __attribute__((constructor)) static void init(void) {
     ready = 1;
 }
 
+// The next definition of a wrapped call, looked up on first use. Threads that
+// race to it store the same pointer.
 #define REAL(ret, name, ...) \
-    static ret (*real)(__VA_ARGS__); \
-    if (!real) real = dlsym(RTLD_NEXT, name)
+    static ret (*next)(__VA_ARGS__); \
+    ret (*real)(__VA_ARGS__) = __atomic_load_n(&next, __ATOMIC_RELAXED); \
+    if (!real) { \
+        real = dlsym(RTLD_NEXT, name); \
+        __atomic_store_n(&next, real, __ATOMIC_RELAXED); \
+    }
 
 static void fd_opened(int fd, int label) {
     if (fd < 0 || fd >= MAXFD) return;
@@ -198,8 +211,11 @@ static int open_common(int dirfd, const char *path, int flags, mode_t mode, cons
     return fd;
 }
 
+// O_TMPFILE holds O_DIRECTORY's bit, so it is matched whole: an open of a
+// folder passes no mode.
 static mode_t va_mode(int flags, va_list ap) {
-    return (flags & (O_CREAT | O_TMPFILE)) ? (mode_t)va_arg(ap, int) : 0;
+    int takes_mode = (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE;
+    return takes_mode ? (mode_t)va_arg(ap, int) : 0;
 }
 
 int open(const char *path, int flags, ...) { va_list ap; va_start(ap, flags); mode_t m = va_mode(flags, ap); va_end(ap); return open_common(AT_FDCWD, path, flags, m, "open"); }
@@ -232,6 +248,16 @@ int lstat64(const char *path, struct stat64 *buf) {
     REAL(int, "lstat64", const char *, struct stat64 *);
     int label = classify(AT_FDCWD, path); if (label) charge(label, "stat", 1, -1, path);
     return real(path, buf);
+}
+int fstat(int fd, struct stat *buf) {
+    REAL(int, "fstat", int, struct stat *);
+    int label = classify(fd, ""); if (label) charge(label, "stat", 1, fd, "-");
+    return real(fd, buf);
+}
+int fstat64(int fd, struct stat64 *buf) {
+    REAL(int, "fstat64", int, struct stat64 *);
+    int label = classify(fd, ""); if (label) charge(label, "stat", 1, fd, "-");
+    return real(fd, buf);
 }
 int fstatat(int d, const char *path, struct stat *buf, int flags) {
     REAL(int, "fstatat", int, const char *, struct stat *, int);
@@ -321,17 +347,23 @@ int close(int fd) {
     int label = classify(AT_FDCWD, path); if (label) charge(label, op, 1, -1, path)
 int rename(const char *from, const char *to) {
     REAL(int, "rename", const char *, const char *);
-    int label = classify(AT_FDCWD, from); if (label) charge(label, "rename", 1, -1, from);
+    int label = classify(AT_FDCWD, from);
+    if (!label) label = classify(AT_FDCWD, to);
+    if (label) charge(label, "rename", 1, -1, from);
     return real(from, to);
 }
 int renameat(int fd1, const char *from, int fd2, const char *to) {
     REAL(int, "renameat", int, const char *, int, const char *);
-    int label = classify(fd1, from); if (label) charge(label, "rename", 1, fd1, from);
+    int label = classify(fd1, from);
+    if (!label) label = classify(fd2, to);
+    if (label) charge(label, "rename", 1, fd1, from);
     return real(fd1, from, fd2, to);
 }
 int renameat2(int fd1, const char *from, int fd2, const char *to, unsigned int fl) {
     REAL(int, "renameat2", int, const char *, int, const char *, unsigned int);
-    int label = classify(fd1, from); if (label) charge(label, "rename", 1, fd1, from);
+    int label = classify(fd1, from);
+    if (!label) label = classify(fd2, to);
+    if (label) charge(label, "rename", 1, fd1, from);
     return real(fd1, from, fd2, to, fl);
 }
 int unlink(const char *path) { REAL(int, "unlink", const char *); PATHOP1(unlink, "unlink"); return real(path); }
@@ -345,20 +377,31 @@ int inotify_add_watch(int fd, const char *path, uint32_t mask) {
     return real(fd, path, mask);
 }
 
+// Close the main thread's pass that began at iter_start, logging it when it
+// made a counted call or ran long.
+static void end_pass(void) {
+    long long t = now_ns();
+    long long busy = t - iter_start;
+    if (iter_first || iter_units > 0 || busy >= 8000000LL) {
+        char line[256];
+        int k = snprintf(line, sizeof line, "ITER %lld %lld %lld %lld %lld%s\n", iter_start, t, busy,
+                         iter_units, iter_ops, iter_first ? " startup" : "");
+        logline(line, k);
+    }
+    iter_first = 0;
+    iter_units = 0;
+    iter_ops = 0;
+}
+
+// What the main thread does after its last poll, on its way out, is a pass too.
+__attribute__((destructor)) static void fini(void) {
+    if (ready && is_main()) end_pass();
+}
+
 int poll(struct pollfd *fds, nfds_t n, int timeout) {
     REAL(int, "poll", struct pollfd *, nfds_t, int);
     if (ready && n >= 2 && is_main()) {
-        long long t = now_ns();
-        long long busy = t - iter_start;
-        if (iter_first || iter_units > 0 || busy >= 8000000LL) {
-            char line[256];
-            int k = snprintf(line, sizeof line, "ITER %lld %lld %lld %lld %lld%s\n", iter_start, t, busy,
-                             iter_units, iter_ops, iter_first ? " startup" : "");
-            logline(line, k);
-        }
-        iter_first = 0;
-        iter_units = 0;
-        iter_ops = 0;
+        end_pass();
         int r = real(fds, n, timeout);
         iter_start = now_ns();
         return r;

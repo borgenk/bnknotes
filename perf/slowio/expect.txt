@@ -24,11 +24,11 @@
 0	close the tab with Ctrl+W
 0	switch to the small vault
 0	switch back to the big vault
-5	relaunch with the saved session: first pass
+6	relaunch with the saved session: first pass
 0	relaunch with the saved session
 0	open two more notes from the tree
 0	quit with a save waiting
-5	relaunch with the saved tabs: first pass
+6	relaunch with the saved tabs: first pass
 0	relaunch with the saved tabs
 0	tree: new note
 0	paste a picture
@@ -37,6 +37,6 @@
 0	tree: drag a note onto a folder
 0	switch to the tab with the link
 0	click a file: link
-5	relaunch through a link to the vault: first pass
+6	relaunch through a link to the vault: first pass
 0	relaunch through a link to the vault
 0	quit after the link resolved

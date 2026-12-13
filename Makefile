@@ -1,6 +1,6 @@
 # bnknotes Makefile
 .PHONY: all build build-prod install uninstall build-linux deps test test-install test-abi check \
-	fix perf perf-save perf-lab tables clean size shaders
+	fix perf perf-save perf-lab slowio slowio-real slowio-build tables clean size shaders
 
 # App configuration
 APP_NAME := bnknotes
@@ -112,6 +112,25 @@ perf-save:
 # Pass SIZE (MiB per corpus) or CORPUS to narrow it, e.g. `make perf-lab CORPUS=emoji SIZE=8`.
 perf-lab:
 	cargo run --release --features perf-alloc -- --perf-lab $(if $(SIZE),--size $(SIZE)) $(CORPUS)
+
+# The slow-storage harness. Both targets drive a headless compositor on the GPU:
+# check free video memory first.
+LAT_US ?= 10000
+SLOWIO_APP := target/$(TARGET)/debug/$(APP_NAME)
+
+slowio-build:
+	cargo build --features dev --target $(TARGET)
+	mkdir -p target/slowio
+	cc -shared -fPIC -O2 -o target/slowio/slowfs.so perf/slowio/slowfs.c -ldl
+
+slowio: slowio-build
+	sh perf/slowio/run.sh 0
+	cp target/slowio/run/slow.log target/slowio/count.log
+	$(SLOWIO_APP) --slowio-report target/slowio/count.log --expect perf/slowio/expect.txt
+
+slowio-real: slowio-build
+	sh perf/slowio/run.sh $(LAT_US)
+	$(SLOWIO_APP) --slowio-report target/slowio/run/slow.log --against target/slowio/count.log
 
 # Install the dev-only Unicode Character Database (for `make tables` on a version bump).
 deps:

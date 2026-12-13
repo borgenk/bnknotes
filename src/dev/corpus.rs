@@ -299,9 +299,180 @@ pub fn write_vault(root: &Path, folders: usize, notes: usize, chain: usize) -> s
     Ok(())
 }
 
+/// The words the slow-storage vault's notes are drawn from.
+const SLOW_WORDS: &[&str] = &[
+    "alpha", "beta", "gamma", "delta", "river", "stone", "paper", "light", "orbit", "cedar",
+    "maple", "quiet", "signal", "harbor", "ember", "lantern", "meadow", "copper", "falcon",
+    "willow",
+];
+
+/// Write the slow-storage harness's vault under root and return its note count:
+/// 100,000 notes in Notes/Area NN/Topic NN/, 3,000 folders under Assets/, Home.md,
+/// and a 1600x1200 photo at the root embedded in the first note.
+pub fn write_slow_vault(root: &Path) -> std::io::Result<usize> {
+    let mut rng = Rng::new(7);
+    let sentence = |rng: &mut Rng, words: usize| {
+        let mut s = String::new();
+        for i in 0..words {
+            let word = SLOW_WORDS[rng.below(SLOW_WORDS.len())];
+            if i == 0 {
+                let mut chars = word.chars();
+                s.extend(chars.next().map(|c| c.to_ascii_uppercase()));
+                s.push_str(chars.as_str());
+            } else {
+                s.push(' ');
+                s.push_str(word);
+            }
+        }
+        s.push('.');
+        s
+    };
+    let mut n = 0;
+    for area in 1..=40 {
+        for topic in 1..=50 {
+            let dir = root
+                .join("Notes")
+                .join(format!("Area {area:02}"))
+                .join(format!("Topic {topic:02}"));
+            std::fs::create_dir_all(&dir)?;
+            for _ in 0..50 {
+                n += 1;
+                let other = 1 + rng.below(100_000);
+                let text = format!(
+                    "# Note {n:06}\n\n{}\n\nSee [[Note {other:06}]].\n\n- {}\n- {}\n\n{}\n",
+                    sentence(&mut rng, 30),
+                    sentence(&mut rng, 8),
+                    sentence(&mut rng, 8),
+                    sentence(&mut rng, 40),
+                );
+                std::fs::write(dir.join(format!("Note {n:06}.md")), text)?;
+            }
+        }
+    }
+    for batch in 1..=3000 {
+        let dir = root.join("Assets").join(format!("Batch {batch:04}"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("scan.pdf"), b"%PDF-1.4\n%placeholder\n")?;
+    }
+    let diagram = png(256, 256, |x, y| {
+        [(x * 4 % 256) as u8, (y * 4 % 256) as u8, 128]
+    });
+    std::fs::write(
+        root.join("Assets").join("Batch 1500").join("diagram.png"),
+        diagram,
+    )?;
+    std::fs::write(
+        root.join("Home.md"),
+        "# Home\n\nA vault with a hundred thousand notes.\n\nLink: [[Note 054321]]\n\n\
+         Embedded note:\n\n![[Note 012345]]\n\nEmbedded image:\n\n![[diagram.png]]\n\n\
+         Typing goes here: \n",
+    )?;
+    let mut noise = Rng::new(3);
+    let photo = png(1600, 1200, |_, _| {
+        let v = noise.next().to_le_bytes();
+        [v[0], v[1], v[2]]
+    });
+    std::fs::write(root.join("photo.png"), photo)?;
+    let first = root
+        .join("Notes")
+        .join("Area 01")
+        .join("Topic 01")
+        .join("Note 000001.md");
+    let mut text = std::fs::read_to_string(&first)?;
+    text.push_str("\n![[photo.png]]\n");
+    std::fs::write(&first, text)?;
+    Ok(n)
+}
+
+/// Write the harness's second vault: three notes in two folders.
+pub fn write_small_vault(root: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(root.join("Inbox"))?;
+    std::fs::write(root.join("Welcome.md"), "# Welcome\n\nA small vault.\n")?;
+    std::fs::write(
+        root.join("Inbox").join("Today.md"),
+        "# Today\n\n- one\n- two\n",
+    )?;
+    std::fs::write(
+        root.join("Inbox").join("Later.md"),
+        "# Later\n\nSome day.\n",
+    )?;
+    Ok(())
+}
+
+/// An 8-bit RGB PNG of width by height whose pixels pixel(x, y) gives. The image
+/// data is stored uncompressed, so a picture of noise is as large on disk as it is
+/// in memory.
+fn png(width: u32, height: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 3]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((height * (1 + width * 3)) as usize);
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            raw.extend_from_slice(&pixel(x, y));
+        }
+    }
+    // A zlib stream of stored deflate blocks of at most 65,535 bytes each.
+    let mut zlib = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(65_535).peekable();
+    while let Some(block) = blocks.next() {
+        zlib.push(u8::from(blocks.peek().is_none()));
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in [(b"IHDR", &header), (b"IDAT", &zlib), (b"IEND", &Vec::new())] {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    out
+}
+
+/// The CRC-32 PNG chunks carry (the reflected 0xEDB88320 polynomial).
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (!(crc & 1)).wrapping_add(1));
+        }
+    }
+    !crc
+}
+
 #[cfg(test)]
 mod tests {
     use crate::dev::corpus::*;
+    use crate::render::image::{Image, Limits};
+
+    #[test]
+    fn a_generated_png_decodes_to_its_pixels() {
+        // 120 rows of 601 bytes need two stored blocks, so the block framing and
+        // both checksums are exercised.
+        let pixel = |x: u32, y: u32| [x as u8, y as u8, (x ^ y) as u8];
+        let image = Image::decode(&png(200, 120, pixel), Limits::default()).unwrap();
+        assert_eq!((image.width, image.height), (200, 120));
+        for (x, y) in [(0, 0), (199, 0), (17, 63), (199, 119)] {
+            let [r, g, b] = pixel(x, y);
+            let want = 0xFF00_0000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+            assert_eq!(image.pixels[(y * 200 + x) as usize], want, "pixel {x},{y}");
+        }
+    }
 
     #[test]
     fn every_named_corpus_generates_and_meets_its_target() {

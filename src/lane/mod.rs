@@ -103,6 +103,7 @@ pub(crate) trait Core: Send + Sized + 'static {
             out.begin(tag);
             self.serve(request, &out);
             out.end();
+            out.served();
         }
     }
 }
@@ -186,6 +187,23 @@ impl<A> Outbox<A> {
     pub fn end(&self) {
         self.call.end();
     }
+
+    /// Count the request the thread took last as served to its end.
+    pub fn served(&self) {
+        self.call.served();
+    }
+}
+
+/// What a look at a lane's thread found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Nothing is queued on it or running.
+    Idle,
+    /// It has requests to serve, and no call made for a vault left behind has held
+    /// it past the limit.
+    Busy,
+    /// Such a call held it, and the lane moved to a new thread.
+    Replaced,
 }
 
 /// The call a lane thread is in, published for the frame thread's held check: the
@@ -195,6 +213,10 @@ impl<A> Outbox<A> {
 struct Call {
     tag: AtomicU64,
     began: AtomicU64,
+    /// The requests queued on the thread that it has not served to their end. The
+    /// frame thread counts one before it queues it, so the count is never below
+    /// what is left to serve.
+    waiting: AtomicUsize,
 }
 
 impl Call {
@@ -206,6 +228,12 @@ impl Call {
 
     fn end(&self) {
         self.began.store(0, Ordering::SeqCst);
+    }
+
+    fn served(&self) {
+        let _ = self
+            .waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
 
     /// Whether the call in progress was made under a generation older than current
@@ -325,10 +353,14 @@ impl<C: Core> Lane<C> {
     /// Queue request, made under vault generation tag. A full queue hands it back:
     /// it was not accepted, and nothing will answer it.
     pub fn send(&self, tag: u64, request: C::Request) -> std::result::Result<(), C::Request> {
+        self.call.waiting.fetch_add(1, Ordering::SeqCst);
         self.requests
             .try_send(Tagged { tag, request })
-            .map_err(|e| match e {
-                TrySendError::Full(t) | TrySendError::Disconnected(t) => t.request,
+            .map_err(|e| {
+                self.call.served();
+                match e {
+                    TrySendError::Full(t) | TrySendError::Disconnected(t) => t.request,
+                }
             })?;
         if let Some(ready) = &self.ready {
             ffi::event_signal(ready.as_raw_fd());
@@ -345,6 +377,19 @@ impl<C: Core> Lane<C> {
     /// than current that has run past the held limit by now.
     pub fn held(&self, now: Instant, current: u64) -> bool {
         self.call.held(self.epoch, now, current)
+    }
+
+    /// Look at the current thread: move the lane to a new one when a call made
+    /// under a generation older than current has held it past the limit by now,
+    /// and say otherwise whether it has requests left to serve.
+    pub fn look(&mut self, now: Instant, current: u64) -> Look {
+        if self.held(now, current) && self.replace() {
+            return Look::Replaced;
+        }
+        match self.call.waiting.load(Ordering::SeqCst) {
+            0 => Look::Idle,
+            _ => Look::Busy,
+        }
     }
 
     /// Move the lane onto a new thread and request queue. The old thread's queue is
@@ -503,25 +548,24 @@ impl Lanes {
         self.search.send(tag, request)
     }
 
-    /// Move the search lane to a new thread when a call made under a vault
-    /// generation older than current has held it past the limit. The new thread
-    /// keeps no notes. Returns whether the lane moved.
-    pub fn replace_held_search(&mut self, now: Instant, current: u64) -> bool {
-        self.search.held(now, current) && self.search.replace()
+    /// Look at the search lane, moving it to a new thread when a call made under a
+    /// vault generation older than current has held it past the limit. The new
+    /// thread keeps no notes.
+    pub fn look_search(&mut self, now: Instant, current: u64) -> Look {
+        self.search.look(now, current)
     }
 
-    /// Move the image lane to a new thread when a call made under a vault
-    /// generation older than current has held it past the limit. Returns whether
-    /// the lane moved.
-    pub fn replace_held_image(&mut self, now: Instant, current: u64) -> bool {
-        self.image.held(now, current) && self.image.replace()
+    /// Look at the image lane, moving it to a new thread when a call made under a
+    /// vault generation older than current has held it past the limit.
+    pub fn look_image(&mut self, now: Instant, current: u64) -> Look {
+        self.image.look(now, current)
     }
 
-    /// Move the file lane to a new thread when a call made under a vault generation
-    /// older than current has held it past the limit. The old thread finishes what
-    /// it was given. Returns whether the lane moved.
-    pub fn replace_held_file(&mut self, now: Instant, current: u64) -> bool {
-        self.file.held(now, current) && self.file.replace()
+    /// Look at the file lane, moving it to a new thread when a call made under a
+    /// vault generation older than current has held it past the limit. The old
+    /// thread finishes what it was given, and its answers still arrive.
+    pub fn look_file(&mut self, now: Instant, current: u64) -> Look {
+        self.file.look(now, current)
     }
 
     /// The next answer to apply this pass, taking the lanes in a fixed order. None
@@ -771,6 +815,57 @@ mod tests {
         assert_eq!(next(&lane, &wake), 1);
         until("the call to end", || {
             !lane.held(Instant::now() + HELD_AFTER, 2)
+        });
+    }
+
+    #[test]
+    fn a_look_finds_work_queued_behind_a_call_and_the_call_that_then_holds() {
+        let wake = Wake::new().expect("wake");
+        let mut lane = lane(&wake);
+        assert_eq!(lane.look(Instant::now(), 2), Look::Idle);
+        // Two requests made for the vault left: the second is queued behind the
+        // first at the look, and is the one that holds the thread after it.
+        let (first, second) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(())));
+        let held_first = first.lock().expect("hold the first gate");
+        let held_second = second.lock().expect("hold the second gate");
+        hold(&lane, 1, gated(1, &first));
+        assert!(lane.send(1, gated(2, &second)).is_ok());
+        assert_eq!(lane.look(Instant::now(), 2), Look::Busy);
+        drop(held_first);
+        assert_eq!(next(&lane, &wake), 1);
+        assert_eq!(
+            lane.look(Instant::now(), 2),
+            Look::Busy,
+            "the queued call is still to be served"
+        );
+        until("the second call to begin", || {
+            lane.held(Instant::now() + HELD_AFTER, 2)
+        });
+        assert_eq!(lane.look(Instant::now() + HELD_AFTER, 2), Look::Replaced);
+        assert_eq!(
+            lane.look(Instant::now(), 2),
+            Look::Idle,
+            "the new thread has nothing"
+        );
+        drop(held_second);
+        assert_eq!(next(&lane, &wake), 2);
+        until("the retired thread to end", || lane.retired() == 0);
+    }
+
+    #[test]
+    fn a_request_the_queue_refuses_is_not_counted_as_work() {
+        let wake = Wake::new().expect("wake");
+        let mut lane = Lane::start("test", 1, 64, &wake, || Gated).expect("start");
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        hold(&lane, 1, gated(1, &gate));
+        assert!(lane.send(1, free(2)).is_ok());
+        assert!(lane.send(1, free(3)).is_err(), "the queue is full");
+        drop(held);
+        assert_eq!(next(&lane, &wake), 1);
+        assert_eq!(next(&lane, &wake), 2);
+        until("the thread to count both served", || {
+            lane.look(Instant::now(), 1) == Look::Idle
         });
     }
 

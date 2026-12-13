@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::lane::{HELD_AFTER, Outbox, disk};
+use crate::lane::{HELD_AFTER, Look, Outbox, disk};
 use crate::pane::{DocId, EditorPane, PaneGroup};
 use crate::render::image::{Image, Limits, Want};
 
@@ -207,7 +207,8 @@ pub(crate) struct ImageDesk {
     /// The vault generation, counted by switches, that every request carries.
     vault: u64,
     /// When to look next whether a call made for a vault left behind holds the
-    /// lane: set at a switch, and kept while decodes are in flight.
+    /// lane: set at a switch, and kept while the lane's thread has requests left to
+    /// serve.
     held_check: Option<Instant>,
     next_ticket: u32,
     next_op: u32,
@@ -336,19 +337,20 @@ impl ImageDesk {
     }
 
     /// When due, look for a call that holds the lane for a vault the window has
-    /// left; replace moves the lane to a new thread when one has, and the decodes
-    /// in flight are wanted again there.
+    /// left; look moves the lane to a new thread when one has, and the decodes in
+    /// flight are wanted again there. Repeats while the thread has requests left.
     pub fn check_held(
         &mut self,
         now: Instant,
         groups: &mut [PaneGroup],
-        replace: &mut dyn FnMut(u64) -> bool,
+        look: &mut dyn FnMut(u64) -> Look,
     ) {
         if !self.held_check.is_some_and(|at| now >= at) {
             return;
         }
-        self.held_check = (!self.sent.is_empty()).then_some(now + HELD_AFTER);
-        if !replace(self.vault) {
+        let found = look(self.vault);
+        self.held_check = (found != Look::Idle).then_some(now + HELD_AFTER);
+        if found != Look::Replaced {
             return;
         }
         for sent in self.sent.drain(..) {
@@ -702,7 +704,7 @@ mod tests {
         let mut desk = ImageDesk::default();
         let t0 = Instant::now();
         desk.switched(t0);
-        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| false);
+        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| Look::Idle);
         assert_eq!(desk.check_at(), None, "nothing in flight to watch");
         // The note behind the front tab came back from the vault left at the switch.
         let back = groups[0].docs_mut().next().expect("the note behind");
@@ -783,15 +785,15 @@ mod tests {
         let mut asked = 0;
         desk.check_held(now, &mut groups, &mut |_| {
             asked += 1;
-            true
+            Look::Replaced
         });
         assert_eq!(asked, 0);
-        desk.check_held(now + HELD_AFTER, &mut groups, &mut |_| false);
+        desk.check_held(now + HELD_AFTER, &mut groups, &mut |_| Look::Busy);
         assert!(pump(&mut desk, &mut groups, 1).is_empty());
         // Moved: the new thread is asked for what the old one holds, in the order the
         // stores wanted it.
         let later = now + HELD_AFTER * 2 + Duration::from_millis(1);
-        desk.check_held(later, &mut groups, &mut |_| true);
+        desk.check_held(later, &mut groups, &mut |_| Look::Replaced);
         let resent = pump(&mut desk, &mut groups, 1);
         assert_eq!(resent.len(), MAX_DECODES);
         // The old thread's late answer still fills its key, and the second answer

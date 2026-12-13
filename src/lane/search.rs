@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::index::{Cut, Index, Listing, Progress};
 use crate::lane::file::MAX_FILE_BYTES;
 use crate::lane::vault::FolderListing;
-use crate::lane::{HELD_AFTER, Outbox, disk};
+use crate::lane::{HELD_AFTER, Look, Outbox, disk};
 use crate::palette::{Palette, PaletteAction, PaletteRow};
 use crate::search::{self, Cover, Hit, MAX_HITS, MIN_QUERY, Results, State};
 
@@ -656,14 +656,15 @@ impl SearchDesk {
     }
 
     /// When due, look for a call that holds the lane for a vault the window has
-    /// left; replace moves the lane to a new thread when one has. Returns whether a
-    /// query in flight stayed behind.
-    pub fn check_held(&mut self, now: Instant, replace: &mut dyn FnMut(u64) -> bool) -> bool {
+    /// left; look moves the lane to a new thread when one has. Repeats while the
+    /// thread has requests left. Returns whether a query in flight stayed behind.
+    pub fn check_held(&mut self, now: Instant, look: &mut dyn FnMut(u64) -> Look) -> bool {
         if !self.held_check.is_some_and(|at| now >= at) {
             return false;
         }
-        self.held_check = self.in_flight.is_some().then_some(now + HELD_AFTER);
-        if !replace(self.vault) {
+        let found = look(self.vault);
+        self.held_check = (found != Look::Idle).then_some(now + HELD_AFTER);
+        if found != Look::Replaced {
             return false;
         }
         // The new thread keeps no notes, and what the old one still answers is for
@@ -1459,7 +1460,7 @@ mod tests {
         let mut asked = None;
         let moved = desk.check_held(now + HELD_AFTER, &mut |vault| {
             asked = Some(vault);
-            true
+            Look::Replaced
         });
         assert!(moved, "the query in flight is made again");
         assert_eq!(asked, Some(left.vault), "asked under the open vault");
@@ -1475,14 +1476,23 @@ mod tests {
         // The new thread keeps nothing, so a close sends nothing to it.
         desk.close(&mut send);
         assert!(sent.try_recv().is_err());
-        // With no query in flight the next look is the last.
-        assert!(!desk.check_held(now + HELD_AFTER + HELD_AFTER, &mut |_| false));
+        // The new thread is looked at while it has work, and no more once it is
+        // idle.
+        let later = now + HELD_AFTER + HELD_AFTER;
+        assert!(!desk.check_held(later, &mut |_| Look::Busy));
+        assert_eq!(desk.check_at(), Some(later + HELD_AFTER));
+        assert!(!desk.check_held(later + HELD_AFTER, &mut |_| Look::Idle));
         assert_eq!(desk.check_at(), None);
-        // A lane that is not held keeps its query, looked at again while it runs.
+        // A scan for the vault left that has not held the thread long enough is
+        // looked at again, with no query made in the vault entered: one made
+        // later would wait behind it.
         desk.switched(now);
-        desk.query(&index, "alpha".into(), Vec::new(), &mut send);
-        assert!(!desk.check_held(now + HELD_AFTER, &mut |_| false));
+        assert!(!desk.check_held(now + HELD_AFTER, &mut |_| Look::Busy));
         assert_eq!(desk.check_at(), Some(now + HELD_AFTER + HELD_AFTER));
+        // A lane that is not held keeps its query, looked at again while it runs.
+        desk.query(&index, "alpha".into(), Vec::new(), &mut send);
+        assert!(!desk.check_held(now + HELD_AFTER + HELD_AFTER, &mut |_| Look::Busy));
+        assert_eq!(desk.check_at(), Some(now + HELD_AFTER * 3));
         std::fs::remove_dir_all(&root).ok();
     }
 

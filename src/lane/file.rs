@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::file::{self, DiskSnapshot, FileFormat};
 use crate::lane::vault::{FileWatch, Moved};
-use crate::lane::{HELD_AFTER, Outbox, disk};
+use crate::lane::{HELD_AFTER, Look, MAX_RETIRED, Outbox, disk};
 use crate::pane::{DocId, EditorPane, PaneGroup};
 use crate::platform::browser;
 use crate::platform::error::Result;
@@ -473,12 +473,20 @@ pub(crate) struct FileDesk {
     vault: u64,
     /// When to look next whether a call made for a vault left behind holds the
     /// lane. Set at a switch and when a request for such a vault goes out, and
-    /// kept while requests are in flight.
+    /// kept while the lane's thread has requests left to serve.
     held_check: Option<Instant>,
     /// The tree edit started, at most one. The documents inside an entry it renames
     /// or moves hold their loads, saves and checks until it answers, then make them
     /// at their new paths.
     entry: Option<EntryWork>,
+    /// The tree edits on threads the lane has left, at most one a thread. Each
+    /// still answers, and holds the documents inside its entry until then, but no
+    /// longer keeps the tree from its next edit.
+    left: Vec<EntryWork>,
+    /// The notes that documents from a vault left behind want saved and have
+    /// not sent yet, refilled each pump. A tab of the open vault reads such a
+    /// note once that save is on the lane, so the read queues behind the write.
+    leaving: Vec<PathBuf>,
     next_op: u32,
 }
 
@@ -579,40 +587,39 @@ impl FileDesk {
         self.entry.take_if(|work| !work.sent).map(|work| work.edit)
     }
 
-    /// When the frame loop should call check_due next.
+    /// When the frame loop should call check_held next.
     pub fn check_at(&self) -> Option<Instant> {
         self.held_check
     }
 
     /// When due, look for a call that holds the lane for a vault the window has
-    /// left; replace moves the lane to a new thread when one has, and says whether
-    /// it did.
+    /// left; look moves the lane to a new thread when one has. Repeats while the
+    /// thread has requests left.
     pub fn check_held(
         &mut self,
         now: Instant,
         groups: &mut [PaneGroup],
-        replace: &mut dyn FnMut(u64) -> bool,
+        look: &mut dyn FnMut(u64) -> Look,
     ) {
-        if self.check_due(now) && replace(self.vault) {
+        if !self.held_check.is_some_and(|at| now >= at) {
+            return;
+        }
+        let found = look(self.vault);
+        self.held_check = (found != Look::Idle).then_some(now + HELD_AFTER);
+        if found == Look::Replaced {
             self.replaced(groups);
         }
     }
 
-    /// Whether to look now whether the lane is held. The look repeats every
-    /// HELD_AFTER while requests are in flight.
-    fn check_due(&mut self, now: Instant) -> bool {
-        if !self.held_check.is_some_and(|at| now >= at) {
-            return false;
-        }
-        self.held_check = (!self.counts.sent.is_empty()).then_some(now + HELD_AFTER);
-        true
-    }
-
     /// The lane moved to a new thread. What was in flight stays with the old
     /// thread, which still answers it. The open documents ask for their reads
-    /// again on the new one.
+    /// again, and a tree edit out on the old thread makes way for the next.
     fn replaced(&mut self, groups: &mut [PaneGroup]) {
         self.counts.sent.clear();
+        let room = self.left.len() < MAX_RETIRED;
+        if let Some(work) = self.entry.take_if(|work| work.sent && room) {
+            self.left.push(work);
+        }
         let vault = self.vault;
         let here = self
             .departing
@@ -692,7 +699,13 @@ impl FileDesk {
         result: &std::result::Result<PathBuf, EntryError>,
         groups: &mut [PaneGroup],
     ) -> Option<EntryOp> {
-        let EntryWork { edit, .. } = self.entry.take_if(|work| work.sent && work.op == op)?;
+        let EntryWork { edit, .. } = match self.entry.take_if(|work| work.sent && work.op == op) {
+            Some(work) => work,
+            None => {
+                let k = self.left.iter().position(|work| work.op == op)?;
+                self.left.swap_remove(k)
+            }
+        };
         if result.is_ok()
             && let Some((from, to)) = edit.renames()
         {
@@ -760,6 +773,8 @@ impl FileDesk {
             vault,
             held_check,
             entry,
+            left,
+            leaving,
             ..
         } = self;
         let vault = *vault;
@@ -782,7 +797,20 @@ impl FileDesk {
             };
             work.sent = send(vault, request).is_ok();
         }
-        let held = |doc: &EditorPane| entry.as_ref().is_some_and(|work| work.holds(doc));
+        let held = |doc: &EditorPane| entry.iter().chain(left.iter()).any(|work| work.holds(doc));
+        leaving.clear();
+        leaving.extend(
+            groups
+                .iter()
+                .flat_map(PaneGroup::docs)
+                .chain(departing.iter().map(|d| &d.doc))
+                .filter(|doc| {
+                    doc.vault_tag(vault) != vault && doc.saving() && !doc.save_in_flight()
+                })
+                .filter_map(|doc| doc.path.clone()),
+        );
+        let awaited =
+            |doc: &EditorPane| doc.path.as_ref().is_some_and(|path| leaving.contains(path));
         let takes: [(Take, bool); 3] = [
             (EditorPane::take_save, true),
             (EditorPane::take_follow, false),
@@ -808,6 +836,7 @@ impl FileDesk {
             if let Some(doc) = groups.get_mut(g).and_then(PaneGroup::shown_doc_mut)
                 && doc.vault_tag(vault) == vault
                 && !held(doc)
+                && !awaited(doc)
                 && !counts.offer(doc, EditorPane::take_load, vault, send)
             {
                 return;
@@ -819,6 +848,7 @@ impl FileDesk {
             }
             if doc.vault_tag(vault) == vault
                 && !held(doc)
+                && !awaited(doc)
                 && !counts.offer(doc, EditorPane::take_load, vault, send)
             {
                 return;
@@ -1123,7 +1153,7 @@ mod tests {
         assert!(pump(&mut desk, &mut groups).is_empty());
         // Held past the limit, the lane moves to a new thread, and the edit goes
         // there.
-        desk.check_held(now + HELD_AFTER, &mut groups, &mut |_| true);
+        desk.check_held(now + HELD_AFTER, &mut groups, &mut |_| Look::Replaced);
         let sent = pump(&mut desk, &mut groups);
         assert!(
             matches!(sent.as_slice(), [Request::Entry { .. }]),
@@ -1720,7 +1750,7 @@ mod tests {
         // The lane moves to a new thread. The open vault's follow is asked again
         // there and the one left behind stays with the old thread. The save goes
         // out after the follow, at the path the file moved to.
-        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| true);
+        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| Look::Replaced);
         let again = tagged(&mut desk, &mut groups);
         assert!(
             matches!(again.as_slice(), [(1, Request::Follow { .. })]),
@@ -1807,6 +1837,46 @@ mod tests {
         desk.serve_inline(&mut groups, 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
         assert!(desk.departing().next().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_note_a_vault_left_behind_is_saving_is_read_after_that_save() {
+        let dir = temp_dir("read-after-left-save");
+        let (path, other) = (dir.join("n.md"), dir.join("other.md"));
+        std::fs::write(&path, "v1\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        let [mut old_a, old_b] = open(&path);
+        old_a.active_doc_mut().text.insert_str("typed ");
+        old_a.want_saves();
+        // The window moves to a vault that holds the same note, with it open in a
+        // tab, before the save has gone out.
+        let mut desk = FileDesk::default();
+        let mut new = [
+            PaneGroup::with_seed(old_a.next_seed()),
+            PaneGroup::with_seed(old_b.next_seed()),
+        ];
+        desk.leave(old_a, 0);
+        desk.leave(old_b, 1);
+        desk.switched(Instant::now());
+        new[0].open_or_focus(&other);
+        new[0].open_or_focus(&path);
+        let first = pump(&mut desk, &mut new);
+        assert!(
+            matches!(first.as_slice(), [Request::Load { path: read, .. }, Request::Save(job)]
+                if *read == other && job.path == path),
+            "the note being saved is not read yet"
+        );
+        // With the save on the lane the read goes out behind it, and the lane
+        // serves them in that order. It does not wait for the save's answer, which
+        // a held thread may never give.
+        let second = pump(&mut desk, &mut new);
+        assert!(matches!(second.as_slice(), [Request::Load { path: read, .. }] if *read == path));
+        for request in first.into_iter().chain(second) {
+            desk.answer(serve(request), &mut new, 2);
+        }
+        assert_eq!(new[0].text.text(), "typed v1\n");
+        assert!(!new[0].text.is_modified());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1998,6 +2068,20 @@ mod tests {
     }
 
     #[test]
+    fn the_look_for_a_hold_repeats_while_the_lane_has_work_the_desk_does_not_count() {
+        // A tree edit made in the vault left is still queued at the first look, so
+        // no call has held the lane yet, and the desk counts nothing in flight.
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        let mut desk = FileDesk::default();
+        let t0 = Instant::now();
+        desk.switched(t0);
+        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| Look::Busy);
+        assert_eq!(desk.check_at(), Some(t0 + HELD_AFTER * 2));
+        desk.check_held(t0 + HELD_AFTER * 2, &mut groups, &mut |_| Look::Idle);
+        assert_eq!(desk.check_at(), None);
+    }
+
+    #[test]
     fn a_tab_whose_text_is_not_read_yet_follows_an_outside_rename() {
         let moved = |from: &Path, to: &Path| Moved {
             from: from.to_path_buf(),
@@ -2090,6 +2174,75 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_edit_on_a_thread_the_lane_left_makes_way_and_still_answers() {
+        let dir = temp_dir("left-edit");
+        let (old_vault, new_vault) = (dir.join("old"), dir.join("new"));
+        let notes = old_vault.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&new_vault).unwrap();
+        std::fs::write(notes.join("a.md"), "a\n").unwrap();
+        let mut old = open(&notes.join("a.md"));
+        let mut desk = FileDesk::default();
+        // A folder's rename goes out, and then the note inside it is edited: its
+        // save waits for the rename's answer.
+        let journal = old_vault.join("journal");
+        let rename = EntryOp::Rename {
+            from: notes.clone(),
+            to: journal.clone(),
+            is_dir: true,
+        };
+        let renaming = desk.start_entry(rename.clone()).unwrap();
+        let mut out = pump(&mut desk, &mut old);
+        assert!(matches!(out.as_slice(), [Request::Entry { .. }]));
+        old[0].active_doc_mut().text.insert_str("edited ");
+        old[0].want_saves();
+        // The vault is switched with the rename still out on storage that does not
+        // answer. The edit is not handed back, and holds the tree for now.
+        let [old_a, old_b] = old;
+        let mut groups = [
+            PaneGroup::with_seed(old_a.next_seed()),
+            PaneGroup::with_seed(old_b.next_seed()),
+        ];
+        let t0 = Instant::now();
+        desk.leave(old_a, 0);
+        desk.leave(old_b, 1);
+        assert_eq!(desk.switched(t0), None);
+        assert!(desk.entry_pending());
+        desk.check_held(t0, &mut groups, &mut |_| Look::Replaced);
+        // The lane moves to a new thread, and the tree takes its next edit, which
+        // goes out there.
+        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| Look::Replaced);
+        assert!(!desk.entry_pending());
+        let made = EntryOp::NewNote(new_vault.join("b.md"));
+        let making = desk.start_entry(made.clone()).unwrap();
+        let mut fresh = pump(&mut desk, &mut groups);
+        assert!(
+            matches!(fresh.as_slice(), [Request::Entry { op, .. }] if *op == making),
+            "the note left inside the rename keeps its save back"
+        );
+        let Some(Answer::EntryDone { op, result }) = fresh.pop().map(serve) else {
+            panic!("the new note's answer");
+        };
+        assert_eq!(desk.entry_done(op, &result, &mut groups), Some(made));
+        assert!(new_vault.join("b.md").exists());
+        // The storage answers at last: the rename is made, the note held for its
+        // save follows it, and the save is written at the new path.
+        let Some(Answer::EntryDone { op, result }) = out.pop().map(serve) else {
+            panic!("the rename's answer");
+        };
+        assert_eq!(op, renaming);
+        assert_eq!(desk.entry_done(op, &result, &mut groups), Some(rename));
+        desk.serve_inline(&mut groups, 0);
+        assert_eq!(desk.saving(&groups), 0);
+        assert_eq!(
+            std::fs::read_to_string(journal.join("a.md")).unwrap(),
+            "edited a\n"
+        );
+        assert!(!notes.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_lane_held_by_the_vault_left_does_not_hold_the_new_vaults_tabs() {
         let dir = temp_dir("held");
         let old_note = dir.join("old.md");
@@ -2139,7 +2292,7 @@ mod tests {
         let mut asked = Vec::new();
         desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |vault| {
             asked.push(vault);
-            true
+            Look::Replaced
         });
         assert_eq!(asked, [1]);
         let mut fresh = Vec::new();
@@ -2208,8 +2361,8 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(settled.returned);
         assert_eq!((groups[0].tab_count(), groups[1].tab_count()), (1, 0));
-        // With nothing in flight the look for a hold lapses.
-        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| false);
+        // With nothing left on the lane's thread the look for a hold lapses.
+        desk.check_held(t0 + HELD_AFTER, &mut groups, &mut |_| Look::Idle);
         assert_eq!(desk.check_at(), None);
         // The retry goes out under the vault the note came from, and the look is
         // due again.

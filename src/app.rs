@@ -2791,15 +2791,15 @@ impl State {
             self.lanes.vault().check_held(now);
             let lanes = &mut self.lanes;
             self.files.check_held(now, &mut self.editors, &mut |vault| {
-                lanes.replace_held_file(now, vault)
+                lanes.look_file(now, vault)
             });
             self.pictures
                 .check_held(now, &mut self.editors, &mut |vault| {
-                    lanes.replace_held_image(now, vault)
+                    lanes.look_image(now, vault)
                 });
             if self
                 .searches
-                .check_held(now, &mut |vault| lanes.replace_held_search(now, vault))
+                .check_held(now, &mut |vault| lanes.look_search(now, vault))
             {
                 self.refresh_search();
             }

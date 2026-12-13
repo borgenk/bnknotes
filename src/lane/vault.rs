@@ -1573,6 +1573,7 @@ impl crate::lane::Core for Core {
                         out.begin(tag);
                         self.serve(request, &out);
                         out.end();
+                        out.served();
                     }
                     Next::Empty => break,
                     Next::Closed => {

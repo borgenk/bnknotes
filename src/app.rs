@@ -23,6 +23,7 @@ use crate::confirm::{self, Choice, Confirm, Subject};
 use crate::icon::ChipPx;
 use crate::index::{Caps, Cut, Index, Progress};
 use crate::lane::file::{FileDesk, Settled};
+use crate::lane::image::ImageDesk;
 use crate::lane::state::{Baked, Request as StateRequest, SessionDesk};
 use crate::lane::{self, Lanes, Pass};
 use crate::menu::{Menu, MenuAction, MenuItem};
@@ -624,6 +625,8 @@ struct State {
     sessions: SessionDesk,
     /// The file requests in flight, and the documents held for their saves.
     files: FileDesk,
+    /// The picture decodes in flight, and the copies and pastes waiting on them.
+    pictures: ImageDesk,
     /// Where the window's way out stands once its close is taken.
     quit: Quit,
     /// What the loop waits on, rebuilt in place each pass.
@@ -1236,6 +1239,7 @@ impl State {
             lanes,
             sessions: SessionDesk::default(),
             files: FileDesk::default(),
+            pictures: ImageDesk::default(),
             quit: Quit::Running,
             poll: PollSet::new(),
             state_op: 0,
@@ -1718,6 +1722,7 @@ impl State {
             self.editors[g].set_scale(scale, body_size);
         }
         self.lanes.vault().open(&root, layout.expanded.clone(), now);
+        self.pictures.switched(now);
         if let Some(edit) = self.files.switched(now) {
             let path = match &edit {
                 tree::EntryOp::NewNote(path) | tree::EntryOp::NewFolder(path) => path,
@@ -1958,6 +1963,10 @@ impl State {
         let Some(raw) = self.image_path_at(i, ls) else {
             return;
         };
+        // A picture still to come has nothing to show yet.
+        if self.editors[i].images.get(&raw).is_none() {
+            return;
+        }
         self.image_view = Some(ImageView { pane: i, raw });
         self.dirty = true;
     }
@@ -2518,9 +2527,10 @@ impl State {
                 lane::Answer::File(lane::file::Answer::PictureWritten {
                     doc,
                     replaces,
+                    image,
                     result,
                 }) => {
-                    self.picture_written(doc, replaces, result);
+                    self.picture_written(doc, replaces, image, result);
                 }
                 lane::Answer::File(lane::file::Answer::EntryDone { op, result }) => {
                     self.entry_done(op, result);
@@ -2535,6 +2545,7 @@ impl State {
                     let settled = self.files.answer(answer, &mut self.editors, shown);
                     self.vault_pass.files.merge(settled);
                 }
+                lane::Answer::Image(answer) => self.apply_image(answer),
             }
         }
         self.finish_vault_pass();
@@ -2543,6 +2554,31 @@ impl State {
             self.dirty = true;
         }
         self.send_session();
+    }
+
+    /// Take one image lane answer: a picture for a note, a copy's file for the
+    /// clipboard, or a paste's decode before its write.
+    fn apply_image(&mut self, answer: lane::image::Answer) {
+        use lane::image::Answer;
+        match answer {
+            Answer::Decoded {
+                store,
+                key,
+                epoch,
+                ticket,
+                result,
+            } => {
+                if self
+                    .pictures
+                    .decoded(store, &key, epoch, ticket, result, &mut self.editors)
+                {
+                    self.dirty = true;
+                }
+            }
+            Answer::BytesDecoded { op, result } => self.picture_decoded(op, result),
+            Answer::Bytes { op, result } => self.picture_bytes(op, result),
+            Answer::RealPath { op, result } => self.picture_path(op, result),
+        }
     }
 
     /// Take one vault answer: listings merge into the index, tabs ask to follow what
@@ -2776,6 +2812,10 @@ impl State {
             self.files.check_held(now, &mut self.editors, &mut |vault| {
                 lanes.replace_held_file(now, vault)
             });
+            self.pictures
+                .check_held(now, &mut self.editors, &mut |vault| {
+                    lanes.replace_held_image(now, vault)
+                });
             self.pump_files(now);
             self.step_quit(now);
             // Pace to the compositor's clock: only draw when no frame callback is
@@ -2784,6 +2824,8 @@ impl State {
             if self.configured && self.dirty && self.frame_callback == 0 && self.render_frame()? {
                 self.dirty = false;
             }
+            // After layout, which is where a note looks up its pictures.
+            self.pump_images(now);
             if done(self) {
                 return Ok(());
             }
@@ -3120,8 +3162,12 @@ impl State {
                 self.body_size,
             );
         }
-        // A picture opened over the window covers all of it, chrome included: it is
-        // the one thing being looked at, so everything else gets out of the way.
+        // A picture opened over the window covers all of it, chrome included. The
+        // store keeps it ahead of the note's other pictures wherever the note is
+        // scrolled.
+        if let Some(view) = &self.image_view {
+            self.editors[view.pane].images.shown(&view.raw);
+        }
         if let Some(view) = &self.image_view
             && let Some(size) = self.editors[view.pane].images.dimensions(&view.raw)
         {
@@ -3756,6 +3802,16 @@ impl State {
             });
     }
 
+    /// Send the pictures the notes want decoded, the ones on screen first.
+    fn pump_images(&mut self, now: Instant) {
+        let shown = if self.panes.second_open { 2 } else { 1 };
+        let lanes = &self.lanes;
+        self.pictures
+            .pump(&mut self.editors, shown, now, &mut |tag, request| {
+                lanes.send_image(tag, request)
+            });
+    }
+
     /// The window was asked to close. Every document is asked to save first; the
     /// window waits for those saves when they keep all the text, and asks
     /// otherwise. A request while a question is up changes nothing.
@@ -4028,6 +4084,7 @@ impl State {
             slot,
             self.lanes.vault_check_at().map(until),
             self.files.check_at().map(until),
+            self.pictures.check_at().map(until),
             self.quit.deadline().map(until),
         ]
         .into_iter()

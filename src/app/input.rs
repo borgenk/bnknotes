@@ -288,6 +288,8 @@ impl State {
         // idle (no 500ms blink wake-ups while unfocused).
         self.caret.focus_out();
         self.dirty = true;
+        // A copy made in another window is later than one still waiting here.
+        self.pictures.cancel_copy();
         // Turning to another window is the user done with this one for now, so it
         // does not wait out the idle window: what they typed is on its way to disk
         // by the time they are reading it somewhere else.

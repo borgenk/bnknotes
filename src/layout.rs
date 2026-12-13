@@ -74,7 +74,7 @@ use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metric
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
 use crate::platform::shape;
-use crate::render::image::ImageStore;
+use crate::render::image::{ImageStore, Lookup};
 use crate::rope::Rope;
 use crate::scale::Scale;
 
@@ -98,6 +98,9 @@ const LIST_NEST_INDENT: i32 = 18;
 /// Vertical breathing room above and below a rendered block image, so it does not
 /// butt against the lines around it. Part of the image line's box height.
 const IMAGE_PAD_Y: i32 = 8;
+
+/// How many body lines tall a picture's placeholder is while its size is unknown.
+const PLACEHOLDER_LINES: i32 = 3;
 
 /// Extra pixels around a drawn task checkbox that still count as clicking it,
 /// so the small square is comfortable to hit.
@@ -263,6 +266,9 @@ pub struct ImageBox {
     /// True while the corner button has this picture's source pinned open, so the
     /// button stays drawn to close it again.
     pub pinned: bool,
+    /// The picture's pixels are still to come from the image lane: the box draws a
+    /// placeholder.
+    pub pending: bool,
 }
 
 impl ImageBox {
@@ -2374,15 +2380,10 @@ fn lay_line(
             };
         }
         if let Some(link) = markdown::standalone_image(&line)
-            && let Some((iw, ih)) = ctx.images.dimensions(&line[link.path.0..link.path.1])
+            && let Some((width, height, pending)) =
+                picture_box(ctx, &line[link.path.0..link.path.1])
         {
             carry.list_depth = None;
-            let column = if ctx.wrap_width > 0 {
-                ctx.wrap_width
-            } else {
-                iw as i32
-            };
-            let (width, height) = fit_image(iw, ih, column);
             let image = ImageBox {
                 path_start: ls + link.path.0,
                 path_end: ls + link.path.1,
@@ -2391,6 +2392,7 @@ fn lay_line(
                 pad_y: ctx.scale.px(IMAGE_PAD_Y),
                 selected: ctx.image_ui.selected == Some(ls),
                 pinned: ctx.image_ui.raw == Some(ls),
+                pending,
             };
             let inside = active_reveals_image_source(ctx.active, ls, le);
             if (inside && !ctx.image_ui.dragging) || ctx.image_ui.raw == Some(ls) {
@@ -3153,6 +3155,33 @@ impl LineIndex {
         let (start, end) = (start.min(n), end.min(n));
         self.tops[end.max(start)] - self.tops[start]
     }
+}
+
+/// The size picture key lays out at, and whether its pixels are still to come.
+/// One not decoded yet is a placeholder as wide as the column and three body
+/// lines tall. A missing picture is None.
+fn picture_box(ctx: &LayoutCtx, key: &str) -> Option<(i32, i32, bool)> {
+    let pending = match ctx.images.lookup(key) {
+        Lookup::Ready => false,
+        Lookup::Pending => true,
+        Lookup::Missing => return None,
+    };
+    if let Some((iw, ih)) = ctx.images.dimensions(key) {
+        let column = if ctx.wrap_width > 0 {
+            ctx.wrap_width
+        } else {
+            iw as i32
+        };
+        let (width, height) = fit_image(iw, ih, column);
+        return Some((width, height, pending));
+    }
+    let height = PLACEHOLDER_LINES * ctx.fonts.metrics(ctx.body_size).line_height;
+    let width = if ctx.wrap_width > 0 {
+        ctx.wrap_width
+    } else {
+        4 * height
+    };
+    Some((width, height, true))
 }
 
 /// Display size for an image of intrinsic size `iw` x `ih` shown in a `column`

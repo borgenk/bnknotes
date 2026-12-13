@@ -9,6 +9,7 @@ use crate::config::{self, Config};
 use crate::icon::{self, ChipPx, VaultIcon};
 use crate::lane::Outbox;
 use crate::lane::disk::{self, FileLock};
+use crate::lane::image::MAX_PICTURE_BYTES;
 use crate::platform::error::{Error, Result};
 use crate::render::image::{self, Image, Limits};
 use crate::store::{self, Session};
@@ -210,21 +211,14 @@ fn load_config(path: &Path) -> Config {
 
 /// The config file's text, None when there is no file yet. The size is checked
 /// before the read allocates, so a huge file (a note saved over the config by
-/// accident) is refused rather than read in.
+/// accident) is refused, as is anything that is not a regular file.
 fn read_config(path: &Path) -> Result<Option<String>> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > config::CONFIG_MAX_BYTES => {
-            return Err(Error::msg("config file is too large to be a config"));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    let Some((bytes, _)) = disk::read_regular(path, config::CONFIG_MAX_BYTES)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| Error::msg("the config is not UTF-8 text"))
 }
 
 /// Name vault in the config file at path, creating the file and its folder for the
@@ -254,8 +248,8 @@ fn add_vault(path: &Path, vault: &Path) -> Result<()> {
 /// on a missing, unreadable, corrupt or wrong-version file. Reads need no lock: a
 /// save is an atomic rename.
 fn load_session(path: &Path) -> Session {
-    match std::fs::read(path) {
-        Ok(bytes) => store::decode(&bytes)
+    match disk::read_regular(path, store::MAX_BYTES) {
+        Ok(Some((bytes, _))) => store::decode(&bytes)
             .map(Session::sanitized)
             .unwrap_or_else(|e| {
                 eprintln!(
@@ -264,7 +258,7 @@ fn load_session(path: &Path) -> Session {
                 );
                 Session::default()
             }),
-        Err(e) if e.kind() == ErrorKind::NotFound => Session::default(),
+        Ok(None) => Session::default(),
         Err(e) => {
             eprintln!("bnknotes: cannot read state file {}: {e}", path.display());
             Session::default()
@@ -339,7 +333,9 @@ fn clear_icon(dir: &Path, vault: &Path, source: &Path) -> Result<()> {
 /// Read icon's picture and bake it at px. Fails when the file has moved, been
 /// deleted, or no longer decodes.
 fn bake_icon(icon: &VaultIcon, px: ChipPx) -> Result<Baked> {
-    let bytes = std::fs::read(&icon.source)?;
+    let Some((bytes, _)) = disk::read_regular(&icon.source, MAX_PICTURE_BYTES)? else {
+        return Err(Error::msg("the picture is gone"));
+    };
     let picture = Image::decode(&bytes, Limits::default())?;
     bake(&picture, icon, px).ok_or_else(|| Error::msg("the picture has no square to show"))
 }
@@ -700,6 +696,40 @@ mod tests {
         let huge = "# padding\n".repeat(config::CONFIG_MAX_BYTES as usize);
         let path = config_with("huge", &huge);
         assert_eq!(load_config(&path).vaults, Config::default().vaults);
+    }
+
+    unsafe extern "C" {
+        fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+    }
+
+    #[test]
+    fn a_state_file_or_icon_that_is_no_file_is_refused_without_waiting() {
+        let dir = tmp_dir("no-file");
+        // A fifo with no writer: a blocking open of it would never return.
+        for name in [store::FILENAME, config::FILENAME, "icon.png"] {
+            let c = std::ffi::CString::new(dir.join(name).to_str().unwrap()).unwrap();
+            // SAFETY: c is a valid NUL-terminated path.
+            assert_eq!(unsafe { mkfifo(c.as_ptr(), 0o600) }, 0);
+        }
+        assert_eq!(load_session(&dir.join(store::FILENAME)), Session::default());
+        let (config, session) = startup(Some(&dir));
+        assert_eq!(session, Session::default());
+        assert_eq!(config.vaults, Config::default().vaults);
+        let icon = |name: &str| VaultIcon {
+            source: dir.join(name),
+            x: 0,
+            y: 0,
+            side: 16,
+        };
+        let refused = |name: &str| bake_icon(&icon(name), PX).map(|_| ()).map_err(text);
+        assert_eq!(refused("icon.png"), Err("not a regular file".to_string()));
+        assert_eq!(refused("gone.png"), Err("the picture is gone".to_string()));
+        // A state file past the bound is not read in.
+        let big = dir.join("big.bin");
+        let file = std::fs::File::create(&big).expect("create");
+        file.set_len(store::MAX_BYTES + 1).expect("a sparse file");
+        assert_eq!(load_session(&big), Session::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

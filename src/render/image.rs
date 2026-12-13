@@ -11,7 +11,7 @@
 //! above that as a hard backstop, so an absurd size is refused even sooner.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use zune_core::options::DecoderOptions;
@@ -25,6 +25,13 @@ pub struct Image {
     pub pixels: Vec<u32>,
     pub width: u32,
     pub height: u32,
+}
+
+/// Its size, without the pixels.
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}x{})", self.width, self.height)
+    }
 }
 
 /// Caps applied before decoding to bound work and memory on hostile or malformed
@@ -169,8 +176,6 @@ enum Format {
 impl Format {
     const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF];
-    /// The most leading bytes sniff needs to see: the longer signature.
-    const SNIFF_LEN: usize = Self::PNG.len();
 
     const ALL: [Format; 2] = [Format::Png, Format::Jpeg];
 
@@ -320,42 +325,112 @@ const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
-/// A cache of decoded inline images, keyed by the destination path exactly as
-/// written in the document. Each referenced image is read and decoded at most
-/// once; a repeated path or a redraw is a cache hit. Relative paths resolve
-/// against the document's directory. A path that fails to read or decode is kept
-/// as a negative entry so a broken link is not retried on every frame.
-///
-/// The store owns the decoded pixels; the layout layer borrows it to size image
-/// lines, and the painter borrows it to blit them.
+/// What the store holds for a picture key, as a layout sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// Decoded and in memory: the picture draws.
+    Ready,
+    /// Wanted or with the image lane, or decoded once and evicted for the budget:
+    /// a placeholder holds the picture's place.
+    Pending,
+    /// No candidate file is a picture the editor can draw, or a name that came in
+    /// by an edit is still being looked for: the line stays source text.
+    Missing,
+}
+
+/// How a picture key lays out while the image lane looks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waiting {
+    /// As a placeholder: a picture the note had when it was opened.
+    Placeholder,
+    /// As source text, the way a missing picture lays out: a name that came in by
+    /// an edit, which may be half typed and name no file.
+    Source,
+}
+
+/// What an answer from the image lane did to the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fulfilled {
+    /// Nothing on screen changes: the answer was for an older epoch or for a key
+    /// no longer pending, or a name laid out as source text turned out missing.
+    Unchanged,
+    /// A picture came back at the size it was laid out at: it draws, and the note
+    /// keeps its geometry.
+    Drawn,
+    /// A picture arrived where a placeholder stood, or a key turned out missing:
+    /// the note's geometry changed.
+    Reshaped,
+}
+
+/// A picture key the store wants decoded: the candidate files in the order the
+/// key resolves to them, under the store's epoch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Want {
+    pub key: String,
+    pub epoch: u32,
+    pub candidates: Vec<PathBuf>,
+}
+
+/// One key's entry. source is the file that answered the key, for Copy image and
+/// Copy image path; a picture made in memory has none.
+enum Slot {
+    /// Wanted or with the image lane. A picture decoded before and evicted keeps
+    /// its size, so the note keeps its geometry while it is decoded again.
+    Pending {
+        size: Option<(u32, u32)>,
+        source: Option<PathBuf>,
+        waiting: Waiting,
+    },
+    Ready {
+        image: Image,
+        source: Option<PathBuf>,
+    },
+    /// Evicted for the budget, and asked for again when the viewport shows it.
+    Evicted {
+        size: (u32, u32),
+        source: Option<PathBuf>,
+    },
+    Missing,
+}
+
+/// The decoded inline pictures of one note, keyed by the destination path as
+/// written. The store does no I/O: a key seen for the first time becomes a want for
+/// the image lane, whose answer fulfills it with a picture or a negative entry.
 pub struct ImageStore {
     /// The document's directory, that relative image paths resolve against.
-    /// `None` for an unsaved buffer, where only absolute paths resolve.
+    /// None for an unsaved buffer, where only absolute paths resolve.
     dir: Option<PathBuf>,
-    /// The vault root, the base for attachment lookups. A relative path
-    /// missing beside the note is looked for here and under its attachment folders,
-    /// so a bare embed name like `Pasted image ….png` resolves. `None` disables the
-    /// vault fallback (the buffer has no vault).
+    /// The vault root, the base for attachment lookups. A relative path missing
+    /// beside the note is looked for here and under its attachment folders, so a
+    /// bare embed name resolves. None disables the vault fallback.
     vault: Option<PathBuf>,
-    /// Decoded images by raw path. A `None` value is a negative entry: the path
-    /// was tried and could not be read or decoded.
-    cache: HashMap<String, Option<Image>>,
-    /// The paths of the decoded images, oldest first, and the pixels they hold:
-    /// the accounting behind [`Self::trim`].
+    cache: HashMap<String, Slot>,
+    /// The keys of the decoded pictures, oldest first, and the pixels they hold:
+    /// the accounting behind trim.
     order: VecDeque<String>,
     pixels: usize,
-    /// Decoded pixels this store keeps before it evicts, [`PIXEL_BUDGET`] outside
+    /// Decoded pixels this store keeps before it evicts, PIXEL_BUDGET outside
     /// tests.
     budget: usize,
+    /// Pending keys not yet handed to the lane, in the order they were asked for.
+    wants: VecDeque<String>,
+    /// How many keys are pending, at most MAX_PENDING.
+    pending: usize,
+    /// Moves on whenever the paths keys resolve to may have changed; an answer to
+    /// a want of an older epoch is dropped.
+    epoch: u32,
     limits: Limits,
 }
 
 /// Total decoded pixels the store holds before it starts evicting: 512 MiB of
-/// ARGB8888. [`Limits`] bounds one picture (8192 square, 256 MiB decoded); this
-/// bounds a note that embeds several of them, which is the one place a legitimate
-/// document can run the process out of memory. An evicted path is decoded again the
-/// next time a layout references it, so eviction costs work, never content.
+/// ARGB8888. The pictures the viewport showed longest ago go first. An evicted
+/// picture keeps its size and is decoded again when the viewport shows it.
 const PIXEL_BUDGET: usize = 512 * 1024 * 1024 / 4;
+
+/// The keys one store may have pending at once, which bounds what a note's text
+/// can ask of the image lane. A key past it reads as missing, and is looked up
+/// again at the next scan of the note.
+const MAX_PENDING: usize = 4096;
 
 /// Attachment subfolders tried under the vault root when a relative embed name is
 /// not beside the note: the folder names notes apps commonly default to. The vault
@@ -363,8 +438,8 @@ const PIXEL_BUDGET: usize = 512 * 1024 * 1024 / 4;
 pub(crate) const ATTACHMENT_DIRS: [&str; 3] = ["attachments", "assets", "@attachment"];
 
 impl ImageStore {
-    /// An empty store resolving relative paths against `dir` (or only absolute
-    /// paths when `dir` is `None`). The cache allocates nothing until used.
+    /// An empty store resolving relative paths against dir (or only absolute paths
+    /// when dir is None). The cache allocates nothing until used.
     pub fn new(dir: Option<PathBuf>) -> Self {
         Self {
             dir,
@@ -373,66 +448,83 @@ impl ImageStore {
             order: VecDeque::new(),
             pixels: 0,
             budget: PIXEL_BUDGET,
+            wants: VecDeque::new(),
+            pending: 0,
+            epoch: 0,
             limits: Limits::default(),
         }
     }
 
-    /// Hold `image` under `key` for the renderer to find, for a picture that was made
-    /// rather than read: a vault chip's baked icon has no file of its own, but it is
-    /// drawn the way every other image is, so it is stored the way every other image
-    /// is. `key` is the caller's to keep unique and to [`remove`](Self::remove).
+    /// Hold image under key for the renderer to find, for a picture that is made
+    /// and not read, such as a vault chip's baked icon. key is the caller's to keep
+    /// unique and to remove.
     pub fn insert(&mut self, key: String, image: Image) {
-        self.store(key, Some(image));
+        self.store(key, Some((image, None)));
     }
 
-    /// Drop what [`insert`](Self::insert) put under `key`, once nothing draws it.
+    /// Hold image, already decoded from the file at source, under key: a pasted
+    /// picture, drawn at once without a read.
+    pub fn insert_file(&mut self, key: String, image: Image, source: PathBuf) {
+        self.store(key, Some((image, Some(source))));
+    }
+
+    /// Drop what insert put under key, once nothing draws it.
     pub fn remove(&mut self, key: &str) {
         self.forget(key);
     }
 
-    /// Put `decoded` under `key`, replacing whatever was there, and evict down to
-    /// the budget. The one way an entry enters the cache, so the pixel accounting
-    /// cannot be bypassed.
-    fn store(&mut self, key: String, decoded: Option<Image>) {
+    /// Put a decoded picture or a negative entry under key, replacing whatever was
+    /// there, and evict down to the budget. The one way a picture enters the cache,
+    /// so the pixel accounting cannot be bypassed.
+    fn store(&mut self, key: String, decoded: Option<(Image, Option<PathBuf>)>) {
         self.forget(&key);
-        if let Some(img) = &decoded {
-            self.pixels += img.pixels.len();
-            self.order.push_back(key.clone());
-        }
-        self.cache.insert(key, decoded);
+        let slot = match decoded {
+            Some((image, source)) => {
+                self.pixels += image.pixels.len();
+                self.order.push_back(key.clone());
+                Slot::Ready { image, source }
+            }
+            None => Slot::Missing,
+        };
+        self.cache.insert(key, slot);
         self.trim();
     }
 
-    /// Drop `key`'s entry and everything it accounted for. A negative entry costs
-    /// no pixels and holds no place in the order.
+    /// Drop key's entry and everything it accounted for.
     fn forget(&mut self, key: &str) {
-        if let Some(Some(img)) = self.cache.remove(key) {
-            self.pixels -= img.pixels.len();
-            if let Some(i) = self.order.iter().position(|k| k == key) {
-                self.order.remove(i);
+        match self.cache.remove(key) {
+            Some(Slot::Ready { image, .. }) => {
+                self.pixels -= image.pixels.len();
+                if let Some(i) = self.order.iter().position(|k| k == key) {
+                    self.order.remove(i);
+                }
             }
+            Some(Slot::Pending { .. }) => self.pending -= 1,
+            _ => {}
         }
     }
 
-    /// Evict decoded images, oldest first, until the store is back inside its
-    /// budget. The most recent image is never evicted, so a single picture larger
-    /// than the whole budget still draws.
+    /// Evict decoded pictures, oldest first, until the store is back inside its
+    /// budget. The most recent picture is never evicted, so a single picture
+    /// larger than the whole budget still draws.
     fn trim(&mut self) {
         while self.pixels > self.budget && self.order.len() > 1 {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some(Some(img)) = self.cache.remove(&oldest) {
-                self.pixels -= img.pixels.len();
+            if let Some(slot) = self.cache.get_mut(&oldest)
+                && let Slot::Ready { image, source } = slot
+            {
+                self.pixels -= image.pixels.len();
+                let size = (image.width, image.height);
+                let source = source.take();
+                *slot = Slot::Evicted { size, source };
             }
         }
     }
 
-    /// Point the store at the vault root, the base for attachment lookups,
-    /// so a relative embed name resolves against the vault and its attachment
-    /// folders as well as the note's directory. Clears the cache when the root
-    /// actually changes, since a name that failed to resolve before may now be
-    /// found (and vice versa).
+    /// Point the store at the vault root, the base for attachment lookups. A new
+    /// root clears the cache, since a name may resolve differently under it.
     pub fn set_vault(&mut self, vault: Option<PathBuf>) {
         if self.vault != vault {
             self.vault = vault;
@@ -440,11 +532,25 @@ impl ImageStore {
         }
     }
 
-    /// The note, or a folder above it, was renamed where it is: resolve paths
-    /// against dir from now on. What is decoded stays, since each path still names
-    /// the same file, and the renderer draws from it without a rescan.
-    pub fn follow_rename(&mut self, dir: Option<PathBuf>) {
+    /// The note, or a folder above it, was renamed from from to to: resolve paths
+    /// against dir from now on. What is decoded stays, the files that answered are
+    /// named by their new paths, and a key still pending is asked for again.
+    pub fn follow_rename(&mut self, dir: Option<PathBuf>, from: &Path, to: &Path) {
         self.dir = dir;
+        for slot in self.cache.values_mut() {
+            let (Slot::Pending { source, .. }
+            | Slot::Ready { source, .. }
+            | Slot::Evicted { source, .. }) = slot
+            else {
+                continue;
+            };
+            if let Some(path) = source
+                && let Ok(rest) = path.strip_prefix(from)
+            {
+                *path = to.join(rest);
+            }
+        }
+        self.next_epoch();
     }
 
     /// The note, or a folder above it, moved to another folder: resolve paths
@@ -459,32 +565,159 @@ impl ImageStore {
         self.cache.clear();
         self.order.clear();
         self.pixels = 0;
+        self.wants.clear();
+        self.pending = 0;
+        self.next_epoch();
     }
 
-    /// Decode `raw_path` unless it has already been attempted, caching the result
-    /// (a decoded image or a negative entry). Cheap to call every layout: a hit
-    /// returns at once, so only a newly referenced path does any I/O.
-    pub fn ensure(&mut self, raw_path: &str) {
-        if self.cache.contains_key(raw_path) {
-            return;
+    /// Move to a new epoch, so answers to the wants already handed out are
+    /// dropped, and want every key still pending again.
+    fn next_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.wants.clear();
+        let pending = self
+            .cache
+            .iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Pending { .. }))
+            .map(|(key, _)| key.clone());
+        self.wants.extend(pending);
+    }
+
+    /// What the store holds for key, recording a want the first time it is asked,
+    /// to lay out as waiting says until it is answered. Past MAX_PENDING a new key
+    /// reads as missing and records nothing.
+    pub fn ensure(&mut self, key: &str, waiting: Waiting) -> Lookup {
+        if !self.cache.contains_key(key) && self.pending < MAX_PENDING {
+            self.cache.insert(
+                key.to_string(),
+                Slot::Pending {
+                    size: None,
+                    source: None,
+                    waiting,
+                },
+            );
+            self.pending += 1;
+            self.wants.push_back(key.to_string());
         }
-        let decoded = self.load(raw_path);
-        self.store(raw_path.to_string(), decoded);
+        self.lookup(key)
     }
 
-    #[expect(clippy::disallowed_methods, reason = "moves to the image lane")]
-    fn load(&self, raw_path: &str) -> Option<Image> {
-        self.candidates(raw_path).into_iter().find_map(|cand| {
-            let bytes = std::fs::read(&cand).ok()?;
-            Image::decode(&bytes, self.limits).ok()
-        })
+    /// The viewport shows key's picture. Decoded, it becomes the last in line to
+    /// be evicted. Evicted, it is asked for again, within MAX_PENDING, and holds
+    /// its place at its old size until it is back.
+    pub fn shown(&mut self, key: &str) {
+        match self.cache.get_mut(key) {
+            Some(Slot::Ready { .. }) => {
+                let last = self.order.len().saturating_sub(1);
+                if let Some(k) = self.order.iter().position(|o| o == key)
+                    && k != last
+                    && let Some(name) = self.order.remove(k)
+                {
+                    self.order.push_back(name);
+                }
+            }
+            Some(slot @ Slot::Evicted { .. }) if self.pending < MAX_PENDING => {
+                if let Slot::Evicted { size, source } = slot {
+                    let (size, source) = (*size, source.take());
+                    *slot = Slot::Pending {
+                        size: Some(size),
+                        source,
+                        waiting: Waiting::Placeholder,
+                    };
+                }
+                self.pending += 1;
+                self.wants.push_back(key.to_string());
+            }
+            _ => {}
+        }
     }
 
-    /// The filesystem paths to try for `raw_path`, in order. An absolute path is
-    /// used as-is. A relative path resolves first against the note's own directory,
-    /// then (when a vault is set) against the vault root and its attachment
-    /// subfolders, so a bare `Pasted image ….png` is found wherever the vault filed
-    /// it. Duplicate bases (a note that sits at the vault root) collapse to one try.
+    /// What the store holds for key, without recording anything. A key never
+    /// asked for reads as missing.
+    pub fn lookup(&self, key: &str) -> Lookup {
+        match self.cache.get(key) {
+            Some(Slot::Ready { .. }) => Lookup::Ready,
+            Some(Slot::Pending {
+                size: None,
+                waiting: Waiting::Source,
+                ..
+            })
+            | Some(Slot::Missing)
+            | None => Lookup::Missing,
+            Some(Slot::Pending { .. } | Slot::Evicted { .. }) => Lookup::Pending,
+        }
+    }
+
+    /// Ask again for every key still pending, under a new epoch, for a note whose
+    /// answers were dropped while it was not open in a pane.
+    pub fn ask_again(&mut self) {
+        self.next_epoch();
+    }
+
+    /// Whether any want waits to go to the image lane.
+    pub fn has_wants(&self) -> bool {
+        !self.wants.is_empty()
+    }
+
+    /// Hand at most room wants to out, oldest first, with their candidate files.
+    pub fn take_wants(&mut self, out: &mut Vec<Want>, room: usize) {
+        for _ in 0..room {
+            let Some(key) = self.wants.pop_front() else {
+                return;
+            };
+            if matches!(self.cache.get(&key), Some(Slot::Pending { .. })) {
+                let candidates = self.candidates(&key);
+                out.push(Want {
+                    key,
+                    epoch: self.epoch,
+                    candidates,
+                });
+            }
+        }
+    }
+
+    /// Want key again, still pending, when its request was lost with a lane
+    /// thread that was replaced. A late answer from that thread is taken if it
+    /// comes first; the second finds the key decoded and is dropped.
+    pub fn want_again(&mut self, key: &str) {
+        if matches!(self.cache.get(key), Some(Slot::Pending { .. }))
+            && !self.wants.iter().any(|k| k == key)
+        {
+            self.wants.push_back(key.to_string());
+        }
+    }
+
+    /// The image lane's answer to a want of epoch: the picture and the file it was
+    /// read from, or None when no candidate was one.
+    pub fn fulfill(&mut self, key: &str, epoch: u32, found: Option<(Image, PathBuf)>) -> Fulfilled {
+        if epoch != self.epoch {
+            return Fulfilled::Unchanged;
+        }
+        let Some(Slot::Pending { size, waiting, .. }) = self.cache.get(key) else {
+            return Fulfilled::Unchanged;
+        };
+        let outcome = match (size, &found) {
+            (None, None) if *waiting == Waiting::Source => Fulfilled::Unchanged,
+            (Some(size), Some((image, _))) if *size == (image.width, image.height) => {
+                Fulfilled::Drawn
+            }
+            _ => Fulfilled::Reshaped,
+        };
+        self.store(
+            key.to_string(),
+            found.map(|(image, source)| (image, Some(source))),
+        );
+        outcome
+    }
+
+    /// The limits a picture of this store is decoded under.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// The filesystem paths to try for raw_path, in order. A relative path resolves
+    /// against the note's own folder, then the vault root and its attachment
+    /// subfolders. Duplicate bases collapse to one try.
     fn candidates(&self, raw_path: &str) -> Vec<PathBuf> {
         let path = Path::new(raw_path);
         if path.is_absolute() {
@@ -512,52 +745,37 @@ impl ImageStore {
         out
     }
 
-    /// The decoded image for `raw_path`, if it decoded successfully.
-    pub fn get(&self, raw_path: &str) -> Option<&Image> {
-        self.cache.get(raw_path).and_then(Option::as_ref)
+    /// The decoded image for key, if it is in memory.
+    pub fn get(&self, key: &str) -> Option<&Image> {
+        match self.cache.get(key) {
+            Some(Slot::Ready { image, .. }) => Some(image),
+            _ => None,
+        }
     }
 
-    /// The intrinsic pixel size of `raw_path`'s decoded image, if available.
-    pub fn dimensions(&self, raw_path: &str) -> Option<(u32, u32)> {
-        self.get(raw_path).map(|img| (img.width, img.height))
+    /// The pixel size key's picture is laid out at: decoded, or decoded once and
+    /// evicted since. None for a picture not decoded yet or missing.
+    pub fn dimensions(&self, key: &str) -> Option<(u32, u32)> {
+        match self.cache.get(key)? {
+            Slot::Ready { image, .. } => Some((image.width, image.height)),
+            Slot::Pending { size, .. } => *size,
+            Slot::Evicted { size, .. } => Some(*size),
+            Slot::Missing => None,
+        }
     }
 
-    /// The raw bytes of `raw_path`'s source file and the MIME type of its format,
-    /// for putting the image on the clipboard. These are the file as-is (lossless),
-    /// not a re-encode of the decoded pixels, so no encoder is needed. `None` if the
-    /// file can no longer be read or is not a recognized image.
-    #[expect(clippy::disallowed_methods, reason = "moves to the image lane")]
-    pub fn read_source(&self, raw_path: &str) -> Option<(Vec<u8>, &'static str)> {
-        self.candidates(raw_path).into_iter().find_map(|cand| {
-            let bytes = std::fs::read(&cand).ok()?;
-            let mime = match Format::sniff(&bytes)? {
-                Format::Png => "image/png",
-                Format::Jpeg => "image/jpeg",
-            };
-            Some((bytes, mime))
-        })
+    /// The file that answered key, for Copy image and Copy image path.
+    pub fn source(&self, key: &str) -> Option<&Path> {
+        match self.cache.get(key)? {
+            Slot::Ready { source, .. }
+            | Slot::Pending { source, .. }
+            | Slot::Evicted { source, .. } => source.as_deref(),
+            Slot::Missing => None,
+        }
     }
 
-    /// The canonical filesystem path of `raw_path`'s source file, the same file
-    /// [`Self::read_source`] reads, for putting the path on the clipboard. Only the
-    /// head of each candidate is read, enough to tell a picture from another file of
-    /// the same name. `None` if no candidate is a PNG or JPEG.
-    #[expect(clippy::disallowed_methods, reason = "moves to the image lane")]
-    pub fn source_path(&self, raw_path: &str) -> Option<PathBuf> {
-        self.candidates(raw_path).into_iter().find_map(|cand| {
-            let mut head = Vec::with_capacity(Format::SNIFF_LEN);
-            std::fs::File::open(&cand)
-                .ok()?
-                .take(Format::SNIFF_LEN as u64)
-                .read_to_end(&mut head)
-                .ok()?;
-            Format::sniff(&head)?;
-            std::fs::canonicalize(&cand).ok()
-        })
-    }
-
-    /// A store pre-populated with already-decoded images, bypassing the filesystem:
-    /// used by tests and the performance harness.
+    /// A store pre-populated with already-decoded images, bypassing the image
+    /// lane: used by tests and the performance harness.
     #[cfg(any(test, feature = "dev"))]
     pub(crate) fn from_decoded(items: Vec<(String, Image)>) -> Self {
         let mut store = Self::new(None);
@@ -576,6 +794,20 @@ impl ImageStore {
             ..Self::new(None)
         }
     }
+
+    /// Test-only: shrink the budget, for the same reason.
+    #[cfg(test)]
+    pub(crate) fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+    }
+}
+
+/// The MIME type of image bytes' own format, for the clipboard.
+pub fn mime(bytes: &[u8]) -> Option<&'static str> {
+    Some(match Format::sniff(bytes)? {
+        Format::Png => "image/png",
+        Format::Jpeg => "image/jpeg",
+    })
 }
 
 #[cfg(test)]
@@ -883,149 +1115,298 @@ mod tests {
         assert!(pack(vec![1, 2, 3], 0, 1).is_err(), "zero width");
     }
 
-    /// A fresh, empty temp directory unique to `tag` (one tag per test, so
-    /// parallel tests never collide). Cleaned first in case a prior run crashed.
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-imgstore-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    /// The candidates a store hands over for key, taking its want.
+    fn wanted(store: &mut ImageStore) -> Vec<Want> {
+        let mut out = Vec::new();
+        store.take_wants(&mut out, usize::MAX);
+        out
+    }
+
+    fn found(w: u32, h: u32, file: &str) -> Option<(Image, PathBuf)> {
+        Some((solid(w, h, 0xffff_ffff), PathBuf::from(file)))
     }
 
     #[test]
-    fn store_decodes_and_caches_a_relative_path() {
-        let dir = temp_dir("relative");
-        std::fs::write(dir.join("cat.png"), TINY_PNG).unwrap();
-        let mut store = ImageStore::new(Some(dir.clone()));
-        store.ensure("cat.png");
-        assert_eq!(store.dimensions("cat.png"), Some((2, 2)));
-        assert_eq!(store.get("cat.png").map(|i| i.pixels.len()), Some(4));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_key_is_wanted_once_with_its_files_in_search_order() {
+        let mut store = ImageStore::new(Some(PathBuf::from("/home/user/vault/notes")));
+        store.set_vault(Some(PathBuf::from("/home/user/vault")));
+        assert_eq!(
+            store.ensure("cat.png", Waiting::Placeholder),
+            Lookup::Pending
+        );
+        assert_eq!(
+            store.ensure("cat.png", Waiting::Placeholder),
+            Lookup::Pending
+        );
+        let wants = wanted(&mut store);
+        let files: Vec<&str> = wants[0]
+            .candidates
+            .iter()
+            .filter_map(|p| p.to_str())
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "/home/user/vault/notes/cat.png",
+                "/home/user/vault/cat.png",
+                "/home/user/vault/attachments/cat.png",
+                "/home/user/vault/assets/cat.png",
+                "/home/user/vault/@attachment/cat.png",
+            ]
+        );
+        assert_eq!(wants.len(), 1, "asked twice, wanted once");
+        assert!(wanted(&mut store).is_empty());
+        assert_eq!(
+            store.ensure("cat.png", Waiting::Placeholder),
+            Lookup::Pending
+        );
+        assert!(!store.has_wants(), "a pending key is not wanted again");
+        // An absolute path is its own only candidate.
+        store.ensure("/home/user/pic.png", Waiting::Placeholder);
+        assert_eq!(
+            wanted(&mut store)[0].candidates,
+            [PathBuf::from("/home/user/pic.png")]
+        );
     }
 
     #[test]
-    fn store_resolves_an_absolute_path_ignoring_dir() {
-        let dir = temp_dir("absolute");
-        let file = dir.join("pic.png");
-        std::fs::write(&file, TINY_PNG).unwrap();
-        // No base dir set, but an absolute path still resolves.
+    fn an_answer_fills_its_key_and_a_missing_one_is_not_asked_again() {
+        let mut store = ImageStore::new(Some(PathBuf::from("/home/user")));
+        store.ensure("cat.png", Waiting::Placeholder);
+        store.ensure("nope.png", Waiting::Placeholder);
+        let wants = wanted(&mut store);
+        let epoch = wants[0].epoch;
+        assert_eq!(
+            store.fulfill("cat.png", epoch, found(2, 3, "/home/user/cat.png")),
+            Fulfilled::Reshaped
+        );
+        assert_eq!(store.lookup("cat.png"), Lookup::Ready);
+        assert_eq!(store.dimensions("cat.png"), Some((2, 3)));
+        assert_eq!(
+            store.source("cat.png"),
+            Some(Path::new("/home/user/cat.png"))
+        );
+        assert_eq!(store.fulfill("nope.png", epoch, None), Fulfilled::Reshaped);
+        assert_eq!(
+            store.ensure("nope.png", Waiting::Placeholder),
+            Lookup::Missing
+        );
+        assert!(!store.has_wants(), "the negative entry holds");
+        // A second answer for a key no longer pending changes nothing.
+        assert_eq!(
+            store.fulfill("cat.png", epoch, found(9, 9, "/home/user/other.png")),
+            Fulfilled::Unchanged
+        );
+        assert_eq!(store.dimensions("cat.png"), Some((2, 3)));
+    }
+
+    #[test]
+    fn an_answer_from_an_older_epoch_is_dropped_and_the_key_wanted_again() {
+        let mut store = ImageStore::new(Some(PathBuf::from("/home/user/notes")));
+        store.ensure("pic.png", Waiting::Placeholder);
+        let old = wanted(&mut store).remove(0);
+        store.follow_move(Some(PathBuf::from("/home/user/journal")));
+        assert_eq!(
+            store.fulfill(
+                "pic.png",
+                old.epoch,
+                found(2, 2, "/home/user/notes/pic.png")
+            ),
+            Fulfilled::Unchanged
+        );
+        assert_eq!(
+            store.ensure("pic.png", Waiting::Placeholder),
+            Lookup::Pending
+        );
+        let new = wanted(&mut store).remove(0);
+        assert_ne!(new.epoch, old.epoch);
+        assert_eq!(
+            new.candidates,
+            [PathBuf::from("/home/user/journal/pic.png")]
+        );
+    }
+
+    #[test]
+    fn a_rename_keeps_the_pictures_and_their_files_follow_it() {
+        let mut store = ImageStore::new(Some(PathBuf::from("/home/user/notes")));
+        store.ensure("pic.png", Waiting::Placeholder);
+        store.ensure("later.png", Waiting::Placeholder);
+        let wants = wanted(&mut store);
+        store.fulfill(
+            "pic.png",
+            wants[0].epoch,
+            found(2, 2, "/home/user/notes/pic.png"),
+        );
+        let (from, to) = (
+            Path::new("/home/user/notes"),
+            Path::new("/home/user/journal"),
+        );
+        store.follow_rename(Some(to.to_path_buf()), from, to);
+        assert_eq!(store.lookup("pic.png"), Lookup::Ready);
+        assert_eq!(
+            store.source("pic.png"),
+            Some(Path::new("/home/user/journal/pic.png"))
+        );
+        // The key still pending is asked for again under the new folder, and the
+        // answer to the old ask is dropped.
+        assert_eq!(
+            store.fulfill(
+                "later.png",
+                wants[1].epoch,
+                found(2, 2, "/home/user/notes/later.png")
+            ),
+            Fulfilled::Unchanged
+        );
+        let again = wanted(&mut store);
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            again[0].candidates,
+            [PathBuf::from("/home/user/journal/later.png")]
+        );
+    }
+
+    #[test]
+    fn setting_the_vault_asks_again_for_a_name_missing_before() {
+        let mut store = ImageStore::new(Some(PathBuf::from("/home/user/vault/notes")));
+        store.ensure("cat.png", Waiting::Placeholder);
+        let want = wanted(&mut store).remove(0);
+        store.fulfill("cat.png", want.epoch, None);
+        assert_eq!(
+            store.ensure("cat.png", Waiting::Placeholder),
+            Lookup::Missing
+        );
+        store.set_vault(Some(PathBuf::from("/home/user/vault")));
+        assert_eq!(
+            store.ensure("cat.png", Waiting::Placeholder),
+            Lookup::Pending
+        );
+        assert!(
+            wanted(&mut store)[0]
+                .candidates
+                .contains(&PathBuf::from("/home/user/vault/attachments/cat.png"))
+        );
+    }
+
+    #[test]
+    fn a_picture_the_viewport_shows_is_the_last_to_be_evicted() {
+        let mut store = ImageStore::with_budget(32);
+        store.dir = Some(PathBuf::from("/home/user"));
+        for key in ["a.png", "b.png", "c.png"] {
+            store.ensure(key, Waiting::Placeholder);
+        }
+        let wants = wanted(&mut store);
+        store.fulfill("a.png", wants[0].epoch, found(4, 4, "/home/user/a.png"));
+        store.fulfill("b.png", wants[1].epoch, found(4, 4, "/home/user/b.png"));
+        // a is on screen when c arrives with room for two: b goes, the older a
+        // stays.
+        store.shown("a.png");
+        store.fulfill("c.png", wants[2].epoch, found(4, 4, "/home/user/c.png"));
+        assert!(store.get("a.png").is_some());
+        assert!(store.get("b.png").is_none());
+        assert!(store.get("c.png").is_some());
+        assert!(!store.has_wants());
+    }
+
+    #[test]
+    fn an_evicted_picture_keeps_its_size_and_is_wanted_once_when_shown() {
+        let mut store = ImageStore::with_budget(16);
+        store.dir = Some(PathBuf::from("/home/user"));
+        store.ensure("a.png", Waiting::Placeholder);
+        store.ensure("b.png", Waiting::Placeholder);
+        let wants = wanted(&mut store);
+        store.fulfill("a.png", wants[0].epoch, found(4, 4, "/home/user/a.png"));
+        store.fulfill("b.png", wants[1].epoch, found(4, 4, "/home/user/b.png"));
+        // b pushed a out: its pixels are gone, its size and file are not.
+        assert!(store.get("a.png").is_none());
+        assert_eq!(store.lookup("a.png"), Lookup::Pending);
+        assert_eq!(store.dimensions("a.png"), Some((4, 4)));
+        assert_eq!(store.source("a.png"), Some(Path::new("/home/user/a.png")));
+        assert!(!store.has_wants(), "eviction alone asks for nothing");
+        assert_eq!(store.ensure("a.png", Waiting::Placeholder), Lookup::Pending);
+        assert!(!store.has_wants(), "nor does a scan of the note");
+        // The viewport showing it asks for it, once.
+        store.shown("a.png");
+        store.shown("a.png");
+        let again = wanted(&mut store);
+        assert_eq!(again.len(), 1);
+        // Back at its old size, it draws without moving the note.
+        assert_eq!(
+            store.fulfill("a.png", again[0].epoch, found(4, 4, "/home/user/a.png")),
+            Fulfilled::Drawn
+        );
+        assert_eq!(store.pixels, 16);
+    }
+
+    #[test]
+    fn a_name_from_an_edit_lays_out_as_source_until_it_is_found() {
+        let mut store = ImageStore::new(Some(PathBuf::from("/home/user")));
+        assert_eq!(store.ensure("ca", Waiting::Source), Lookup::Missing);
+        assert_eq!(store.ensure("cat.png", Waiting::Source), Lookup::Missing);
+        let wants = wanted(&mut store);
+        assert_eq!(wants.len(), 2, "both are looked for");
+        assert_eq!(store.ensure("cat.png", Waiting::Source), Lookup::Missing);
+        assert!(!store.has_wants(), "and only once");
+        // A half-typed name that names no file changes nothing on screen.
+        assert_eq!(
+            store.fulfill("ca", wants[0].epoch, None),
+            Fulfilled::Unchanged
+        );
+        assert_eq!(store.lookup("ca"), Lookup::Missing);
+        assert_eq!(
+            store.fulfill("cat.png", wants[1].epoch, found(2, 3, "/home/user/cat.png")),
+            Fulfilled::Reshaped
+        );
+        assert_eq!(store.lookup("cat.png"), Lookup::Ready);
+    }
+
+    #[test]
+    fn asking_again_wants_every_pending_key_under_a_new_epoch() {
+        let mut store = ImageStore::new(Some(PathBuf::from("/home/user")));
+        store.ensure("a.png", Waiting::Placeholder);
+        store.ensure("b.png", Waiting::Placeholder);
+        let first = wanted(&mut store);
+        store.fulfill("a.png", first[0].epoch, found(2, 2, "/home/user/a.png"));
+        store.ask_again();
+        let again = wanted(&mut store);
+        let keys: Vec<&str> = again.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, ["b.png"], "only what is still pending");
+        assert_eq!(
+            store.fulfill("b.png", first[1].epoch, None),
+            Fulfilled::Unchanged,
+            "the answer asked for before is dropped"
+        );
+        assert_eq!(
+            store.fulfill("b.png", again[0].epoch, found(2, 2, "/home/user/b.png")),
+            Fulfilled::Reshaped
+        );
+    }
+
+    #[test]
+    fn past_the_pending_cap_a_new_key_reads_as_missing() {
         let mut store = ImageStore::new(None);
-        let raw = file.to_str().unwrap().to_string();
-        store.ensure(&raw);
-        assert_eq!(store.dimensions(&raw), Some((2, 2)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn store_negative_caches_a_missing_file() {
-        let dir = temp_dir("missing");
-        let mut store = ImageStore::new(Some(dir.clone()));
-        store.ensure("nope.png");
-        assert!(store.get("nope.png").is_none());
-        assert!(store.dimensions("nope.png").is_none());
-        // The negative entry is recorded, so the path is not retried.
-        assert!(store.cache.contains_key("nope.png"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn store_rejects_a_non_image_file() {
-        let dir = temp_dir("garbage");
-        std::fs::write(dir.join("note.txt"), b"not an image").unwrap();
-        let mut store = ImageStore::new(Some(dir.clone()));
-        store.ensure("note.txt");
-        assert!(store.get("note.txt").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn store_reads_source_bytes_and_jpeg_mime_for_clipboard() {
-        let dir = temp_dir("read-source-jpeg");
-        std::fs::write(dir.join("pic.jpg"), TINY_JPEG).unwrap();
-        let store = ImageStore::new(Some(dir.clone()));
-        // The clipboard copies the file as-is (no re-encode), so the bytes come
-        // back verbatim alongside the sniffed MIME.
-        let (bytes, mime) = store.read_source("pic.jpg").expect("read source");
-        assert_eq!(bytes, TINY_JPEG);
-        assert_eq!(mime, "image/jpeg");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn source_path_names_the_picture_file_canonically() {
-        let vault = temp_dir("source-path");
-        let notes = vault.join("notes");
-        std::fs::create_dir_all(&notes).unwrap();
-        std::fs::create_dir_all(vault.join("attachments")).unwrap();
-        std::fs::create_dir_all(vault.join("img")).unwrap();
-        // The file beside the note comes first in the search order but is not a
-        // picture, so the path is the attachment's, the file the editor draws.
-        std::fs::write(notes.join("cat.png"), b"not an image").unwrap();
-        std::fs::write(vault.join("attachments/cat.png"), TINY_PNG).unwrap();
-        std::fs::write(vault.join("img/dog.jpg"), TINY_JPEG).unwrap();
-        let mut store = ImageStore::new(Some(notes));
-        store.set_vault(Some(vault.clone()));
-        let root = std::fs::canonicalize(&vault).unwrap();
+        for n in 0..MAX_PENDING {
+            assert_eq!(
+                store.ensure(&format!("/p/{n}.png"), Waiting::Placeholder),
+                Lookup::Pending
+            );
+        }
         assert_eq!(
-            store.source_path("cat.png"),
-            Some(root.join("attachments/cat.png"))
+            store.ensure("/p/over.png", Waiting::Placeholder),
+            Lookup::Missing
         );
-        // A path that climbs out of the note's folder comes back without the climb.
+        assert_eq!(store.wants.len(), MAX_PENDING);
+        let first = store.wants[0].clone();
+        store.fulfill(&first, 0, None);
         assert_eq!(
-            store.source_path("../img/dog.jpg"),
-            Some(root.join("img/dog.jpg"))
+            store.ensure("/p/over.png", Waiting::Placeholder),
+            Lookup::Pending
         );
-        assert_eq!(store.source_path("missing.png"), None);
-        let _ = std::fs::remove_dir_all(&vault);
     }
 
     #[test]
-    fn store_resolves_a_bare_name_from_the_vault_root() {
-        let vault = temp_dir("vault-root");
-        let notes = vault.join("notes");
-        std::fs::create_dir_all(&notes).unwrap();
-        // The picture sits at the vault root, not beside the note (a paste filed at
-        // the default attachment location).
-        std::fs::write(vault.join("Pasted image 1.png"), TINY_PNG).unwrap();
-        let mut store = ImageStore::new(Some(notes));
-        store.set_vault(Some(vault.clone()));
-        store.ensure("Pasted image 1.png");
-        assert_eq!(store.dimensions("Pasted image 1.png"), Some((2, 2)));
-        let _ = std::fs::remove_dir_all(&vault);
-    }
-
-    #[test]
-    fn store_resolves_a_bare_name_from_a_vault_attachment_folder() {
-        let vault = temp_dir("vault-attach");
-        std::fs::create_dir_all(vault.join("attachments")).unwrap();
-        std::fs::create_dir_all(vault.join("@attachment")).unwrap();
-        std::fs::write(vault.join("attachments/cat.png"), TINY_PNG).unwrap();
-        std::fs::write(vault.join("@attachment/dog.png"), TINY_PNG).unwrap();
-        // Only the attachment folders hold these; the note's directory does not.
-        let mut store = ImageStore::new(Some(vault.join("notes")));
-        store.set_vault(Some(vault.clone()));
-        store.ensure("cat.png");
-        store.ensure("dog.png");
-        assert_eq!(store.dimensions("cat.png"), Some((2, 2)));
-        assert_eq!(store.dimensions("dog.png"), Some((2, 2)));
-        let _ = std::fs::remove_dir_all(&vault);
-    }
-
-    #[test]
-    fn setting_the_vault_reattempts_a_previously_missing_name() {
-        let vault = temp_dir("vault-late");
-        let notes = vault.join("notes");
-        std::fs::create_dir_all(&notes).unwrap();
-        std::fs::write(vault.join("cat.png"), TINY_PNG).unwrap();
-        let mut store = ImageStore::new(Some(notes));
-        // Without a vault the name is not beside the note: a negative entry.
-        store.ensure("cat.png");
-        assert!(store.get("cat.png").is_none());
-        // Learning the vault clears the negative cache; the name now resolves.
-        store.set_vault(Some(vault.clone()));
-        store.ensure("cat.png");
-        assert_eq!(store.dimensions("cat.png"), Some((2, 2)));
-        let _ = std::fs::remove_dir_all(&vault);
+    fn the_clipboard_type_comes_from_the_bytes() {
+        assert_eq!(mime(TINY_PNG), Some("image/png"));
+        assert_eq!(mime(TINY_JPEG), Some("image/jpeg"));
+        assert_eq!(mime(b"not an image"), None);
     }
 }

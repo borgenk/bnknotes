@@ -16,6 +16,7 @@
 
 mod disk;
 pub(crate) mod file;
+pub(crate) mod image;
 pub(crate) mod state;
 pub(crate) mod vault;
 
@@ -394,6 +395,7 @@ pub(crate) struct Lanes {
     state: Lane<state::Core>,
     vault: vault::VaultLane,
     file: Lane<file::Core>,
+    image: Lane<image::Core>,
 }
 
 /// One answer taken by Lanes::next_answer, by the lane it came from.
@@ -401,6 +403,7 @@ pub(crate) enum Answer {
     State(state::Answer),
     Vault(vault::Event),
     File(file::Answer),
+    Image(image::Answer),
 }
 
 /// The answers taken in one pass of the frame loop, against the per-pass bounds.
@@ -409,6 +412,7 @@ pub(crate) struct Pass {
     state: usize,
     vault: usize,
     file: usize,
+    image: usize,
     resignaled: bool,
 }
 
@@ -422,11 +426,13 @@ impl Lanes {
         })?;
         let vault = vault::VaultLane::start(&wake)?;
         let file = Lane::start("file", file::QUEUE, file::ANSWERS, &wake, || file::Core)?;
+        let image = Lane::start("image", image::QUEUE, image::ANSWERS, &wake, || image::Core)?;
         Ok(Self {
             wake,
             state,
             vault,
             file,
+            image,
         })
     }
 
@@ -457,6 +463,23 @@ impl Lanes {
         request: file::Request,
     ) -> std::result::Result<(), file::Request> {
         self.file.send(tag, request)
+    }
+
+    /// Queue request on the image lane, made under vault generation tag. A full
+    /// queue hands it back unanswered.
+    pub fn send_image(
+        &self,
+        tag: u64,
+        request: image::Request,
+    ) -> std::result::Result<(), image::Request> {
+        self.image.send(tag, request)
+    }
+
+    /// Move the image lane to a new thread when a call made under a vault
+    /// generation older than current has held it past the limit. Returns whether
+    /// the lane moved.
+    pub fn replace_held_image(&mut self, now: Instant, current: u64) -> bool {
+        self.image.held(now, current) && self.image.replace()
     }
 
     /// Move the file lane to a new thread when a call made under a vault generation
@@ -505,7 +528,14 @@ impl Lanes {
                 return Some(Answer::Vault(event));
             }
         }
-        None
+        bounded(
+            &self.image,
+            ANSWERS_PER_PASS,
+            wake,
+            &mut pass.image,
+            resignaled,
+        )
+        .map(Answer::Image)
     }
 }
 

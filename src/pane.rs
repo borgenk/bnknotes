@@ -22,7 +22,7 @@ use crate::platform::freetype::Fonts;
 use crate::platform::geom::Rect;
 use crate::platform::protocol::wp_cursor_shape_device_v1;
 use crate::platform::scroll::{self, Scrollbar};
-use crate::render::image::ImageStore;
+use crate::render::image::{Fulfilled, Image, ImageStore, Waiting};
 use crate::rope::Rope;
 use crate::scale::Scale;
 use crate::store;
@@ -1242,6 +1242,14 @@ pub(crate) struct EditorPane {
     pub(crate) content_height: i32,
     pub(crate) line_index: Option<LineIndex>,
     pub(crate) index_key: Option<IndexKey>,
+    /// The text version the picture keys were last looked up at. A picture's
+    /// arrival measures the note again without a new look, so an arrival that
+    /// evicts another picture cannot set off a decode of that one.
+    scanned: Option<u64>,
+    /// The first and last line of the viewport when the store was last told
+    /// which pictures it shows, None once the note is measured again. A picture
+    /// that arrives without moving the note leaves it.
+    shown_lines: Option<(usize, usize)>,
     /// The rope the current index was built from, so an edit can be re-measured
     /// incrementally by diffing against it. An `Rc` clone, so keeping it is free.
     pub(crate) prev_rope: Option<Rope>,
@@ -1302,6 +1310,8 @@ impl EditorPane {
             content_height: 0,
             line_index: None,
             index_key: None,
+            scanned: None,
+            shown_lines: None,
             prev_rope: None,
             layout_cache: None,
             layout_key: None,
@@ -1335,6 +1345,7 @@ impl EditorPane {
     /// as well as the note's own directory.
     pub(crate) fn set_vault_root(&mut self, root: Option<&Path>) {
         self.images.set_vault(root.map(Path::to_path_buf));
+        self.scanned = None;
     }
 
     /// A document for the note at path whose text is still to be read, resolving
@@ -1779,6 +1790,7 @@ impl EditorPane {
         // A fresh version invalidates the layout and index caches (their keys carry
         // it), so the next frame re-measures against the new contents.
         self.text.reload(loaded.text);
+        self.scanned = None;
         self.format = loaded.format;
         self.disk = loaded.disk;
         self.conflict = None;
@@ -1960,8 +1972,9 @@ impl EditorPane {
             self.images.follow_move(dir);
             self.index_key = None;
             self.layout_key = None;
+            self.scanned = None;
         } else {
-            self.images.follow_rename(dir);
+            self.images.follow_rename(dir, from, to);
         }
         self.path = Some(path);
     }
@@ -2068,17 +2081,90 @@ impl EditorPane {
         }
     }
 
-    /// Decode every standalone `![](path)` line so [`Self::ensure_layout`] can
-    /// size the image lines. A path already attempted is a cache hit.
+    /// Look up the picture of every standalone image line, so the store wants the
+    /// ones it does not hold. On a first look a picture still to come holds its
+    /// place; a name that came in by an edit stays source text until it is found.
     pub(crate) fn scan_images(&mut self) {
+        let waiting = if self.scanned.is_some() {
+            Waiting::Source
+        } else {
+            Waiting::Placeholder
+        };
         let rope = self.text.rope();
         for (ls, le, _) in rope.lines() {
             let line = rope.slice(ls..le).as_cow();
             if let Some(link) = markdown::standalone_image(&line) {
-                let raw = line[link.path.0..link.path.1].to_string();
-                self.images.ensure(&raw);
+                self.images.ensure(&line[link.path.0..link.path.1], waiting);
             }
         }
+        self.scanned = Some(self.text.version());
+    }
+
+    /// Tell the store which pictures the viewport in rect shows, when the viewport
+    /// or the note's measure changed. Those are the last it evicts, and one
+    /// evicted since is asked for again.
+    fn show_pictures(&mut self, rect: Rect) {
+        let Some(index) = self.line_index.as_ref() else {
+            return;
+        };
+        let adjust = self.adjust();
+        let first = index.line_at_y(self.scroll_y, adjust);
+        let last = index.line_at_y(self.scroll_y + rect.h.max(0), adjust);
+        if self.shown_lines == Some((first, last)) {
+            return;
+        }
+        self.shown_lines = Some((first, last));
+        let rope = self.text.rope();
+        let last = last.min(rope.len_lines().saturating_sub(1));
+        for line in (first..=last).filter(|line| !self.fold_map.hides(*line)) {
+            let (ls, le) = (rope.line_to_byte(line), rope.line_to_byte(line + 1));
+            let text = rope.slice(ls..le).as_cow();
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            if let Some(link) = markdown::standalone_image(text) {
+                self.images.shown(&text[link.path.0..link.path.1]);
+            }
+        }
+    }
+
+    /// Whether the lines the store was last told the viewport shows hold the
+    /// picture key.
+    fn shows_picture(&self, key: &str) -> bool {
+        let Some((first, last)) = self.shown_lines else {
+            return false;
+        };
+        let rope = self.text.rope();
+        let last = last.min(rope.len_lines().saturating_sub(1));
+        (first..=last)
+            .filter(|line| !self.fold_map.hides(*line))
+            .any(|line| {
+                let (ls, le) = (rope.line_to_byte(line), rope.line_to_byte(line + 1));
+                let text = rope.slice(ls..le).as_cow();
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                markdown::standalone_image(text)
+                    .is_some_and(|link| &text[link.path.0..link.path.1] == key)
+            })
+    }
+
+    /// The image lane's answer for picture key under the store's epoch: the picture
+    /// and its file, or None. The note is laid out again, and measured again when
+    /// its geometry changed. Returns whether anything changed.
+    pub(crate) fn picture_arrived(
+        &mut self,
+        key: &str,
+        epoch: u32,
+        found: Option<(Image, PathBuf)>,
+    ) -> bool {
+        match self.images.fulfill(key, epoch, found) {
+            Fulfilled::Unchanged => return false,
+            // A picture that came back off screen may have pushed out one the
+            // viewport shows, which the next layout asks for. One on screen asks
+            // for nothing, so two that do not fit together do not take turns.
+            Fulfilled::Drawn if !self.shows_picture(key) => self.shown_lines = None,
+            Fulfilled::Drawn => {}
+            Fulfilled::Reshaped => self.index_key = None,
+        }
+        self.layout_key = None;
+        true
     }
 
     /// The overlay the index's geometry queries run under: the image sources
@@ -2142,7 +2228,10 @@ impl EditorPane {
         );
         if self.index_key != Some(key) {
             let wrap_width = rect.w - 2 * margin;
-            self.scan_images();
+            if self.scanned != Some(self.text.version()) {
+                self.scan_images();
+            }
+            self.shown_lines = None;
             // Shift the fold anchors by whatever edit happened since the last index,
             // so a fold rides its heading as text above it grows or shrinks. This
             // runs before either rebuild path below: a resize batched with an edit
@@ -2326,6 +2415,7 @@ impl EditorPane {
     pub(crate) fn ensure_layout(&mut self, fonts: &Fonts, rect: Rect) {
         self.ensure_index(fonts, rect);
         self.ensure_window(fonts, rect);
+        self.show_pictures(rect);
     }
 
     /// Lay out a window centered on the cursor (a page each side plus slack for
@@ -4756,6 +4846,8 @@ mod tests {
     use crate::confirm::{Subject, save_and_ask};
     use crate::file;
     use crate::lane::file::FileDesk;
+    use crate::lane::image::ImageDesk;
+    use crate::layout::ImageBox;
     use crate::pane::*;
     use std::sync::Arc;
 
@@ -6758,7 +6850,11 @@ ran the numbers
         // The note carries an unsaved edit and a decoded picture across the rename.
         group.open_loaded(&a);
         group.active_doc_mut().text.insert_str("edit ");
-        group.active_doc_mut().images.ensure("pic.png");
+        group
+            .active_doc_mut()
+            .images
+            .ensure("pic.png", Waiting::Placeholder);
+        ImageDesk::default().serve_inline(std::slice::from_mut(&mut group));
 
         let from = root.join("notes");
         let rename = tree::EntryEdit::Rename {
@@ -6784,12 +6880,18 @@ ran the numbers
             "edit text\n"
         );
         assert!(!from.exists());
-        // The picture on screen still draws with no rescan, and one first asked for
-        // after the rename resolves in the folder's new place.
+        // The picture on screen still draws with no rescan, a copy of it reads the
+        // file in the folder's new place, and one first asked for after the rename
+        // resolves there.
         let doc = group.active_doc_mut();
         assert!(doc.images.get("pic.png").is_some());
-        doc.images.ensure("later.png");
-        assert!(doc.images.get("later.png").is_some());
+        assert_eq!(
+            doc.images.source("pic.png"),
+            Some(to.join("pic.png").as_path())
+        );
+        doc.images.ensure("later.png", Waiting::Placeholder);
+        ImageDesk::default().serve_inline(std::slice::from_mut(&mut group));
+        assert!(group.active_doc_mut().images.get("later.png").is_some());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6847,14 +6949,13 @@ ran the numbers
         let fresh_height = |path: &Path| {
             let mut group = PaneGroup::empty();
             group.open_loaded(path);
-            let doc = group.active_doc_mut();
-            doc.ensure_index(&fonts, rect);
-            doc.content_height
+            measured(&mut group, &fonts, rect);
+            group.active_doc_mut().content_height
         };
 
         let mut group = PaneGroup::empty();
         group.open_loaded(&a);
-        group.active_doc_mut().ensure_index(&fonts, rect);
+        measured(&mut group, &fonts, rect);
         let before = group.active_doc_mut().content_height;
 
         // Moved alone, the note draws the picture its new folder holds, measured as
@@ -6863,8 +6964,8 @@ ran the numbers
             &mut group,
             tree::EntryOp::moving(&a, &root.join("journal"), false).unwrap(),
         );
+        measured(&mut group, &fonts, rect);
         let doc = group.active_doc_mut();
-        doc.ensure_index(&fonts, rect);
         assert_eq!(doc.images.dimensions("pic.png"), Some((16, 16)));
         assert_ne!(doc.content_height, before);
         assert_eq!(doc.content_height, fresh_height(&moved));
@@ -6874,10 +6975,10 @@ ran the numbers
             &mut group,
             tree::EntryOp::moving(&moved, &root.join("empty"), false).unwrap(),
         );
+        measured(&mut group, &fonts, rect);
         let doc = group.active_doc_mut();
-        doc.ensure_index(&fonts, rect);
         assert!(doc.images.get("pic.png").is_none());
-        assert_eq!(doc.images.source_path("pic.png"), None);
+        assert_eq!(doc.images.source("pic.png"), None);
         assert_eq!(doc.content_height, fresh_height(&again));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -6912,8 +7013,8 @@ ran the numbers
 
         let mut group = PaneGroup::empty();
         group.open_loaded(&n);
+        measured(&mut group, &fonts, rect);
         let doc = group.active_doc_mut();
-        doc.ensure_index(&fonts, rect);
         assert_eq!(doc.images.dimensions("../pic.png"), Some((2, 2)));
 
         let from = root.join("notes/a");
@@ -6921,18 +7022,251 @@ ran the numbers
             &mut group,
             tree::EntryOp::moving(&from, &root.join("journal"), true).unwrap(),
         );
+        measured(&mut group, &fonts, rect);
         let doc = group.active_doc_mut();
-        doc.ensure_index(&fonts, rect);
         assert_eq!(doc.images.dimensions("../pic.png"), Some((16, 16)));
         assert_eq!(doc.images.dimensions("in.png"), Some((2, 2)));
         let moved_height = doc.content_height;
         let mut fresh = PaneGroup::empty();
         fresh.open_loaded(&to.join("n.md"));
-        let doc = fresh.active_doc_mut();
-        doc.ensure_index(&fonts, rect);
-        assert_eq!(moved_height, doc.content_height);
+        measured(&mut fresh, &fonts, rect);
+        assert_eq!(moved_height, fresh.active_doc_mut().content_height);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Lay out the active note, decode the pictures it asks for inline as the image
+    /// lane would, and measure it again as the frame after they arrive does.
+    fn measured(group: &mut PaneGroup, fonts: &Fonts, rect: Rect) {
+        group.active_doc_mut().ensure_index(fonts, rect);
+        ImageDesk::default().serve_inline(std::slice::from_mut(group));
+        group.active_doc_mut().ensure_index(fonts, rect);
+    }
+
+    /// The box of the first picture line laid out in pane.
+    fn picture_box(pane: &EditorPane) -> Option<ImageBox> {
+        pane.layout_cache
+            .as_ref()?
+            .lines()
+            .iter()
+            .find_map(|line| line.image)
+    }
+
+    /// A w by h picture read from a file in /home/user.
+    fn picture(w: u32, h: u32) -> Option<(Image, PathBuf)> {
+        let image = Image {
+            pixels: vec![0; (w * h) as usize],
+            width: w,
+            height: h,
+        };
+        Some((image, PathBuf::from("/home/user/pic.png")))
+    }
+
+    fn take_wants(pane: &mut EditorPane) -> Vec<crate::render::image::Want> {
+        let mut wants = Vec::new();
+        pane.images.take_wants(&mut wants, usize::MAX);
+        wants
+    }
+
+    #[test]
+    fn a_miss_records_one_want_and_lays_out_a_placeholder() {
+        let (mut pane, fonts, rect) = laid_out("intro\n\n![](cat.png)\n", 0);
+        assert_eq!(take_wants(&mut pane).len(), 1);
+        let placeholder = picture_box(&pane).expect("a placeholder");
+        assert!(placeholder.pending);
+        let line_height = fonts.metrics(pane.body_size).line_height;
+        assert_eq!(placeholder.height, 3 * line_height);
+        // Laid out again, and again after an edit, the picture is not asked for twice.
+        pane.ensure_layout(&fonts, rect);
+        pane.text.set_cursor(0, false);
+        pane.text.insert_str("more ");
+        pane.ensure_layout(&fonts, rect);
+        assert!(!pane.images.has_wants());
+        assert!(picture_box(&pane).is_some_and(|b| b.pending));
+    }
+
+    #[test]
+    fn fulfill_makes_the_picture_draw_and_the_note_reflow() {
+        let (mut pane, fonts, rect) = laid_out("intro\n\n![](cat.png)\n\nend\n", 0);
+        let want = take_wants(&mut pane).remove(0);
+        let before = pane.content_height;
+        assert!(pane.picture_arrived("cat.png", want.epoch, picture(40, 200)));
+        pane.ensure_layout(&fonts, rect);
+        let drawn = picture_box(&pane).expect("the picture");
+        assert!(!drawn.pending);
+        assert_eq!((drawn.width, drawn.height), (40, 200));
+        assert_ne!(pane.content_height, before);
+        assert!(!pane.images.has_wants());
+    }
+
+    #[test]
+    fn an_answer_from_before_the_note_moved_folders_is_dropped() {
+        let mut pane = pane_of("![](pic.png)\n");
+        pane.path = Some(PathBuf::from("/home/user/notes/a.md"));
+        pane.images = ImageStore::new(Some(PathBuf::from("/home/user/notes")));
+        pane.scan_images();
+        let old = take_wants(&mut pane).remove(0);
+        pane.relocate(
+            Path::new("/home/user/notes/a.md"),
+            Path::new("/home/user/journal/a.md"),
+        );
+        // The note is laid out in its new folder, asking for the picture there, and
+        // then the picture beside its old place answers.
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        pane.ensure_layout(&fonts, rect);
+        assert!(!pane.picture_arrived("pic.png", old.epoch, picture(16, 16)));
+        assert!(pane.images.get("pic.png").is_none());
+        pane.ensure_layout(&fonts, rect);
+        let new = take_wants(&mut pane);
+        assert_eq!(new.len(), 1);
+        assert_eq!(
+            new[0].candidates,
+            [PathBuf::from("/home/user/journal/pic.png")]
+        );
+        assert!(picture_box(&pane).is_some_and(|b| b.pending));
+    }
+
+    #[test]
+    fn a_picture_name_typed_in_stays_source_until_it_is_found() {
+        let (mut pane, fonts, rect) = laid_out("intro\n", 6);
+        pane.text.insert_str("![](ca)");
+        pane.ensure_layout(&fonts, rect);
+        assert!(
+            picture_box(&pane).is_none(),
+            "no placeholder for a name being typed"
+        );
+        let want = take_wants(&mut pane).remove(0);
+        assert_eq!(want.key, "ca");
+        // The half-typed name names no file: nothing moves, and the note is not
+        // measured again.
+        let (index, height) = (pane.index_key, pane.content_height);
+        assert!(!pane.picture_arrived("ca", want.epoch, None));
+        pane.ensure_layout(&fonts, rect);
+        assert_eq!((pane.index_key, pane.content_height), (index, height));
+        // The finished name is a picture, and it draws.
+        pane.text.set_cursor(12, false);
+        pane.text.insert_str("t.png");
+        pane.ensure_layout(&fonts, rect);
+        assert!(picture_box(&pane).is_none());
+        let want = take_wants(&mut pane).remove(0);
+        assert_eq!(want.key, "cat.png");
+        assert!(pane.picture_arrived("cat.png", want.epoch, picture(40, 20)));
+        pane.ensure_layout(&fonts, rect);
+        assert!(picture_box(&pane).is_some_and(|b| !b.pending && b.height == 20));
+    }
+
+    #[test]
+    fn a_note_laid_out_while_it_loads_holds_its_pictures_places_once_its_text_arrives() {
+        let path = tmp_note("loading-pictures", "intro\n\n![](cat.png)\n");
+        let mut pane = EditorPane::pending(&path, PendingView::default());
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        pane.ensure_layout(&fonts, rect);
+        pane.serve_inline();
+        pane.ensure_layout(&fonts, rect);
+        assert!(picture_box(&pane).is_some_and(|b| b.pending));
+        assert_eq!(take_wants(&mut pane).len(), 1);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn an_evicted_picture_is_asked_for_when_the_viewport_shows_it() {
+        // Two pictures a screen and more apart, and room for one 4x4 picture.
+        let gap = "\n".repeat(200);
+        let text = format!("![](a.png)\n{gap}![](b.png)\n");
+        let (mut pane, fonts, rect) = laid_out(&text, 0);
+        pane.images.set_budget(16);
+        for want in take_wants(&mut pane) {
+            assert!(pane.picture_arrived(&want.key, want.epoch, picture(4, 4)));
+        }
+        // b's arrival pushed a out with a on screen: measuring the note again for
+        // the arrivals asks for a, once.
+        assert!(pane.images.get("a.png").is_none());
+        pane.ensure_layout(&fonts, rect);
+        let again = take_wants(&mut pane);
+        let keys: Vec<&str> = again.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, ["a.png"]);
+        pane.ensure_layout(&fonts, rect);
+        assert!(!pane.images.has_wants(), "not again while it is decoding");
+        // Its arrival pushes b out, which is off screen and is not asked for. Nor
+        // does an edit ask for it.
+        assert!(pane.picture_arrived("a.png", again[0].epoch, picture(4, 4)));
+        pane.ensure_layout(&fonts, rect);
+        assert!(pane.images.get("a.png").is_some());
+        pane.text.insert_str("typed");
+        pane.ensure_layout(&fonts, rect);
+        assert!(!pane.images.has_wants());
+        // Scrolled to, b is asked for, and its arrival pushes a out in turn.
+        pane.scroll_y = pane.content_height - rect.h;
+        pane.ensure_layout(&fonts, rect);
+        let scrolled = take_wants(&mut pane);
+        let keys: Vec<&str> = scrolled.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, ["b.png"]);
+        assert!(pane.picture_arrived("b.png", scrolled[0].epoch, picture(4, 4)));
+        pane.ensure_layout(&fonts, rect);
+        assert!(pane.images.get("b.png").is_some());
+        assert!(!pane.images.has_wants());
+    }
+
+    #[test]
+    fn a_picture_back_off_screen_does_not_leave_the_one_on_screen_pushed_out() {
+        let gap = "\n".repeat(200);
+        let text = format!("![](a.png)\n{gap}![](b.png)\n");
+        let (mut pane, fonts, rect) = laid_out(&text, 0);
+        pane.images.set_budget(16);
+        for want in take_wants(&mut pane) {
+            assert!(pane.picture_arrived(&want.key, want.epoch, picture(4, 4)));
+        }
+        // a is on screen, pushed out by b, and asked for again. Before it is
+        // decoded the view goes to b.
+        pane.ensure_layout(&fonts, rect);
+        let late = take_wants(&mut pane);
+        assert_eq!(late.len(), 1);
+        pane.scroll_y = pane.content_height - rect.h;
+        pane.ensure_layout(&fonts, rect);
+        assert!(!pane.images.has_wants());
+        // a's late arrival pushes out b, which is on screen now: b is asked for
+        // once more, and its arrival asks for nothing.
+        assert!(pane.picture_arrived("a.png", late[0].epoch, picture(4, 4)));
+        assert!(pane.images.get("b.png").is_none());
+        pane.ensure_layout(&fonts, rect);
+        let back = take_wants(&mut pane);
+        let keys: Vec<&str> = back.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(keys, ["b.png"]);
+        assert!(pane.picture_arrived("b.png", back[0].epoch, picture(4, 4)));
+        pane.ensure_layout(&fonts, rect);
+        assert!(pane.images.get("b.png").is_some());
+        assert!(!pane.images.has_wants());
+    }
+
+    #[test]
+    fn two_pictures_too_large_to_hold_together_do_not_push_each_other_out_in_turn() {
+        let text = "![](a.png)\n\n![](b.png)\n";
+        let (mut pane, fonts, rect) = laid_out(text, 0);
+        pane.images.set_budget(16);
+        for want in take_wants(&mut pane) {
+            assert!(pane.picture_arrived(&want.key, want.epoch, picture(4, 4)));
+        }
+        // Both are on screen, and the store holds one: a is asked for once more,
+        // and its arrival, which pushes b out, asks for nothing.
+        pane.ensure_layout(&fonts, rect);
+        let again = take_wants(&mut pane);
+        assert_eq!(again.len(), 1);
+        assert!(pane.picture_arrived("a.png", again[0].epoch, picture(4, 4)));
+        pane.ensure_layout(&fonts, rect);
+        pane.ensure_layout(&fonts, rect);
+        assert!(!pane.images.has_wants());
     }
 
     #[test]

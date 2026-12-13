@@ -30,10 +30,13 @@ pub(in crate::lane) fn read_regular(path: &Path, max: u64) -> Result<Option<(Vec
         return Err(Error::msg("not a regular file"));
     }
     let too_big = || {
-        Error::msg(format!(
-            "the file is larger than {} MiB",
-            max / (1024 * 1024)
-        ))
+        const MIB: u64 = 1024 * 1024;
+        let (most, unit) = if max >= MIB {
+            (max / MIB, "MiB")
+        } else {
+            (max / 1024, "KiB")
+        };
+        Error::msg(format!("the file is larger than {most} {unit}"))
     };
     if meta.len() > max {
         return Err(too_big());

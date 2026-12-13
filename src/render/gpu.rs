@@ -1063,9 +1063,12 @@ mod tests {
     #[test]
     fn image_splits_its_own_batch_and_uploads_once() {
         let fonts = Fonts::new(&[16]).expect("default font");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/images");
-        let mut images = ImageStore::new(Some(dir));
-        images.ensure("tiny.png");
+        let tiny = crate::render::image::Image::decode(
+            include_bytes!("../../testdata/images/tiny.png"),
+            crate::render::image::Limits::default(),
+        )
+        .expect("the 2x2 picture decodes");
+        let images = ImageStore::from_decoded(vec![("tiny.png".to_string(), tiny)]);
         let mut cache = GlyphCache::new();
         let rect = Rect {
             x: 0,

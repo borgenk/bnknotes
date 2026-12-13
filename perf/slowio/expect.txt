@@ -3,11 +3,11 @@
 # "<step>: first pass" covers the pass from the start of the program to the frame
 # loop's first poll. Font reads are outside the rule and not counted.
 8	launch: first pass
-8	launch
+0	launch
 0	tree: open Notes (40 folders)
 0	tree: open Area 01 (50 folders)
 0	tree: open Topic 01 (50 notes)
-8	open a note (with a 6 MB photo) from the tree
+0	open a note (with a 6 MB photo) from the tree
 0	click into the note
 0	type 12 characters
 0	autosave after typing
@@ -23,16 +23,16 @@
 0	outside: copy a folder of 50 folders and 2500 notes
 0	close the tab with Ctrl+W
 0	switch to the small vault
-8	switch back to the big vault
+0	switch back to the big vault
 9	relaunch with the saved session: first pass
-8	relaunch with the saved session
+0	relaunch with the saved session
 0	open two more notes from the tree
 0	quit with a save waiting
 7	relaunch with the saved tabs: first pass
 0	relaunch with the saved tabs
 0	tree: new note
-4	paste a picture
+0	paste a picture
 0	tree: rename
-4	tree: drag a note onto a folder
-8	switch to the tab with the link
+0	tree: drag a note onto a folder
+0	switch to the tab with the link
 0	click a file: link

@@ -12,7 +12,7 @@ use crate::pane::{DocId, EditorPane, PaneGroup};
 use crate::platform::browser;
 use crate::platform::error::Result;
 use crate::platform::ffi;
-use crate::render::image::ATTACHMENT_DIRS;
+use crate::render::image::{ATTACHMENT_DIRS, Image};
 use crate::rope::Rope;
 use crate::tree::{EntryError, EntryOp};
 
@@ -87,6 +87,9 @@ pub(crate) struct PictureJob {
     pub ext: &'static str,
     /// The local time of the paste, YYYYMMDDHHMMSS.
     pub stamp: String,
+    /// The bytes decoded, handed back with the answer so the embed draws without
+    /// reading the file again.
+    pub image: Image,
 }
 
 /// What a check of an open note found.
@@ -163,12 +166,13 @@ pub(crate) enum Answer {
         ticket: u32,
         same_file: bool,
     },
-    /// The name a pasted picture was filed under, for the embed in doc over the
-    /// selection the paste replaces.
+    /// The name a pasted picture was filed under and the file written, for the
+    /// embed in doc over the selection the paste replaces.
     PictureWritten {
         doc: DocId,
         replaces: Option<(u64, (usize, usize))>,
-        result: std::result::Result<String, String>,
+        image: Image,
+        result: std::result::Result<(String, PathBuf), String>,
     },
     /// The path tree edit op made or renamed to.
     EntryDone {
@@ -254,11 +258,21 @@ pub(crate) fn serve(request: Request) -> Answer {
             ticket,
             same_file: follow(&from, &to, known.as_ref()),
         },
-        Request::WritePicture(job) => Answer::PictureWritten {
-            doc: job.doc,
-            replaces: job.replaces,
-            result: write_picture(&job),
-        },
+        Request::WritePicture(job) => {
+            let result = write_picture(&job);
+            let PictureJob {
+                doc,
+                replaces,
+                image,
+                ..
+            } = *job;
+            Answer::PictureWritten {
+                doc,
+                replaces,
+                image,
+                result,
+            }
+        }
         Request::Entry { op, edit } => Answer::EntryDone {
             op,
             result: entry(&edit),
@@ -376,14 +390,15 @@ pub(crate) fn link_target(url: &str) -> std::result::Result<String, String> {
 }
 
 /// File job's picture in the attachment folder its vault keeps, under a name no
-/// file there has yet, and return that name. The write is atomic.
-pub(crate) fn write_picture(job: &PictureJob) -> std::result::Result<String, String> {
+/// file there has yet, and return that name and the file's path. The write is
+/// atomic.
+pub(crate) fn write_picture(job: &PictureJob) -> std::result::Result<(String, PathBuf), String> {
     let dir = attachment_dir(&job.vault);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (name, path) = free_attachment_name(&dir, &job.stamp, job.ext)
         .ok_or_else(|| "no free name for the pasted image".to_string())?;
     disk::save_atomic(&path, &job.bytes).map_err(|e| e.to_string())?;
-    Ok(name)
+    Ok((name, path))
 }
 
 /// The folder vault files pasted pictures in: the first of the folders searched
@@ -862,7 +877,9 @@ impl FileDesk {
         let mut settled = departing.doc.finish(answer);
         let saving = departing.doc.saving();
         if departing.doc.at_risk().is_some() && (settled.at_risk || !saving) {
-            let Departing { doc, pane } = self.departing.remove(k);
+            let Departing { mut doc, pane } = self.departing.remove(k);
+            // Decodes answered while it was away found no pane to land in.
+            doc.images.ask_again();
             let last = shown.min(groups.len()).saturating_sub(1);
             if let Some(group) = groups.get_mut(pane.min(last)) {
                 group.push_behind(doc);
@@ -1237,10 +1254,16 @@ mod tests {
             bytes: b"second".to_vec(),
             ext: "png",
             stamp: "20260717041530".to_string(),
+            image: Image {
+                pixels: vec![0],
+                width: 1,
+                height: 1,
+            },
         };
         // The vault's own folder, and a counter past the name the second has taken.
-        let name = write_picture(&job).unwrap();
+        let (name, path) = write_picture(&job).unwrap();
         assert_eq!(name, "Pasted image 20260717041530 1.png");
+        assert_eq!(path, vault.join("assets").join(&name));
         assert_eq!(
             std::fs::read(vault.join("assets").join(&name)).unwrap(),
             b"second"
@@ -1255,7 +1278,7 @@ mod tests {
             vault: fresh.clone(),
             ..job
         };
-        let name = write_picture(&job).unwrap();
+        let (name, _) = write_picture(&job).unwrap();
         assert_eq!(
             std::fs::read(fresh.join(ATTACHMENT_DIRS[0]).join(&name)).unwrap(),
             b"second"
@@ -1859,6 +1882,68 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_tab_that_comes_back_asks_again_for_its_pictures() {
+        use crate::lane::image::{self, ImageDesk};
+        use crate::render::image::Lookup;
+        let dir = temp_dir("pictures-come-back");
+        let (path, other) = (dir.join("n.md"), dir.join("other.md"));
+        std::fs::write(&path, "![](pic.png)\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        std::fs::write(
+            dir.join("pic.png"),
+            include_bytes!("../../testdata/images/tiny.png"),
+        )
+        .unwrap();
+        let mut groups = open(&path);
+        let doc = groups[0].active_doc_mut();
+        doc.text.set_cursor("![](pic.png)\n".len(), false);
+        doc.text.insert_str("mine");
+        doc.scan_images();
+        let mut pictures = ImageDesk::default();
+        let mut decodes = Vec::new();
+        pictures.pump(&mut groups, 2, Instant::now(), &mut |_, request| {
+            decodes.push(request);
+            Ok(())
+        });
+        assert_eq!(decodes.len(), 1);
+        groups[0].want_checks();
+        let mut desk = FileDesk::default();
+        let check = pump(&mut desk, &mut groups);
+        // The note changes on disk, and the user closes it before either answer.
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        groups[0].open_loaded(&other);
+        let Closing::Departs(doc) = groups[0].close_tab(0) else {
+            panic!("the tab leaves with its edits");
+        };
+        desk.depart(*doc, 0);
+        for request in decodes {
+            if let image::Answer::Decoded {
+                store,
+                key,
+                epoch,
+                ticket,
+                result,
+            } = image::serve(request)
+            {
+                assert!(!pictures.decoded(store, &key, epoch, ticket, result, &mut groups));
+            }
+        }
+        let mut settled = Settled::default();
+        for request in check {
+            settled.merge(desk.answer(serve(request), &mut groups, 2));
+        }
+        assert!(settled.returned);
+        // Back as a tab, it asks for its picture again, and the picture arrives.
+        pictures.serve_inline(&mut groups);
+        let back = groups[0]
+            .docs()
+            .find(|d| d.path.as_deref() == Some(path.as_path()))
+            .expect("the note is a tab again");
+        assert_eq!(back.images.lookup("pic.png"), Lookup::Ready);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn keep_mine_after_reload_keeps_the_edits() {
         let dir = temp_dir("keep-after-reload");
         let path = dir.join("n.md");
@@ -2174,6 +2259,19 @@ mod tests {
         assert!(
             matches!(next.as_slice(), [Request::Load { path, .. }] if *path == dir.join("n7.md"))
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_search_hit_opened_in_a_note_still_loading_lands_when_its_text_arrives() {
+        let dir = temp_dir("hit-pending");
+        let path = dir.join("n.md");
+        std::fs::write(&path, "first line\nsecond target\n").unwrap();
+        let mut doc = EditorPane::pending(&path, PendingView::default());
+        doc.place_cursor(18);
+        assert_eq!(doc.text.cursor(), 0, "no text to place it in yet");
+        doc.serve_inline();
+        assert_eq!(doc.text.cursor(), 18, "on the match");
         std::fs::remove_dir_all(&dir).ok();
     }
 

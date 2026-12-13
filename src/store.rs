@@ -29,6 +29,8 @@ pub(crate) const FILENAME: &str = "state.bin";
 /// Sibling of the state file, flock'd for the duration of a save so concurrent
 /// bnknotes instances serialize their read-merge-write instead of racing.
 pub(crate) const LOCK_FILENAME: &str = "state.lock";
+/// The most a state file is read at. One larger was not written by the editor.
+pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"BNKN";
 /// The version written. Older versions still readable are listed in
 /// [`MIN_VERSION`]; a decode fills anything they predate with its default, so a

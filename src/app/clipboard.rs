@@ -1,5 +1,6 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -7,6 +8,7 @@ use std::time::Duration;
 use crate::app::State;
 use crate::file;
 use crate::lane::file::{PictureJob, Request};
+use crate::lane::image::{Copying, Paste};
 use crate::markdown;
 use crate::pane::{DocId, PaneGroup};
 use crate::platform::error::{Error, Result};
@@ -242,28 +244,64 @@ impl State {
         Ok(())
     }
 
-    /// Put the file bytes of the image whose logical line starts at `ls` in editor
-    /// `i` on the clipboard, advertised as its real type (`image/png`/`image/jpeg`),
-    /// so it can be pasted into other apps. No-op if that line is no longer an
-    /// image or the file can no longer be read.
+    /// Put the file bytes of the image whose logical line starts at ls in editor i
+    /// on the clipboard as image/png or image/jpeg. The image lane reads the file,
+    /// and the clipboard is set when the bytes arrive.
     pub(super) fn copy_image(&mut self, i: usize, ls: usize) {
-        let Some(raw) = self.image_path_at(i, ls) else {
-            return;
-        };
-        if let Some((bytes, mime)) = self.editors[i].images.read_source(&raw) {
-            self.set_clipboard(bytes, vec![mime]);
-        }
+        self.copy_picture(i, ls, Copying::Picture);
     }
 
     /// Put the path of that same image's file on the clipboard as text, absolute
     /// and with symlinks resolved, however the note names it. No-op under the same
-    /// conditions as [`Self::copy_image`].
+    /// conditions as copy_image.
     pub(super) fn copy_image_path(&mut self, i: usize, ls: usize) {
+        self.copy_picture(i, ls, Copying::Path);
+    }
+
+    fn copy_picture(&mut self, i: usize, ls: usize, what: Copying) {
         let Some(raw) = self.image_path_at(i, ls) else {
             return;
         };
-        if let Some(path) = self.editors[i].images.source_path(&raw) {
-            self.set_clipboard(path.into_os_string().into_vec(), CLIPBOARD_MIMES.to_vec());
+        let Some(path) = self.editors[i].images.source(&raw) else {
+            return;
+        };
+        let lanes = &self.lanes;
+        if !self
+            .pictures
+            .copy(path.to_path_buf(), what, &mut |tag, request| {
+                lanes.send_image(tag, request)
+            })
+        {
+            eprintln!("bnknotes: could not copy the image: the image lane is busy");
+        }
+    }
+
+    /// A copied picture's file bytes arrived, or could not be read. Only the
+    /// latest copy sets the clipboard.
+    pub(super) fn picture_bytes(&mut self, op: u32, result: std::result::Result<Vec<u8>, String>) {
+        if !self.pictures.copied(op) {
+            return;
+        }
+        match result.and_then(|bytes| match image::mime(&bytes) {
+            Some(mime) => Ok((bytes, mime)),
+            None => Err("the file is no longer a PNG or a JPEG".to_string()),
+        }) {
+            Ok((bytes, mime)) => self.set_clipboard(bytes, vec![mime]),
+            Err(e) => eprintln!("bnknotes: could not copy the image: {e}"),
+        }
+    }
+
+    /// A copied picture's real path arrived, or could not be resolved. Only the
+    /// latest copy sets the clipboard.
+    pub(super) fn picture_path(&mut self, op: u32, result: std::result::Result<PathBuf, String>) {
+        if !self.pictures.copied(op) {
+            return;
+        }
+        match result {
+            Ok(path) => {
+                self.set_clipboard(path.into_os_string().into_vec(), CLIPBOARD_MIMES.to_vec());
+            }
+            Err(e) => eprintln!("bnknotes: could not copy the image path: {e}"),
         }
     }
 
@@ -282,8 +320,10 @@ impl State {
     }
 
     /// Become the clipboard owner serving `data` under `mimes`, replacing any
-    /// source we held.
+    /// source we held. A picture copy still waiting is dropped, so the later copy
+    /// stays on the clipboard.
     pub(super) fn set_clipboard(&mut self, data: Vec<u8>, mimes: Vec<&'static str>) {
+        self.pictures.cancel_copy();
         let (Some(manager), true) = (self.data_device_manager, self.data_device != 0) else {
             return;
         };
@@ -353,19 +393,16 @@ impl State {
             .is_some_and(is_plain_text_mime)
     }
 
-    /// Send the clipboard's image to be filed in the vault's attachment folder. Its
-    /// embed goes in at the caret of the note it was pasted into once the file is
-    /// written.
+    /// Send a pasted image to be decoded on the image lane before it is filed in
+    /// the vault's attachment folder, so a picture the editor cannot draw, or one
+    /// past the dimension limits, is never written.
     fn paste_image(&mut self) -> Result<()> {
         let Some(bytes) = self.clipboard_image()? else {
             return Ok(());
         };
-        // Decode before writing: the vault gets a picture the editor can draw back,
-        // or nothing. This also runs the bytes past the dimension limits, so a
-        // hostile or absurd image is refused here rather than at every later layout.
-        image::Image::decode(&bytes, image::Limits::default())?;
-        let ext = image::extension(&bytes)
-            .ok_or_else(|| Error::msg("the clipboard's image is not a PNG or a JPEG"))?;
+        if image::extension(&bytes).is_none() {
+            return Err(Error::msg("the clipboard's image is not a PNG or a JPEG"));
+        }
         let vault = self
             .tree
             .root()
@@ -379,43 +416,87 @@ impl State {
             .text
             .selection()
             .map(|range| (doc.text.version(), range));
-        let job = PictureJob {
+        let paste = Paste {
             doc: doc.id,
             replaces,
             vault,
-            bytes,
-            ext,
             stamp: timestamp()?,
         };
+        let lanes = &self.lanes;
+        self.pictures
+            .paste(
+                paste,
+                bytes,
+                image::Limits::default(),
+                &mut |tag, request| lanes.send_image(tag, request),
+            )
+            .map_err(Error::msg)
+    }
+
+    /// A pasted picture's bytes are decoded, or are not a picture the editor can
+    /// draw: the file is written next, on the file lane.
+    pub(super) fn picture_decoded(
+        &mut self,
+        op: u32,
+        result: std::result::Result<(image::Image, Vec<u8>), String>,
+    ) {
+        let Some(paste) = self.pictures.pasted(op) else {
+            return;
+        };
+        if let Err(e) = self.write_picture(paste, result) {
+            self.pictures.paste_done();
+            eprintln!("bnknotes: could not paste the image: {e}");
+        }
+    }
+
+    fn write_picture(
+        &mut self,
+        paste: Paste,
+        result: std::result::Result<(image::Image, Vec<u8>), String>,
+    ) -> std::result::Result<(), String> {
+        let (image, bytes) = result?;
+        let ext = image::extension(&bytes).ok_or("the image is not a PNG or a JPEG")?;
+        let job = PictureJob {
+            doc: paste.doc,
+            replaces: paste.replaces,
+            vault: paste.vault,
+            bytes,
+            ext,
+            stamp: paste.stamp,
+            image,
+        };
+        let lanes = &self.lanes;
         if self
             .files
             .send_once(Request::WritePicture(Box::new(job)), &mut |tag, request| {
-                self.lanes.send_file(tag, request)
+                lanes.send_file(tag, request)
             })
         {
             Ok(())
         } else {
-            Err(Error::msg("the file lane is busy"))
+            Err("the file lane is busy".to_string())
         }
     }
 
-    /// A pasted picture's file is written, or could not be: its embed goes in at
-    /// the caret of the note it was pasted into. A note closed since keeps no
+    /// A pasted picture's file is written, or could not be. Its embed goes in at
+    /// the caret of the note it was pasted into; a note closed since gets no
     /// embed, and the file stays in the vault.
     pub(super) fn picture_written(
         &mut self,
         doc: DocId,
         replaces: Option<(u64, (usize, usize))>,
-        result: std::result::Result<String, String>,
+        image: image::Image,
+        result: std::result::Result<(String, PathBuf), String>,
     ) {
-        let name = match result {
-            Ok(name) => name,
+        self.pictures.paste_done();
+        let (name, path) = match result {
+            Ok(written) => written,
             Err(e) => {
                 eprintln!("bnknotes: could not paste the image: {e}");
                 return;
             }
         };
-        if !embed_picture(&mut self.editors, doc, &name, replaces) {
+        if !embed_picture(&mut self.editors, doc, &name, replaces, (image, path)) {
             eprintln!("bnknotes: the pasted image is saved as {name}, but its note is closed");
             return;
         }
@@ -560,19 +641,25 @@ fn timestamp() -> Result<String> {
 }
 
 /// Put an embed of the picture filed as name at the caret of document doc, on a
-/// line of its own. False when doc is no longer open, or cannot take an edit.
+/// line of its own, and hold the picture decoded from the file at its path under
+/// that name. False when doc is no longer open, or cannot take an edit.
 fn embed_picture(
     groups: &mut [PaneGroup],
     doc: DocId,
     name: &str,
     replaces: Option<(u64, (usize, usize))>,
+    (image, path): (image::Image, PathBuf),
 ) -> bool {
-    groups
+    let Some(d) = groups
         .iter_mut()
         .find_map(|g| g.doc_by_id_mut(doc))
         .filter(|d| d.is_ready())
-        .map(|d| d.insert_embed(name, replaces))
-        .is_some()
+    else {
+        return false;
+    };
+    d.insert_embed(name, replaces);
+    d.images.insert_file(name.to_string(), image, path);
+    true
 }
 
 /// Write data to a target's pipe on a worker thread, so a target that reads
@@ -624,6 +711,20 @@ impl Drop for ServeSlot {
 #[cfg(test)]
 mod tests {
     use crate::app::clipboard::*;
+    use crate::render::image::{Lookup, Waiting};
+
+    /// A decoded picture and the file it was written to.
+    fn written(name: &str) -> (image::Image, PathBuf) {
+        let image = image::Image {
+            pixels: vec![0; 4],
+            width: 2,
+            height: 2,
+        };
+        (
+            image,
+            PathBuf::from("/home/user/vault/attachments").join(name),
+        )
+    }
 
     #[test]
     fn a_picture_pasted_into_a_tab_that_closed_is_kept_and_reported() {
@@ -637,12 +738,19 @@ mod tests {
         groups[0].open_loaded(&pasted);
         groups[1].open_loaded(&other);
         let doc = groups[0].id;
-        // Its note open, the embed goes at that note's caret, whichever pane has focus.
-        assert!(embed_picture(&mut groups, doc, "Pasted image 1.png", None));
+        // Its note open, the embed goes at that note's caret, whichever pane has focus,
+        // and draws the decoded picture with no read of the file.
+        let name = "Pasted image 1.png";
+        assert!(embed_picture(&mut groups, doc, name, None, written(name)));
         assert_eq!(groups[0].text.text(), "![[Pasted image 1.png]]\ntext");
+        let store = &mut groups[0].images;
+        assert_eq!(store.ensure(name, Waiting::Placeholder), Lookup::Ready);
+        assert!(!store.has_wants());
+        assert_eq!(store.source(name), Some(written(name).1.as_path()));
         // Its note closed, nothing is inserted anywhere.
         groups[0].close(0);
-        assert!(!embed_picture(&mut groups, doc, "Pasted image 2.png", None));
+        let name = "Pasted image 2.png";
+        assert!(!embed_picture(&mut groups, doc, name, None, written(name)));
         assert_eq!(groups[1].text.text(), "other\n");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -669,14 +777,26 @@ mod tests {
         let mut groups = open(1, "one two\nthree");
         let replaces = select(&mut groups, 4, 7);
         let doc = groups[0].id;
-        assert!(embed_picture(&mut groups, doc, "a.png", replaces));
+        assert!(embed_picture(
+            &mut groups,
+            doc,
+            "a.png",
+            replaces,
+            written("a.png")
+        ));
         assert_eq!(groups[0].text.text(), "one \n![[a.png]]\n\nthree");
         // No selection at the paste, and one made while the file was written: the
         // selected words stay, and the embed goes in at the caret.
         let mut groups = open(2, "one two\nthree");
         select(&mut groups, 4, 7);
         let doc = groups[0].id;
-        assert!(embed_picture(&mut groups, doc, "b.png", None));
+        assert!(embed_picture(
+            &mut groups,
+            doc,
+            "b.png",
+            None,
+            written("b.png")
+        ));
         assert_eq!(groups[0].text.text(), "one two\n![[b.png]]\n\nthree");
         // The same range selected again after an edit is not the paste's.
         let mut groups = open(3, "one two\nthree");
@@ -685,13 +805,25 @@ mod tests {
         groups[0].text.insert_str("!");
         select(&mut groups, 4, 7);
         let doc = groups[0].id;
-        assert!(embed_picture(&mut groups, doc, "c.png", replaces));
+        assert!(embed_picture(
+            &mut groups,
+            doc,
+            "c.png",
+            replaces,
+            written("c.png")
+        ));
         assert_eq!(groups[0].text.text(), "one two\n![[c.png]]\n\nthree!");
         // A selection that ends at a line's start leaves the embed a line of its own.
         let mut groups = open(4, "abc def\nghi");
         let replaces = select(&mut groups, 4, 8);
         let doc = groups[0].id;
-        assert!(embed_picture(&mut groups, doc, "d.png", replaces));
+        assert!(embed_picture(
+            &mut groups,
+            doc,
+            "d.png",
+            replaces,
+            written("d.png")
+        ));
         assert_eq!(groups[0].text.text(), "abc \n![[d.png]]\nghi");
         std::fs::remove_dir_all(&dir).ok();
     }

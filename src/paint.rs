@@ -36,7 +36,7 @@ use crate::theme::{
     IMAGE_VIEW_BG, IMAGE_VIEW_PAD, LINK_COLOR, MARGIN, MARKER_COLOR, MENU_BG, MENU_BORDER,
     MENU_BORDER_W, MENU_HOVER_BG, MENU_ITEM_PAD_X, MENU_ITEM_RADIUS, MENU_RADIUS, MENU_TEXT,
     PALETTE_BG, PALETTE_BORDER, PALETTE_BORDER_W, PALETTE_HINT, PALETTE_MATCH, PALETTE_RADIUS,
-    PALETTE_ROW_PAD_X, PALETTE_ROW_RADIUS, PALETTE_SELECTED_BG, PALETTE_TEXT,
+    PALETTE_ROW_PAD_X, PALETTE_ROW_RADIUS, PALETTE_SELECTED_BG, PALETTE_TEXT, PANE_STATUS_TEXT,
     PANEL_SELECTION_COLOR, QUOTE_BAR_COLOR, QUOTE_BAR_WIDTH, RAIL_ACTIVE_COLOR, RAIL_ACTIVE_SPAN,
     RAIL_ACTIVE_W, RAIL_BG, RAIL_GAP, RAIL_HOVER_INK, RAIL_HOVER_LIFT, RAIL_INK_DARK,
     RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_TEMP_RING, RULE_COLOR, RULE_THICKNESS, SCROLL_INK,
@@ -3297,8 +3297,8 @@ impl<'a> Painter<'a> {
             // An image line blits its decoded picture into its (taller-than-text)
             // box, centered with the layout's vertical padding, and nothing else
             // draws on the line. Cull on the full box height so a tall image
-            // straddling a viewport edge still paints. A picture that has not
-            // decoded leaves the box blank.
+            // straddling a viewport edge still paints. A picture still to come
+            // from the image lane draws a placeholder with its name.
             if let Some(img) = line.image {
                 let box_top = baseline - m.ascent;
                 if box_top < bottom && box_top + img.box_height() > top {
@@ -3308,12 +3308,21 @@ impl<'a> Painter<'a> {
                         w: img.width,
                         h: img.height,
                     };
-                    // Blit the cached display-size bitmap (resampled once, not per
-                    // frame); a no-op at paint time if the image is not decoded.
-                    self.list.push(DrawCmd::Image {
-                        rect: pic,
-                        path: rope.byte_slice(img.path_start..img.path_end),
-                    });
+                    let path = rope.byte_slice(img.path_start..img.path_end);
+                    if img.pending {
+                        push_picture_placeholder(
+                            self.list,
+                            fonts,
+                            &pic,
+                            &path,
+                            self.scale,
+                            self.body_size,
+                        );
+                    } else {
+                        // Blit the cached display-size bitmap (resampled once, not
+                        // per frame).
+                        self.list.push(DrawCmd::Image { rect: pic, path });
+                    }
                     // A selected image gets an accent border (four thin edge fills)
                     // and a corner toggle button: a rounded panel with a centered
                     // source glyph, the affordance to reveal its markdown. A picture
@@ -4066,6 +4075,45 @@ fn push_checkbox(list: &mut DisplayList, rect: Rect, checked: bool, behind: u32)
             corners: display::RoundedCorners::ALL,
         });
     }
+}
+
+/// A picture still to come: a rounded box over its rectangle, with the file's
+/// name in the muted tone along its top, clipped to the box. A box too short for
+/// a line of text shows no name.
+fn push_picture_placeholder(
+    list: &mut DisplayList,
+    fonts: &Fonts,
+    pic: &Rect,
+    path: &str,
+    scale: Scale,
+    body_size: u32,
+) {
+    list.push(DrawCmd::RoundRect {
+        rect: *pic,
+        color: CODE_BG,
+        radius: scale.px(CODE_RADIUS),
+        corners: display::RoundedCorners::ALL,
+    });
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let m = fonts.metrics(body_size);
+    let pad = scale.px(CODE_PAD_X);
+    if 2 * pad + m.line_height > pic.h {
+        return;
+    }
+    let face = fonts.face(body_size, FontStyle::Regular);
+    let x = pic.x + pad;
+    let end = x + shape::text_advance(face, name).ceil() as i32;
+    let baseline = pic.y + pad + m.ascent;
+    let key = FaceKey::Prose {
+        size: body_size,
+        style: FontStyle::Regular,
+    };
+    let right = (pic.x + pic.w - pad).max(x);
+    list.push(clip_text_x(
+        text_cmd(key, x, baseline, end, PANE_STATUS_TEXT, name.to_string(), m),
+        x,
+        right,
+    ));
 }
 
 /// Append the chrome for a picture at rect pic (screen space): the corner source
@@ -5815,6 +5863,75 @@ mod tests {
             "an insertion gets a green wash"
         );
         assert!(fills.contains(&AI_DELETE_BG), "a deletion gets a red wash");
+    }
+
+    #[test]
+    fn a_picture_still_to_come_draws_its_name_and_then_the_picture() {
+        use crate::fold::FoldMap;
+        use crate::layout::{ImageUi, LayoutCtx};
+        use crate::render::image::{Image, ImageStore, Waiting};
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rope = Rope::from_str("# Note\n\n![](/home/user/shot.png)\n");
+        let (w, h) = (600i32, 400i32);
+        let painted = |store: &ImageStore| {
+            let ctx = LayoutCtx::new(
+                &fonts,
+                &rope,
+                w - 2 * MARGIN,
+                FONT_SIZE,
+                (0, 0),
+                store,
+                ImageUi::default(),
+                FoldMap::NONE,
+                Scale::ONE,
+            );
+            let layout = Layout::build_with_images(&ctx, MARGIN, MARGIN);
+            build_display_list(&fonts, &layout, &rope, &paint_params(w, h))
+        };
+        let named = |list: &DisplayList| {
+            list.iter().any(|c| {
+                matches!(c, DrawCmd::Text { text, color, .. }
+                    if text == "shot.png" && *color == PANE_STATUS_TEXT)
+            })
+        };
+        let drawn = |list: &DisplayList| {
+            list.iter()
+                .any(|c| matches!(c, DrawCmd::Image { path, .. } if path == "/home/user/shot.png"))
+        };
+        let mut store = ImageStore::new(None);
+        store.ensure("/home/user/shot.png", Waiting::Placeholder);
+        let list = painted(&store);
+        assert!(named(&list) && !drawn(&list), "the placeholder, named");
+        let mut wants = Vec::new();
+        store.take_wants(&mut wants, 1);
+        let image = Image {
+            pixels: vec![0; 4],
+            width: 2,
+            height: 2,
+        };
+        let file = std::path::PathBuf::from("/home/user/shot.png");
+        store.fulfill("/home/user/shot.png", wants[0].epoch, Some((image, file)));
+        let list = painted(&store);
+        assert!(drawn(&list) && !named(&list), "the picture, in its place");
+    }
+
+    #[test]
+    fn a_placeholder_too_short_for_a_line_shows_no_name() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let named = |h: i32| {
+            let mut list = DisplayList::new();
+            let pic = Rect {
+                x: 10,
+                y: 10,
+                w: 300,
+                h,
+            };
+            push_picture_placeholder(&mut list, &fonts, &pic, "a/shot.png", Scale::ONE, FONT_SIZE);
+            list.iter()
+                .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "shot.png"))
+        };
+        assert!(named(200));
+        assert!(!named(16), "a 16 pixel box has no room for the name");
     }
 
     #[test]

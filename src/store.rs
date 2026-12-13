@@ -106,6 +106,11 @@ impl VaultPrefs {
         &mut self.vaults[i]
     }
 
+    /// Forget root's entry.
+    pub fn remove(&mut self, root: &Path) {
+        self.vaults.retain(|v| v.root != root);
+    }
+
     /// Whether `root`'s file tree lists folders with no notes. A vault seen for the
     /// first time lists them: nothing is hidden until the user asks for it.
     pub fn show_empty_dirs(&self, root: &Path) -> bool {

@@ -525,11 +525,14 @@ impl ImageStore {
 
     /// Point the store at the vault root, the base for attachment lookups. A new
     /// root clears the cache, since a name may resolve differently under it.
-    pub fn set_vault(&mut self, vault: Option<PathBuf>) {
-        if self.vault != vault {
+    /// Returns whether the root is a new one.
+    pub fn set_vault(&mut self, vault: Option<PathBuf>) -> bool {
+        let changed = self.vault != vault;
+        if changed {
             self.vault = vault;
             self.forget_all();
         }
+        changed
     }
 
     /// The note, or a folder above it, was renamed from from to to: resolve paths

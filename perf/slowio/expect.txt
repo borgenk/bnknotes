@@ -2,7 +2,7 @@
 # thread, as make slowio counts them: the units, a tab, the step. A row named
 # "<step>: first pass" covers the pass from the start of the program to the frame
 # loop's first poll. Font reads are outside the rule and not counted.
-8	launch: first pass
+4	launch: first pass
 0	launch
 0	tree: open Notes (40 folders)
 0	tree: open Area 01 (50 folders)
@@ -24,11 +24,11 @@
 0	close the tab with Ctrl+W
 0	switch to the small vault
 0	switch back to the big vault
-9	relaunch with the saved session: first pass
+5	relaunch with the saved session: first pass
 0	relaunch with the saved session
 0	open two more notes from the tree
 0	quit with a save waiting
-7	relaunch with the saved tabs: first pass
+5	relaunch with the saved tabs: first pass
 0	relaunch with the saved tabs
 0	tree: new note
 0	paste a picture
@@ -37,3 +37,6 @@
 0	tree: drag a note onto a folder
 0	switch to the tab with the link
 0	click a file: link
+5	relaunch through a link to the vault: first pass
+0	relaunch through a link to the vault
+0	quit after the link resolved

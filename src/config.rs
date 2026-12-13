@@ -221,17 +221,11 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config").join("bnknotes"))
 }
 
-/// Resolve a path from the config file or the command line to the absolute one the
-/// vault list compares against, so a vault named two ways (a relative ".", a
-/// symlink, a trailing slash) is one entry and not two. A path that does not
-/// resolve, a vault or file that does not exist yet, is returned unchanged: naming
-/// a vault before creating it, and opening a new file, both still work.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a vault's real path is resolved on its own thread"
-)]
-pub fn resolve_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// A path from the config file or the command line made absolute without touching
+/// the filesystem. Links and .. stay as written; the real location is resolved
+/// once the window is up. A path with no absolute form is kept as given.
+pub fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Parse config text over the built-in defaults: a field the file does not name
@@ -269,9 +263,9 @@ fn ai_config(text: &str) -> AiConfig {
     ai
 }
 
-/// The vault paths a config's text names, in file order: resolved, deduplicated,
-/// and capped at [`MAX_VAULTS`]. Shared by [`parse`] and the append, which has to
-/// know whether a vault is already named before it adds one.
+/// The vault paths a config's text names, in file order: made absolute,
+/// deduplicated, and capped at MAX_VAULTS. The parse and the append share it, so
+/// the append knows whether a vault is already named before it adds one.
 pub(crate) fn vault_paths(text: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     for line in text.lines() {
@@ -293,7 +287,7 @@ pub(crate) fn vault_paths(text: &str) -> Vec<PathBuf> {
         if field != "vault" {
             continue;
         }
-        let path = resolve_path(&expand_tilde(value));
+        let path = absolute(&expand_tilde(value));
         if paths.len() < MAX_VAULTS && !paths.contains(&path) {
             paths.push(path);
         }
@@ -727,7 +721,7 @@ mod tests {
         };
         assert_eq!(
             parsed("vault ~/notes\n"),
-            [resolve_path(&PathBuf::from(home).join("notes"))]
+            [PathBuf::from(home).join("notes")]
         );
     }
 
@@ -742,20 +736,32 @@ mod tests {
     }
 
     #[test]
-    fn resolve_path_makes_an_existing_directory_absolute_and_named() {
-        // A real directory canonicalizes to an absolute path that still has a final
-        // component, so a vault rooted there gets a name (not "." or "").
-        let abs = resolve_path(&std::env::temp_dir());
-        assert!(abs.is_absolute());
-        assert!(abs.file_name().is_some());
+    fn parse_makes_a_vault_path_absolute() {
+        // A relative path joins the working directory, so a vault rooted there gets a
+        // name (not "." or ""), and two spellings of one path are one vault.
+        let cwd = std::env::current_dir().expect("a working directory");
+        assert_eq!(parsed("vault notes/\n"), [cwd.join("notes")]);
+        assert_eq!(
+            parsed("vault /home/user/./notes/\nvault /home/user/notes\n"),
+            [PathBuf::from("/home/user/notes")]
+        );
+        // A vault named before it exists is kept, absolute, as written.
+        assert_eq!(
+            parsed("vault /no/such/vault\n"),
+            [PathBuf::from("/no/such/vault")]
+        );
     }
 
     #[test]
-    fn resolve_path_passes_through_an_unresolvable_path() {
-        // A not-yet-created vault or file cannot be canonicalized, so it is left as
-        // given and both still work.
-        let p = Path::new("/no/such/path/here.md");
-        assert_eq!(resolve_path(p), p);
+    fn parsing_a_config_follows_no_link() {
+        let dir = std::env::temp_dir().join(format!("bnknotes-config-link-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("real"), &link).unwrap();
+        let text = format!("vault {}\n", link.display());
+        assert_eq!(parsed(&text), [link]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn icon(source: &str) -> VaultIcon {

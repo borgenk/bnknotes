@@ -1344,11 +1344,14 @@ impl EditorPane {
         self.body_size = body_size;
     }
 
-    /// Point this pane's image store at the vault root, so a wikilink embed
-    /// `![[name]]` resolves its picture against the vault and its attachment folders
-    /// as well as the note's own directory.
+    /// Point this pane's image store at the vault root, so a wikilink embed resolves
+    /// against the vault and its attachment folders as well as the note's own
+    /// directory. Under a new root the next layout looks each picture up again.
     pub(crate) fn set_vault_root(&mut self, root: Option<&Path>) {
-        self.images.set_vault(root.map(Path::to_path_buf));
+        if self.images.set_vault(root.map(Path::to_path_buf)) {
+            self.index_key = None;
+            self.layout_key = None;
+        }
         self.scanned = None;
     }
 
@@ -1989,6 +1992,20 @@ impl EditorPane {
             self.images.follow_rename(dir, from, to);
         }
         self.path = Some(path);
+    }
+
+    /// Take the folder at to in place of from, another name for it: a document
+    /// inside it reads and writes its file under to from now on. The buffer, its
+    /// edits and what it knows of the disk stand.
+    pub(crate) fn rename_root(&mut self, from: &Path, to: &Path) {
+        self.relocate(from, to);
+        if let Some(follow) = &mut self.work.follow {
+            for path in [&mut follow.from, &mut follow.to] {
+                if let Some(new) = tree::renamed_path(path, from, to) {
+                    *path = new;
+                }
+            }
+        }
     }
 
     /// What letting this document go would lose, when its save cannot keep it: the
@@ -4294,6 +4311,54 @@ impl PaneGroup {
         // does not resume a smear from wherever it last left off.
         self.active_doc_mut().request_caret_snap();
         tab.into_doc()
+    }
+
+    /// Take the tabs of old, a group open under from, another name for the vault
+    /// folder at to. Each document keeps its text, edits and place. One whose note
+    /// a restored tab holds takes that tab's place.
+    pub(crate) fn carry(&mut self, old: PaneGroup, from: &Path, to: &Path) {
+        let shown = old.active;
+        // Only a restored tab gives way, and only once: two tabs of old on one
+        // note, each with its own text, both stay.
+        let remembered = self.tabs.len();
+        let mut taken = Vec::new();
+        for (i, mut tab) in old.tabs.into_iter().enumerate() {
+            let held = match tab.as_doc_mut() {
+                Some(doc) if doc.is_blank() => continue,
+                Some(doc) => {
+                    doc.rename_root(from, to);
+                    doc.set_vault_root(Some(to));
+                    doc.path.clone()
+                }
+                None => None,
+            };
+            let restored = held.and_then(|path| {
+                (0..remembered).find(|at| {
+                    !taken.contains(at)
+                        && self
+                            .tabs
+                            .get(*at)
+                            .and_then(Tab::as_doc)
+                            .is_some_and(|d| d.path.as_deref() == Some(path.as_path()))
+                })
+            });
+            let slot = restored.and_then(|at| self.tabs.get_mut(at).map(|slot| (at, slot)));
+            let at = match slot {
+                Some((at, slot)) => {
+                    tab.pinned |= slot.pinned;
+                    *slot = tab;
+                    taken.push(at);
+                    at
+                }
+                None => {
+                    self.tabs.push(tab);
+                    self.tabs.len() - 1
+                }
+            };
+            if i == shown {
+                self.active = at;
+            }
+        }
     }
 
     /// Add doc as the last tab, leaving the active one where it is, so keys typed
@@ -8798,6 +8863,147 @@ ran the numbers
         let confirm = save_and_ask(switch, &mut groups).unwrap();
         assert_eq!(confirm.label(Choice::Discard), "Switch without saving");
         assert_eq!(confirm.items().len(), 1);
+    }
+
+    /// A vault folder holding the named notes, and a link to it.
+    fn linked_vault(name: &str, notes: &[&str]) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("bnknotes-pane-{}-{}", std::process::id(), name));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let (real, link) = (dir.join("real"), dir.join("link"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for note in notes {
+            std::fs::write(real.join(note), format!("{note}\n")).unwrap();
+        }
+        (real, link)
+    }
+
+    fn saved_tab(path: PathBuf, pinned: bool) -> store::PaneSession {
+        store::PaneSession {
+            path: Some(path),
+            pinned,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tabs_opened_under_a_link_stay_when_the_vault_takes_its_real_path() {
+        let (real, link) = linked_vault("carry", &["a.md", "b.md", "d.md"]);
+        // The window opened at the link: a note holding unsaved text, and the note
+        // shown.
+        let mut old = restore_group(&[], 0, Some(&link), 0);
+        old.open_loaded(&link.join("a.md"));
+        old.active_doc_mut().text.insert_str("unsaved ");
+        let a = old.id;
+        old.open_loaded(&link.join("b.md"));
+        let b = old.id;
+        // The real path remembers b pinned, and d shown.
+        let tabs = [
+            saved_tab(real.join("b.md"), true),
+            saved_tab(real.join("d.md"), false),
+        ];
+        let mut group = restore_group(&tabs, 1, Some(&real), old.next_seed());
+        group.carry(old, &link, &real);
+        let open: Vec<(DocId, Option<PathBuf>)> =
+            group.docs().map(|d| (d.id, d.path.clone())).collect();
+        let d = open[1].0;
+        assert!(d != a && d != b, "no id names two documents");
+        assert_eq!(
+            open,
+            [
+                (b, Some(real.join("b.md"))),
+                (d, Some(real.join("d.md"))),
+                (a, Some(real.join("a.md"))),
+            ]
+        );
+        // The note the user was in is still shown, with its text, in the place the
+        // real path remembers for it.
+        assert_eq!(group.active_index(), 0);
+        assert_eq!(group.text.text(), "b.md\n");
+        assert!(group.is_pinned(0));
+        // The unsaved text is written into the folder, and the remembered tab reads
+        // its text.
+        group.want_saves();
+        group.serve_inline();
+        let written = std::fs::read_to_string(real.join("a.md")).unwrap();
+        assert_eq!(written, "unsaved a.md\n");
+        group.activate(1);
+        assert_eq!(group.text.text(), "d.md\n");
+    }
+
+    #[test]
+    fn a_carried_tab_draws_its_pictures_under_the_real_path() {
+        let (real, link) = linked_vault("carry-pictures", &[]);
+        std::fs::write(real.join("n.md"), b"![](pic.png)\n").unwrap();
+        let tiny = include_bytes!("../testdata/images/tiny.png");
+        std::fs::write(real.join("pic.png"), tiny).unwrap();
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        // The note is open under the link, its picture drawn.
+        let mut old = restore_group(&[], 0, Some(&link), 0);
+        old.open_loaded(&link.join("n.md"));
+        measured(&mut old, &fonts, rect);
+        old.active_doc_mut().ensure_layout(&fonts, rect);
+        assert!(picture_box(&old).is_some_and(|b| !b.pending));
+        let height = old.content_height;
+        // The vault takes its real path with nothing edited and the window the
+        // size it was: the picture is looked up there, and drawn again.
+        let mut group = restore_group(&[], 0, Some(&real), old.next_seed());
+        group.carry(old, &link, &real);
+        measured(&mut group, &fonts, rect);
+        let doc = group.active_doc_mut();
+        doc.ensure_layout(&fonts, rect);
+        assert!(doc.images.get("pic.png").is_some());
+        assert_eq!(
+            doc.images.source("pic.png"),
+            Some(real.join("pic.png").as_path())
+        );
+        assert!(picture_box(doc).is_some_and(|b| !b.pending));
+        assert_eq!(doc.content_height, height);
+    }
+
+    #[test]
+    fn two_tabs_on_one_note_both_stay_when_the_vault_takes_its_real_path() {
+        // The same note open under the link and under its real path, each tab with
+        // its own unsaved text.
+        let (real, link) = linked_vault("carry-twice", &["a.md"]);
+        let mut old = restore_group(&[], 0, Some(&link), 0);
+        old.open_loaded(&link.join("a.md"));
+        old.active_doc_mut().text.insert_str("one ");
+        old.open_loaded(&real.join("a.md"));
+        old.active_doc_mut().text.insert_str("two ");
+        let tabs = [saved_tab(real.join("a.md"), false)];
+        let mut group = restore_group(&tabs, 0, Some(&real), old.next_seed());
+        group.carry(old, &link, &real);
+        let texts: Vec<String> = group.docs().map(|d| d.text.text()).collect();
+        assert_eq!(texts, ["one a.md\n", "two a.md\n"]);
+    }
+
+    #[test]
+    fn a_blank_tab_gives_way_to_the_tabs_the_real_path_remembers() {
+        let (real, link) = linked_vault("carry-blank", &["d.md", "e.md"]);
+        let tabs = [
+            saved_tab(real.join("d.md"), false),
+            saved_tab(real.join("e.md"), false),
+        ];
+        let mut old = restore_group(&[], 0, Some(&link), 0);
+        old.new_tab(Scale::ONE, FONT_SIZE);
+        let mut group = restore_group(&tabs, 1, Some(&real), old.next_seed());
+        group.carry(old, &link, &real);
+        assert_eq!((group.tab_count(), group.active_index()), (2, 1));
+        // A tab with no file that holds text is kept, and stays the tab shown.
+        let old = scratch_with("a thought");
+        let mut group = restore_group(&tabs, 0, Some(&real), old.next_seed());
+        group.carry(old, &link, &real);
+        assert_eq!((group.tab_count(), group.active_index()), (3, 2));
+        assert_eq!(group.text.text(), "a thought");
     }
 
     #[test]

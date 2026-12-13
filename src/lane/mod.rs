@@ -18,6 +18,7 @@ pub(crate) mod ai;
 mod disk;
 pub(crate) mod file;
 pub(crate) mod image;
+pub(crate) mod resolve;
 pub(crate) mod search;
 pub(crate) mod state;
 pub(crate) mod vault;
@@ -446,6 +447,7 @@ pub(crate) struct Lanes {
     search: Lane<search::Core>,
     /// The query generation the search lane's scans read, stored by its desk.
     search_current: Arc<AtomicU64>,
+    resolvers: resolve::Resolvers,
 }
 
 /// One answer taken by Lanes::next_answer, by the lane it came from.
@@ -455,6 +457,7 @@ pub(crate) enum Answer {
     File(file::Answer),
     Image(image::Answer),
     Search(search::Answer),
+    Resolved(resolve::Resolved),
 }
 
 /// The answers taken in one pass of the frame loop, against the per-pass bounds.
@@ -465,6 +468,7 @@ pub(crate) struct Pass {
     file: usize,
     image: usize,
     search: usize,
+    resolved: usize,
     resignaled: bool,
 }
 
@@ -484,6 +488,7 @@ impl Lanes {
         let search = Lane::start("search", search::QUEUE, search::ANSWERS, &wake, move || {
             search::Core::new(shared.clone())
         })?;
+        let resolvers = resolve::Resolvers::new(&wake)?;
         Ok(Self {
             wake,
             state,
@@ -492,6 +497,7 @@ impl Lanes {
             image,
             search,
             search_current,
+            resolvers,
         })
     }
 
@@ -512,6 +518,16 @@ impl Lanes {
     /// user has left.
     pub fn vault_check_at(&self) -> Option<Instant> {
         self.vault.check_at()
+    }
+
+    /// Resolve path, which subject names, on a thread of its own.
+    pub fn resolve(&mut self, subject: resolve::Subject, path: PathBuf) {
+        self.resolvers.start(subject, path);
+    }
+
+    /// Whether any path is still being resolved.
+    pub fn resolving(&self) -> bool {
+        self.resolvers.pending()
     }
 
     /// Queue request on the state lane. A full queue hands it back unanswered.
@@ -580,7 +596,7 @@ impl Lanes {
         // The file lane goes first, so a save's own answer is applied before the
         // watch event the save caused.
         if let Some(answer) = bounded(
-            &self.file,
+            || self.file.try_answer(),
             ANSWERS_PER_PASS,
             wake,
             &mut pass.file,
@@ -589,7 +605,7 @@ impl Lanes {
             return Some(Answer::File(answer));
         }
         if let Some(answer) = bounded(
-            &self.state,
+            || self.state.try_answer(),
             ANSWERS_PER_PASS,
             wake,
             &mut pass.state,
@@ -597,8 +613,18 @@ impl Lanes {
         ) {
             return Some(Answer::State(answer));
         }
+        let resolvers = &mut self.resolvers;
+        if let Some(answer) = bounded(
+            || resolvers.try_answer(),
+            ANSWERS_PER_PASS,
+            wake,
+            &mut pass.resolved,
+            resignaled,
+        ) {
+            return Some(Answer::Resolved(answer));
+        }
         while let Some(answer) = bounded(
-            self.vault.lane(),
+            || self.vault.lane().try_answer(),
             vault::PER_PASS,
             wake,
             &mut pass.vault,
@@ -609,7 +635,7 @@ impl Lanes {
             }
         }
         if let Some(answer) = bounded(
-            &self.image,
+            || self.image.try_answer(),
             ANSWERS_PER_PASS,
             wake,
             &mut pass.image,
@@ -618,7 +644,7 @@ impl Lanes {
             return Some(Answer::Image(answer));
         }
         bounded(
-            &self.search,
+            || self.search.try_answer(),
             search::PER_PASS,
             wake,
             &mut pass.search,
@@ -628,15 +654,15 @@ impl Lanes {
     }
 }
 
-/// One answer from lane while taken is under bound. At the bound the wake is
-/// signaled, once per pass, since the lane may still hold answers.
-fn bounded<C: Core>(
-    lane: &Lane<C>,
+/// One answer from take while taken is under bound. At the bound the wake is
+/// signaled, once per pass, since the queue may still hold answers.
+fn bounded<A>(
+    take: impl FnOnce() -> Option<A>,
     bound: usize,
     wake: &Wake,
     taken: &mut usize,
     resignaled: &mut bool,
-) -> Option<C::Answer> {
+) -> Option<A> {
     if *taken >= bound {
         if !*resignaled {
             *resignaled = true;
@@ -644,7 +670,7 @@ fn bounded<C: Core>(
         }
         return None;
     }
-    let answer = lane.try_answer()?;
+    let answer = take()?;
     wake.queued.fetch_sub(1, Ordering::SeqCst);
     *taken += 1;
     Some(answer)
@@ -970,7 +996,15 @@ mod tests {
         wake.drain();
         let (mut taken, mut resignaled) = (0, false);
         let mut answers = 0;
-        while bounded(&lane, ANSWERS_PER_PASS, &wake, &mut taken, &mut resignaled).is_some() {
+        while bounded(
+            || lane.try_answer(),
+            ANSWERS_PER_PASS,
+            &wake,
+            &mut taken,
+            &mut resignaled,
+        )
+        .is_some()
+        {
             answers += 1;
         }
         assert_eq!(answers, ANSWERS_PER_PASS);

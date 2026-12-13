@@ -207,5 +207,24 @@ topic="$vault/Notes/Area 01/Topic 01"
 	mark "click a file: link" click 386 434 quiet \
 	sh "grep -qx 'file://$vault/photo.png' '$run/opened'"
 down
+
+# The config names the big vault through a link and the session remembers its
+# real path. The window moves to the real vault once the link resolves, and a
+# quit leaves the link's path out of the session.
+mkdir "$run/links"
+ln -s "$vault" "$run/links/vault"
+printf 'vault %s\nvault %s\n' "$run/links/vault" "$small" > "$config/config"
+extra=${SLOWIO_EXTRA_PREFIXES:-}
+SLOWIO_EXTRA_PREFIXES="links=$run/links${extra:+,$extra}"
+up "relaunch through a link to the vault"
+"$app" --slowio-drive \
+	move 640 400 click 640 600 quiet sh "grim $run/shots/14-link.png" \
+	mark "quit after the link resolved" tap f2 quiet
+gone
+down
+if grep -aq "$run/links" "$config/state.bin"; then
+	echo "the session remembers the vault by its link" >&2
+	exit 1
+fi
 trap - EXIT
 echo "log: $run/slow.log"

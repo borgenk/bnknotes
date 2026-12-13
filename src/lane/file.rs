@@ -637,6 +637,14 @@ impl FileDesk {
         }
     }
 
+    /// The open vault's folder at from turned out to be the one at to: the
+    /// documents held for their saves write under to from now on.
+    pub fn rename_root(&mut self, from: &Path, to: &Path) {
+        for departing in &mut self.departing {
+            departing.doc.rename_root(from, to);
+        }
+    }
+
     /// Ask the documents held for their saves to follow the moves made outside
     /// the editor.
     pub fn want_follows(&mut self, moves: &[Moved]) {
@@ -2128,6 +2136,88 @@ mod tests {
             assert!(!a.exists(), "nothing is made at the old name");
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn reads_asked_under_a_link_answer_after_the_vault_takes_its_real_path() {
+        let dir = std::fs::canonicalize(temp_dir("carry-in-flight")).unwrap();
+        let (real, link) = (dir.join("real"), dir.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(real.join("a.md"), "a\n").unwrap();
+        std::fs::write(real.join("b.md"), "b\n").unwrap();
+        // The window is at the link. The note b is read, renamed outside the editor,
+        // and asked to follow; the note a is opened, and its read is asked for.
+        let tab = PaneSession {
+            path: Some(link.join("b.md")),
+            ..PaneSession::default()
+        };
+        let mut groups = [
+            restore_group(&[tab], 0, Some(&link), 0),
+            PaneGroup::with_seed(1),
+        ];
+        let mut desk = FileDesk::default();
+        desk.serve_inline(&mut groups, 0);
+        std::fs::rename(real.join("b.md"), real.join("c.md")).unwrap();
+        assert!(groups[0].want_follows(&[Moved {
+            from: link.join("b.md"),
+            to: link.join("c.md"),
+        }]));
+        groups[0].open_or_focus(&link.join("a.md"));
+        let asked = pump(&mut desk, &mut groups);
+        assert_eq!(asked.len(), 2, "a follow and a read are in flight");
+        // The link resolves, and the tabs go on under the folder's real path.
+        let [old_a, old_b] = groups;
+        let mut groups = [
+            restore_group(&[], 0, Some(&real), old_a.next_seed()),
+            PaneGroup::with_seed(old_b.next_seed()),
+        ];
+        groups[0].carry(old_a, &link, &real);
+        groups[1].carry(old_b, &link, &real);
+        desk.rename_root(&link, &real);
+        for request in asked {
+            desk.answer(serve(request), &mut groups, 2);
+        }
+        desk.serve_inline(&mut groups, 0);
+        let open: Vec<(Option<PathBuf>, String)> = groups[0]
+            .docs()
+            .map(|d| (d.path.clone(), d.text.text()))
+            .collect();
+        assert_eq!(
+            open,
+            [
+                (Some(real.join("c.md")), "b\n".to_string()),
+                (Some(real.join("a.md")), "a\n".to_string()),
+            ]
+        );
+        assert!(
+            !real.join("b.md").exists(),
+            "nothing is made at the old name"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_note_held_for_its_save_goes_on_under_the_real_path() {
+        let dir = std::fs::canonicalize(temp_dir("carry-departing")).unwrap();
+        let (real, link) = (dir.join("real"), dir.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(real.join("a.md"), "a\n").unwrap();
+        // A tab closed under the link with its save still to go, and a tab left
+        // behind by an earlier vault.
+        let mut groups = open(&link.join("a.md"));
+        groups[0].active_doc_mut().text.insert_str("edited ");
+        groups[0].want_saves();
+        let mut desk = FileDesk::default();
+        let closed = groups[0].detach(0).expect("the tab");
+        desk.depart(closed, 0);
+        let elsewhere = PathBuf::from("/home/user/other/b.md");
+        desk.depart(EditorPane::pending(&elsewhere, PendingView::default()), 0);
+        desk.rename_root(&link, &real);
+        let held: Vec<Option<&Path>> = desk.departing().map(|d| d.path.as_deref()).collect();
+        assert_eq!(held, [Some(real.join("a.md").as_path()), Some(&*elsewhere)]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

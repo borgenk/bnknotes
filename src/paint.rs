@@ -1980,14 +1980,14 @@ pub(crate) fn push_tree(
 const NO_VAULT_LABEL: &str = "No vault open";
 
 /// Draw the sidebar of a window with no vault open into its column rect: the
-/// sidebar's background and NO_VAULT_LABEL where the first row would sit, cut short
-/// with an ellipsis when the column is too narrow for it.
+/// background and, where the first row would sit, opening (while a launch path
+/// resolves) or NO_VAULT_LABEL, cut short with an ellipsis.
 pub(crate) fn push_no_vault(
     list: &mut DisplayList,
     fonts: &Fonts,
     rect: Rect,
-    scale: Scale,
-    body_size: u32,
+    (scale, body_size): (Scale, u32),
+    opening: Option<&str>,
 ) {
     list.push(DrawCmd::Fill {
         rect,
@@ -2007,7 +2007,12 @@ pub(crate) fn push_no_vault(
         rect.y + pad + m.ascent,
         right,
         TREE_TEXT_COLOR,
-        fit_label(face, NO_VAULT_LABEL, (right - left).max(0)).into_owned(),
+        fit_label(
+            face,
+            opening.unwrap_or(NO_VAULT_LABEL),
+            (right - left).max(0),
+        )
+        .into_owned(),
         m,
     ));
 }
@@ -6811,16 +6816,19 @@ mod tests {
             w: 320,
             h: 400,
         };
-        let mut list = DisplayList::new();
-        push_no_vault(&mut list, &fonts, rect, Scale::ONE, FONT_SIZE);
-        let said: Vec<&str> = list
-            .iter()
-            .filter_map(|c| match c {
-                DrawCmd::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(said, ["No vault open"]);
+        let said = |opening| {
+            let mut list = DisplayList::new();
+            push_no_vault(&mut list, &fonts, rect, (Scale::ONE, FONT_SIZE), opening);
+            list.iter()
+                .filter_map(|c| match c {
+                    DrawCmd::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(said(None), ["No vault open"]);
+        // While a launch path resolves, the sidebar says what it is opening.
+        assert_eq!(said(Some("Opening Home.md")), ["Opening Home.md"]);
 
         // The tree's own painter draws no rows and no footer with no vault open, so
         // the footer's filter toggle has nothing on screen to be hit.

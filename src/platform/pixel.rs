@@ -20,10 +20,9 @@ pub(crate) fn premultiplied_over(src: u32, dst: u32) -> u32 {
     (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
-/// `ink` laid over the opaque surface `behind` at coverage `a` in 0..=1, as an
-/// opaque `0x00RRGGBB`. The display list draws only opaque fills, so chrome that
-/// wants to read as translucent (an overlay scrollbar, a tinted panel) blends
-/// itself against the surface it is known to sit on.
+/// ink laid over the opaque surface behind at coverage a in 0..=1, as an
+/// opaque 0x00RRGGBB. Chrome that reads as translucent over a known surface
+/// blends itself against it and draws opaque.
 pub(crate) fn tint(behind: u32, ink: u32, a: f32) -> u32 {
     let a = a.clamp(0.0, 1.0);
     let ch = |shift: u32| {

@@ -246,7 +246,8 @@ fn add_vault(path: &Path, vault: &Path) -> Result<()> {
         text.push('\n');
     }
     text.push_str(&line);
-    file::save_atomic(path, text.as_bytes())
+    file::save_atomic(path, text.as_bytes())?;
+    Ok(())
 }
 
 /// Read and decode the session state at path, falling back to the first-run default
@@ -280,7 +281,8 @@ fn save_session(path: &Path, session: &Session) -> Result<()> {
     }
     let _lock = FileLock::acquire(&path.with_file_name(store::LOCK_FILENAME));
     let merged = store::merged_session(&load_session(path), session);
-    file::save_atomic(path, &store::encode(&merged)?)
+    file::save_atomic(path, &store::encode(&merged)?)?;
+    Ok(())
 }
 
 /// Keep bytes as vault's chip picture in the config folder dir and bake the chip it

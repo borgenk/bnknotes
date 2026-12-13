@@ -27,6 +27,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::platform::error::{Error, Result};
+use crate::platform::ffi;
 
 /// The UTF-8 byte-order mark. Some editors prepend it; we strip it on load and,
 /// if it was present, restore it on save.
@@ -86,14 +87,20 @@ impl DiskSnapshot {
     /// `None` to `Some` transition (or the reverse) is itself a change.
     #[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
     pub fn of(path: &Path) -> Option<Self> {
-        let m = std::fs::metadata(path).ok()?;
-        Some(Self {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| Self::from_metadata(&m))
+    }
+
+    /// The identity metadata describes, for a file already open.
+    pub fn from_metadata(m: &std::fs::Metadata) -> Self {
+        Self {
             dev: m.dev(),
             ino: m.ino(),
             size: m.size(),
             mtime: m.mtime(),
             mtime_nsec: m.mtime_nsec(),
-        })
+        }
     }
 
     /// Whether both snapshots are of one file (same device and inode), whatever
@@ -195,21 +202,25 @@ pub fn normalize_newlines(s: &str) -> String {
 /// partially-written file, and the directory flush is what keeps a crash just after
 /// the save from reverting the file to its previous contents. The temp file is
 /// removed on any failure.
+///
+/// Returns the identity of the file now at path, taken from the temp file before
+/// the rename, so a writer that replaces the file straight after is not mistaken
+/// for this save.
 #[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
-pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<DiskSnapshot> {
     let file_name = path
         .file_name()
         .ok_or_else(|| Error::msg("cannot save: path has no file name"))?;
-    // A dotfile sibling (".name.tmp.<pid>") in the target's directory, so the
+    // A dotfile sibling (".name.tmp.<tid>") in the target's directory, so the
     // rename stays on the same filesystem and the temp name will not collide
-    // with the target or with another process's save.
+    // with the target or with a save made by another process or thread.
     let mut tmp_name = OsString::from(".");
     tmp_name.push(file_name);
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    tmp_name.push(format!(".tmp.{}", ffi::thread_id()));
     let tmp = path.with_file_name(tmp_name);
 
     match write_then_rename(&tmp, path, bytes) {
-        Ok(()) => Ok(()),
+        Ok(disk) => Ok(disk),
         Err(e) => {
             // Best effort: don't leave the staging file behind on failure.
             let _ = std::fs::remove_file(&tmp);
@@ -240,7 +251,7 @@ impl FileLock {
 }
 
 #[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
-fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<DiskSnapshot> {
     let mut file = File::create(tmp)?;
     file.write_all(bytes)?;
     // Carry the target's permission bits onto the temp before it replaces it.
@@ -253,9 +264,14 @@ fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     // Flush the contents to disk before the rename publishes them, so the
     // renamed file is never an empty or truncated placeholder.
     file.sync_all()?;
+    drop(file);
+    // Read once the temp is closed, which is when some servers settle its mtime.
+    // The temp's name is this thread's own, and a rename keeps the device, inode,
+    // size and mtime.
+    let disk = DiskSnapshot::from_metadata(&std::fs::metadata(tmp)?);
     std::fs::rename(tmp, path)?;
     sync_parent_dir(path);
-    Ok(())
+    Ok(disk)
 }
 
 /// Flush the directory entry the rename just wrote, so a crash straight after a save

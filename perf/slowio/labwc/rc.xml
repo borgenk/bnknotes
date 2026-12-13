@@ -2,6 +2,7 @@
 <labwc_config>
   <keyboard>
     <keybind key="W-m"><action name="ToggleMaximize"/></keybind>
+    <keybind key="F2"><action name="Close"/></keybind>
   </keyboard>
   <windowRules>
     <windowRule identifier="*"><action name="Maximize"/></windowRule>

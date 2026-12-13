@@ -90,6 +90,9 @@ pub struct TextBuffer {
     next_version: u64,
     /// The version last written to disk, against which `is_modified` compares.
     saved_version: u64,
+    /// Whether the buffer takes no edits: a document whose text has not arrived
+    /// yet, which the arriving text replaces whole. Every editing method checks it.
+    locked: bool,
 }
 
 impl TextBuffer {
@@ -112,6 +115,16 @@ impl TextBuffer {
             version: 0,
             next_version: 1,
             saved_version: 0,
+            locked: false,
+        }
+    }
+
+    /// An empty buffer that takes no edits, for a document still waiting for its
+    /// text.
+    pub fn locked() -> Self {
+        Self {
+            locked: true,
+            ..Self::new()
         }
     }
 
@@ -146,18 +159,34 @@ impl TextBuffer {
     /// the next edit checkpoints the saved state and can be undone back to it.
     ///
     /// [`is_modified`]: Self::is_modified
+    #[cfg(test)]
     pub fn mark_saved(&mut self) {
         self.saved_version = self.version;
         self.group = Coalesce::None;
     }
 
+    /// Record that the contents at version are on disk: a write cut at that version
+    /// was confirmed. Typing since then keeps the buffer modified, and undoing back
+    /// to that version reads clean.
+    pub fn mark_saved_at(&mut self, version: u64) {
+        self.saved_version = version;
+    }
+
+    /// End the current undo group, so the next edit starts a step of its own. A save
+    /// cut here can then be undone back to exactly.
+    pub fn end_group(&mut self) {
+        self.group = Coalesce::None;
+    }
+
     /// Replace the whole buffer with `text` freshly read from disk, and mark it
-    /// clean: the contents now match the file again. Used when the editor reloads
-    /// a document changed outside it. Undo history is dropped (it described the
+    /// clean: the contents now match the file again. Used when a document's text
+    /// arrives and when the editor reloads one changed outside it, so a locked
+    /// buffer takes edits from here on. Undo history is dropped (it described the
     /// old contents), the cursor returns to the top, and the version advances
     /// (never reused) so anything keyed on the version re-derives against the new
     /// text rather than a stale cache from a coincidentally equal number.
     pub fn reload(&mut self, text: String) {
+        self.locked = false;
         self.text = Rope::from_str(&text);
         self.cursor = 0;
         self.anchor = None;
@@ -230,6 +259,9 @@ impl TextBuffer {
     /// Insert `s` at the cursor, first replacing any selection, and advance past
     /// it. Clears the selection.
     pub fn insert_str(&mut self, s: &str) {
+        if self.locked {
+            return;
+        }
         // A single non-whitespace character coalesces with neighboring typing;
         // pastes, whitespace, and selection-replacements are their own steps.
         let group = if self.selection().is_none() && coalescable_insert(s) {
@@ -250,6 +282,9 @@ impl TextBuffer {
     /// each line it adds carries the quote marker. Before or within the marker, or
     /// off a quote, the text goes in unchanged.
     pub fn paste_str(&mut self, s: &str) {
+        if self.locked {
+            return;
+        }
         // The line is read once the selection is gone, since the paste lands on what
         // is left of it.
         let replacing = self.selection().is_some();
@@ -284,6 +319,9 @@ impl TextBuffer {
     /// when at its end. The caret lands at the end of s, on the new line, and typing
     /// on from there joins the same undo step.
     pub fn insert_line(&mut self, s: &str, above: bool) {
+        if self.locked {
+            return;
+        }
         let group = if coalescable_insert(s) {
             Coalesce::Insert
         } else {
@@ -310,6 +348,9 @@ impl TextBuffer {
     /// undo step. The cursor lands at the end of the last replacement.
     /// Returns whether anything changed.
     pub fn replace_ranges(&mut self, ranges: &[(usize, usize)], with: &str) -> bool {
+        if self.locked {
+            return false;
+        }
         if ranges.is_empty() {
             return false;
         }
@@ -341,6 +382,9 @@ impl TextBuffer {
     /// selection, or with the cursor before the marker, it inserts a plain
     /// newline. Always changes the buffer, so it returns `true`.
     pub fn enter(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         if self.selection().is_some() {
             self.insert_str("\n");
             return true;
@@ -399,6 +443,9 @@ impl TextBuffer {
     /// recognizes such a line and insets it under the item text with no bullet.
     /// Falls back to a plain break when the cursor is not on an item's content.
     pub fn list_continuation(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let (ls, _le, line) = self.content_line_at(self.cursor);
         let (_style, marker_len) = markdown::classify(&line);
         if marker_len == 0 || self.cursor < ls + marker_len {
@@ -469,6 +516,9 @@ impl TextBuffer {
     /// or reveals the line. Returns whether the buffer changed (`false` off a
     /// task line).
     pub fn toggle_task(&mut self, offset: usize) -> bool {
+        if self.locked {
+            return false;
+        }
         let (ls, _, line) = self.content_line_at(offset.min(self.text.len()));
         let (style, marker_len) = markdown::classify(&line);
         let markdown::LineStyle::Task { checked } = style else {
@@ -502,6 +552,9 @@ impl TextBuffer {
     /// one undo step, and the cursor and selection ride the edits so a repeated
     /// press keeps acting on the same lines. Returns whether the buffer changed.
     pub fn toggle_task_list(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let (first, last) = self.block_lines();
         let single = first == last;
         let mut changed = false;
@@ -552,6 +605,9 @@ impl TextBuffer {
     /// The whole sweep is one undo step, and the cursor and selection ride the
     /// edits. Returns whether the buffer changed.
     pub fn toggle_quote(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let (first, last) = self.block_lines();
         let has_text = |line| !matches!(self.quote_line(line), QuoteLine::Blank);
         let top = (first..=last).find(|&line| has_text(line));
@@ -639,6 +695,9 @@ impl TextBuffer {
     /// always has a parent above it. The cursor rides with the text so the editing
     /// position is preserved. Returns whether the buffer changed.
     pub fn nest_list_item(&mut self, outdent: bool) -> bool {
+        if self.locked {
+            return false;
+        }
         let line_idx = self.text.byte_to_line(self.cursor);
         let (ls, _, line) = self.content_line_at(self.cursor);
         if !is_list(&line) {
@@ -696,6 +755,9 @@ impl TextBuffer {
     /// less than a full unit of indentation takes what is there. Returns whether
     /// the buffer changed.
     pub fn indent_block(&mut self, outdent: bool) -> bool {
+        if self.locked {
+            return false;
+        }
         let (first, last) = self.block_lines();
         let unit = self.block_indent_unit(first, last);
         let mut changed = false;
@@ -807,6 +869,9 @@ impl TextBuffer {
     /// the delete keys' own reach, always are). A collapsed range is a no-op
     /// returning false.
     pub fn delete_range(&mut self, start: usize, end: usize) -> bool {
+        if self.locked {
+            return false;
+        }
         if start >= end {
             return false;
         }
@@ -854,6 +919,9 @@ impl TextBuffer {
     /// so the table cannot be broken by a stray delete; at the first cell it is a
     /// no-op.
     pub fn backspace(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         if self.take_selection() {
             return true;
         }
@@ -881,6 +949,9 @@ impl TextBuffer {
     /// Shift+Tab. At the last cell, Tab adds a new row and lands in it; at the first
     /// cell, Shift+Tab does nothing. Returns whether the buffer or caret changed.
     pub fn tab_cell(&mut self, forward: bool) -> bool {
+        if self.locked {
+            return false;
+        }
         let Some(cell) = table::cell_at(&self.text, self.cursor) else {
             return false;
         };
@@ -917,6 +988,9 @@ impl TextBuffer {
     /// Add an empty row to the bottom of the table `block` (the add-row affordance),
     /// caret into its first cell. Returns true.
     pub fn add_table_row(&mut self, block: table::Block) -> bool {
+        if self.locked {
+            return false;
+        }
         let cols = table::row_cells(&self.text, block.delim).len().max(1);
         self.insert_row_after(block.end - 1, cols);
         true
@@ -941,6 +1015,9 @@ impl TextBuffer {
     /// the row that takes its place (or out of the table). One undo step. `false`
     /// when the caret is not in a table cell.
     pub fn remove_table_row(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let Some(cell) = table::cell_at(&self.text, self.cursor) else {
             return false;
         };
@@ -970,6 +1047,9 @@ impl TextBuffer {
     /// column. A no-op on a single-column table (its last column cannot go) or off
     /// a cell. One undo step; rows edited back to front so cuts do not shift.
     pub fn remove_table_column(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let Some(cell) = table::cell_at(&self.text, self.cursor) else {
             return false;
         };
@@ -998,6 +1078,9 @@ impl TextBuffer {
     /// delimiter cell on the delimiter row. One undo step. Rows are edited back to
     /// front so earlier insertions do not shift later ones.
     pub fn add_table_column(&mut self, block: table::Block) -> bool {
+        if self.locked {
+            return false;
+        }
         self.checkpoint(Coalesce::None);
         for row in (block.header..block.end).rev() {
             let (ls, le) = self.text.line_content_range(row);
@@ -1017,6 +1100,9 @@ impl TextBuffer {
     /// Delete the selection if there is one, else the grapheme cluster after the
     /// cursor (forward delete). Returns whether anything changed.
     pub fn delete_forward(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         if self.take_selection() {
             return true;
         }
@@ -1030,6 +1116,9 @@ impl TextBuffer {
     /// previous word boundary (Ctrl+Backspace). Each word delete is its own undo
     /// step. Returns whether anything changed.
     pub fn delete_word_back(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         if self.take_selection() {
             return true;
         }
@@ -1040,6 +1129,9 @@ impl TextBuffer {
     /// Delete the selection if there is one, else from the cursor forward to the
     /// next word boundary (Ctrl+Delete). Returns whether anything changed.
     pub fn delete_word_forward(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         if self.take_selection() {
             return true;
         }
@@ -1100,6 +1192,9 @@ impl TextBuffer {
     /// buffer with no trailing newline (the final line, or an empty last line),
     /// the preceding newline is consumed instead so no blank line is left behind.
     pub fn delete_line(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let (lo, hi) = self.selection().unwrap_or((self.cursor, self.cursor));
         let first = self.text.byte_to_line(lo);
         let last = self.text.byte_to_line(hi);
@@ -1214,6 +1309,9 @@ impl TextBuffer {
 
     /// Undo the most recent edit group. Returns whether anything changed.
     pub fn undo(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let Some(prev) = self.undo.pop_back() else {
             return false;
         };
@@ -1225,6 +1323,9 @@ impl TextBuffer {
 
     /// Redo the most recently undone edit group. Returns whether anything changed.
     pub fn redo(&mut self) -> bool {
+        if self.locked {
+            return false;
+        }
         let Some(next) = self.redo.pop() else {
             return false;
         };
@@ -2992,6 +3093,43 @@ mod tests {
         assert!(!b.is_modified(), "saving clears the modified flag");
         b.backspace();
         assert!(b.is_modified(), "a later edit dirties it again");
+    }
+
+    #[test]
+    fn a_write_confirmed_after_more_typing_keeps_the_buffer_modified() {
+        let mut b = TextBuffer::new();
+        b.insert_str("abc");
+        // A save is cut here; typing goes on while it is written.
+        let written = b.version();
+        b.end_group();
+        b.insert_str("d");
+        b.mark_saved_at(written);
+        assert!(b.is_modified(), "the d is not on disk");
+        b.undo();
+        assert_eq!(b.text(), "abc");
+        assert!(
+            !b.is_modified(),
+            "undoing back to what was written reads clean"
+        );
+        b.undo();
+        assert!(b.is_modified(), "undoing past it reads modified");
+    }
+
+    #[test]
+    fn a_locked_buffer_takes_no_edit() {
+        let mut b = TextBuffer::locked();
+        b.insert_str("typed");
+        b.paste_str("pasted");
+        b.insert_line("line", false);
+        assert!(!b.replace_ranges(&[(0, 0)], "all"));
+        assert!(!b.enter());
+        assert!(!b.backspace());
+        assert!(!b.delete_forward());
+        assert!(!b.toggle_task_list());
+        assert!(!b.toggle_quote());
+        assert!(!b.undo());
+        assert_eq!((b.text().as_str(), b.version()), ("", 0));
+        assert!(!b.is_modified());
     }
 
     #[test]

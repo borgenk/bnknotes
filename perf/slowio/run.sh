@@ -31,7 +31,13 @@ unset WAYLAND_DISPLAY DISPLAY
 
 compositor=
 editor=
+# Start the compositor and the editor, marking the step named $1. Any further
+# arguments go to the editor.
 up() {
+	step=$1
+	shift
+	# A socket left by a compositor that was killed is not the new one's.
+	rm -f "$run/xdg/wayland-0" "$run/xdg/wayland-0.lock"
 	WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
 		labwc -C perf/slowio/labwc > "$run/labwc.log" 2>&1 &
 	compositor=$!
@@ -45,22 +51,68 @@ up() {
 		sleep 0.05
 	done
 	export WAYLAND_DISPLAY=wayland-0
-	"$app" --slowio-drive mark "$1"
+	"$app" --slowio-drive mark "$step"
 	(cd "$run" && LD_PRELOAD="$root/target/slowio/slowfs.so" SLOWFS_LAT_US="$lat" \
 		SLOWFS_PREFIXES="vault=$vault,small=$small,config=$config,fonts=/usr/share/fonts${SLOWIO_EXTRA_PREFIXES:+,$SLOWIO_EXTRA_PREFIXES}" \
-		exec "$app" "$vault/Home.md") > "$run/app.log" 2>&1 &
+		exec "$app" "$@") > "$run/app.log" 2>&1 &
 	editor=$!
 	"$app" --slowio-drive quiet
 }
-down() {
-	kill "$editor" 2>/dev/null || true
-	sleep 0.5
-	kill "$compositor" 2>/dev/null || true
-	sleep 0.5
+# Wait for the editor to end on its own, for at most 30 s, and fail the run when
+# it did not end well.
+gone() {
+	tries=0
+	while kill -0 "$editor" 2>/dev/null; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 600 ]; then
+			echo "the editor did not quit; see $run/app.log" >&2
+			exit 1
+		fi
+		sleep 0.05
+	done
+	status=0
+	wait "$editor" || status=$?
+	editor=
+	if [ "$status" -ne 0 ]; then
+		echo "the editor quit with status $status; see $run/app.log" >&2
+		exit 1
+	fi
 }
+# Stop process $1 and wait until it is gone: asked to end, and killed if it has
+# not after 5 s.
+stop() {
+	kill "$1" 2>/dev/null || return 0
+	tries=0
+	while kill -0 "$1" 2>/dev/null; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 100 ]; then
+			kill -9 "$1" 2>/dev/null || true
+			break
+		fi
+		sleep 0.05
+	done
+	wait "$1" 2>/dev/null || true
+}
+# Stop the editor and the compositor and wait for both to be gone, so the next
+# compositor does not find the last one's socket and the log has one writer.
+down() {
+	if [ -n "$editor" ]; then
+		stop "$editor"
+		editor=
+	fi
+	if [ -n "$compositor" ]; then
+		stop "$compositor"
+		compositor=
+	fi
+}
+# A signal ends the script through its exit, so the compositor and the editor are
+# stopped then too.
 trap down EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-up launch
+up launch "$vault/Home.md"
 # A fresh virtual pointer drops its first click, so the run starts with a move and
 # a click in the editor.
 "$app" --slowio-drive \
@@ -99,8 +151,20 @@ up launch
 	sh "grim $run/shots/08-back.png"
 down
 
-up "relaunch with the saved session"
+up "relaunch with the saved session" "$vault/Home.md"
 grim "$run/shots/09-relaunch.png"
+# Two more notes of the open folder as tabs, and the window closed right after a
+# keystroke, so the close finds a save to wait for.
+"$app" --slowio-drive \
+	move 640 400 click 640 600 quiet \
+	mark "open two more notes from the tree" click 150 159 quiet click 150 185 quiet \
+	sh "grim $run/shots/10-tabs.png" \
+	mark "quit with a save waiting" type "z" tap f2 quiet
+gone
+down
+
+up "relaunch with the saved tabs"
+grim "$run/shots/11-saved-tabs.png"
 down
 trap - EXIT
 echo "log: $run/slow.log"

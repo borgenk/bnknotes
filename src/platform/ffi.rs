@@ -51,9 +51,10 @@ const MSG_CTRUNC: c_int = 0x8;
 
 /// Open the pipe with both ends close-on-exec.
 const O_CLOEXEC: c_int = 0x8_0000;
-/// Open a pipe end non-blocking, so a read that finds it empty returns rather than
-/// waiting (the wake pipe, drained after poll reports it readable).
-const O_NONBLOCK: c_int = 0x800;
+/// Open without waiting: a read of an empty pipe returns rather than waiting (the
+/// wake pipe, drained after poll reports it readable), and a FIFO opens without
+/// waiting for a writer.
+pub(crate) const O_NONBLOCK: c_int = 0x800;
 
 const EINTR: c_int = 4;
 /// A timed-out or would-block read (EAGAIN == EWOULDBLOCK on Linux).
@@ -157,6 +158,7 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+    fn gettid() -> c_int;
     fn renameat2(
         olddirfd: c_int,
         oldpath: *const c_char,
@@ -164,6 +166,13 @@ unsafe extern "C" {
         newpath: *const c_char,
         flags: c_uint,
     ) -> c_int;
+}
+
+/// The kernel's id for the calling thread: unique among the threads alive on the
+/// system, and equal to the process id on the main thread.
+pub fn thread_id() -> i32 {
+    // SAFETY: gettid takes nothing and cannot fail.
+    unsafe { gettid() }
 }
 
 /// `struct tm`, the Linux/glibc layout. Only the civil fields below are read; the

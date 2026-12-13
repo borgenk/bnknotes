@@ -19,22 +19,25 @@ use self::present::GpuPresentation;
 use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
 use crate::config::{self, CaretConfig, IconKeys, Vault, VaultKind, vault_name};
+use crate::confirm::{self, Choice, Confirm, Subject};
 use crate::icon::ChipPx;
 use crate::index::{Caps, Cut, Index, Progress};
+use crate::lane::file::{FileDesk, Settled};
 use crate::lane::state::{Baked, Request as StateRequest, SessionDesk};
 use crate::lane::{self, Lanes, Pass};
 use crate::menu::{Menu, MenuAction, MenuItem};
 use crate::paint::{
     BarCtx, CaretPaint, PaintParams, RailDragView, RailView, TabStrip, TreeDrop, TreeMarks,
     build_display_list_into, build_find_paint, conflict_banner_layout, diff_columns, font_sizes,
-    measure_tree, measure_tree_field, push_ai_preview, push_conflict_banner, push_diff_view,
-    push_image_view, push_menu, push_no_vault, push_palette, push_rail, push_splitter,
-    push_top_bar, push_tree, push_tree_drag_label, push_tree_note, top_bar_height, tree_metrics,
+    measure_tree, measure_tree_field, push_ai_preview, push_confirm, push_conflict_banner,
+    push_diff_view, push_image_view, push_menu, push_no_vault, push_palette, push_pane_status,
+    push_quit_notice, push_rail, push_splitter, push_top_bar, push_tree, push_tree_drag_label,
+    push_tree_note, top_bar_height, tree_metrics,
 };
 use crate::palette::{Palette, PaletteAction, PaletteRow, Rows};
 use crate::pane::{
-    CaretAnim, CaretBlink, CaretFrame, CaretOwner, ClickChain, Columns, Focus, Hit, PaneGroup,
-    PaneLayout, Saved, TreePane, restore_group,
+    CaretAnim, CaretBlink, CaretFrame, CaretOwner, ClickChain, Closing, Columns, EditorPane, Focus,
+    Hit, PaneGroup, PaneLayout, TreePane, restore_group,
 };
 use crate::platform::conn::{self, Connection, Fill};
 use crate::platform::error::{Error, Result};
@@ -49,13 +52,16 @@ use crate::platform::protocol::{
 use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{self, Arg, Message, Reader};
 use crate::platform::xkb::Xkb;
+use crate::quit::{self, Quit};
 use crate::render::display::{DisplayList, DrawCmd};
 use crate::render::image::ImageStore;
 use crate::scale::Scale;
 use crate::search;
 use crate::store;
 use crate::text::TextBuffer;
-use crate::theme::{BACKGROUND, CARET_WIDTH, FONT_SIZE, RAIL_RADIUS};
+use crate::theme::{
+    BACKGROUND, CARET_WIDTH, FONT_SIZE, MARGIN, PANE_STATUS_ERROR, PANE_STATUS_TEXT, RAIL_RADIUS,
+};
 use crate::tree;
 
 /// Upper bound on either surface dimension, applied to a compositor-supplied
@@ -73,9 +79,6 @@ const SERVER_ID_BASE: u32 = 0xff00_0000;
 /// Short enough that "did that save?" never comes up, and long enough that a fast
 /// typist's pauses do not each cost a write.
 const AUTOSAVE_IDLE: Duration = Duration::from_secs(2);
-
-/// Longest the window's exit waits for its last session snapshot to be written.
-const SESSION_SAVE_AT_QUIT: Duration = Duration::from_secs(2);
 
 /// A compositor scale of 1.0, in the fractional-scale protocol's 120ths unit. The
 /// scale is unknown until the compositor reports it, so the window opens at unity.
@@ -619,6 +622,10 @@ struct State {
     lanes: Lanes,
     /// The session save in flight and the snapshots waiting behind it.
     sessions: SessionDesk,
+    /// The file requests in flight, and the documents held for their saves.
+    files: FileDesk,
+    /// Where the window's way out stands once its close is taken.
+    quit: Quit,
     /// What the loop waits on, rebuilt in place each pass.
     poll: PollSet,
     /// Numbers the chip picture requests, so an answer to one the user has since
@@ -637,6 +644,9 @@ struct State {
     /// The open palette, `None` when none is. It floats over the window and takes
     /// every key while it is up (see [`crate::palette`]).
     palette: Option<Palette>,
+    /// The question asked before text is let go, while it waits for an answer. It
+    /// floats over everything and holds the keyboard and the pointer.
+    confirm: Option<Confirm>,
     /// The last search's answer, kept so a query that only grew can narrow to the
     /// notes its prefix already matched rather than walking the vault again. Reset
     /// when a search palette opens; meaningless while none is.
@@ -799,10 +809,8 @@ struct VaultPass {
     /// Moves made outside the editor, for the tree to carry its open folders
     /// across. Cleared after each pass and kept for the next.
     moves: Vec<lane::vault::Moved>,
-    /// A tab followed a move.
-    followed: bool,
-    /// A tab reloaded or raised a conflict.
-    changed: bool,
+    /// What the file answers did to their documents.
+    files: Settled,
     /// The tree's footer status line changed.
     status: bool,
 }
@@ -1226,6 +1234,8 @@ impl State {
             ai: None,
             lanes,
             sessions: SessionDesk::default(),
+            files: FileDesk::default(),
+            quit: Quit::Running,
             poll: PollSet::new(),
             state_op: 0,
             bake_refused: false,
@@ -1234,6 +1244,7 @@ impl State {
             ai_enabled: config.ai.enabled,
             ai_provider: config.ai.provider,
             palette: None,
+            confirm: None,
             search: search::Results::default(),
             last_vault: None,
             image_view: None,
@@ -1591,38 +1602,8 @@ impl State {
             eprintln!("bnknotes: renderer: gpu ({})", gpu.name());
         }
         self.run_until(|s| s.closed)?;
-        // The last word on the way out: whatever the idle window was still holding
-        // goes to disk before the documents do, so closing the window is never how
-        // the last sentence is lost.
-        self.save_all();
-        // Remember the layout for next launch: column sizes, tree root and open
-        // folders, and each pane's file with its caret and scroll.
-        self.save_session();
-        self.await_session_saves();
         self.finish_serving();
         Ok(())
-    }
-
-    /// Hold the exit until the last session snapshot is written, applying answers
-    /// as they come, for at most SESSION_SAVE_AT_QUIT. Storage that does not
-    /// answer in that time costs the last layout change.
-    fn await_session_saves(&mut self) {
-        let deadline = Instant::now() + SESSION_SAVE_AT_QUIT;
-        while !self.sessions.is_idle() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                eprintln!("bnknotes: the layout was not saved before quitting");
-                return;
-            }
-            self.poll.clear();
-            let wake = self.poll.add(self.lanes.wake().fd());
-            if self.poll.wait(Some(left)).is_err() {
-                return;
-            }
-            if self.poll.readable(wake) {
-                self.drain_lanes();
-            }
-        }
     }
 
     /// The current layout as a persistable session (see [`crate::store`]). The
@@ -1687,18 +1668,28 @@ impl State {
     /// expanded folders travel with it, so leaving one and coming back restores what
     /// it was showing, within the session as well as across launches. A click on the
     /// active vault's own chip changes nothing.
+    ///
+    /// Switching replaces both panes' documents wholesale, so the outgoing vault's
+    /// notes are written first, and a document whose text that cannot keep is asked
+    /// about before anything is let go.
     pub(super) fn switch_vault(&mut self, i: usize) {
         let Some(root) = self.vaults.get(i).map(|v| v.path.clone()) else {
             return;
         };
-        if self.tree.root() == Some(root.as_path()) {
+        if self.confirm.is_some() || self.tree.root() == Some(root.as_path()) {
             return;
         }
+        let subject = Subject::Switch { root: root.clone() };
+        match confirm::save_and_ask(subject, &mut self.editors) {
+            Some(confirm) => self.open_confirm(confirm),
+            None => self.enter_vault(root),
+        }
+    }
+
+    /// Replace the panes and the tree with those of the vault at root.
+    fn enter_vault(&mut self, root: PathBuf) {
         // Where the window is leaving, for the palette to offer coming back to.
         self.last_vault = self.tree.root().map(Path::to_path_buf);
-        // Switching replaces both panes' documents wholesale, so the outgoing vault's
-        // notes are written before its tabs are let go of.
-        self.save_all();
         // Save the outgoing vault while it is still the active one: a save carries
         // only the active vault's entry to disk, so its tabs have to go now. This
         // also lands them in `vault_prefs`, where switching straight back finds them.
@@ -1710,17 +1701,23 @@ impl State {
             .unwrap_or_else(|| store::VaultSession::new(root.clone()));
         let show_empty_dirs = self.vault_prefs.show_empty_dirs(&root);
         let (scale, body_size) = (self.scale(), self.body_size);
+        let now = Instant::now();
         for (g, pane) in layout.panes.iter().enumerate() {
-            self.editors[g] =
-                restore_group(&pane.tabs, pane.active as usize, Some(&root), g as u64);
+            // The documents with a save to write stay held until it answers. The new
+            // group mints ids past the old one's, so no id names two documents.
+            let seed = self.editors[g].next_seed();
+            let old = std::mem::replace(
+                &mut self.editors[g],
+                restore_group(&pane.tabs, pane.active as usize, Some(&root), seed),
+            );
+            self.files.leave(old, g);
             // A restored group starts at scale 1.0, which is the truth only at
             // startup, before the compositor has reported one. This window already
             // knows its scale, so the new tabs take it now.
             self.editors[g].set_scale(scale, body_size);
         }
-        self.lanes
-            .vault()
-            .open(&root, layout.expanded.clone(), Instant::now());
+        self.lanes.vault().open(&root, layout.expanded.clone(), now);
+        self.files.switched(now);
         self.tree.tree = Some(tree::Tree::new(
             Index::new(root, Caps::VAULT),
             layout.expanded.iter().cloned().collect(),
@@ -2088,13 +2085,10 @@ impl State {
     fn open_match(&mut self, path: &Path, offset: usize) {
         self.open_file(path);
         let i = self.active_editor();
-        // The hit was measured against the note as it was scanned; the buffer it lands
-        // in is that same text (an open tab was searched as its buffer), but a note
-        // that changed under the scan could still be shorter, so the offset is clamped
-        // rather than trusted.
-        let end = self.editors[i].text.rope().len();
-        let at = offset.min(end);
-        self.editors[i].text.set_cursor(at, false);
+        // A note that changed under the scan can be shorter than the hit's offset, so
+        // the caret clamps into the text. A note still loading takes the place when
+        // its text arrives.
+        self.editors[i].active_doc_mut().place_cursor(offset);
         self.bump_caret();
         self.reveal_active_caret();
         self.dirty = true;
@@ -2510,6 +2504,11 @@ impl State {
             match answer {
                 lane::Answer::State(answer) => self.apply_state(answer),
                 lane::Answer::Vault(event) => self.apply_vault(event),
+                lane::Answer::File(answer) => {
+                    let shown = if self.panes.second_open { 2 } else { 1 };
+                    let settled = self.files.answer(answer, &mut self.editors, shown);
+                    self.vault_pass.files.merge(settled);
+                }
             }
         }
         self.finish_vault_pass();
@@ -2520,9 +2519,9 @@ impl State {
         self.send_session();
     }
 
-    /// Take one vault answer: listings merge into the index, tabs follow what moved
-    /// outside the editor, and the open files in a touched folder check the disk.
-    /// The tree re-flattens once the pass has taken every answer.
+    /// Take one vault answer: listings merge into the index, tabs ask to follow what
+    /// moved outside the editor, and open files in a touched folder ask to be
+    /// compared with the disk.
     fn apply_vault(&mut self, event: lane::vault::Event) {
         use lane::vault::Event;
         let status = self.tree.status();
@@ -2546,36 +2545,40 @@ impl State {
         match event {
             Event::Moves(moves) => {
                 for group in &mut self.editors {
-                    pass.followed |= group.follow_moves(&moves);
+                    group.want_follows(&moves);
                 }
+                self.files.want_follows(&moves);
                 pass.moves.extend(moves);
             }
             Event::Touched(dirs) => {
                 for group in &mut self.editors {
-                    pass.changed |= group.recheck_disk_in(&dirs);
+                    group.want_checks_in(&dirs);
                 }
             }
             Event::TouchedAll => {
                 for group in &mut self.editors {
-                    pass.changed |= group.recheck_disk();
+                    group.want_checks();
                 }
             }
             Event::Folders(_) | Event::Gone(_) | Event::Walked { .. } | Event::Abandoned => {}
         }
     }
 
-    /// Act on the vault answers this pass took: re-flatten the tree once, watch the
-    /// folders of tabs that moved, and save the session when tabs or open folders
-    /// moved.
+    /// Act on the vault and file answers this pass took: re-flatten the tree once,
+    /// watch the folders of tabs that moved, and save the session when tabs or
+    /// open folders moved.
     fn finish_vault_pass(&mut self) {
         let pass = &mut self.vault_pass;
-        let (stale, followed, changed, status) = (
+        let (stale, files, status) = (
             std::mem::take(&mut pass.stale),
-            std::mem::take(&mut pass.followed),
-            std::mem::take(&mut pass.changed),
+            std::mem::take(&mut pass.files),
             std::mem::take(&mut pass.status),
         );
         let mut moves = std::mem::take(&mut pass.moves);
+        let (followed, changed) = (files.moved, files.changed || files.returned);
+        if files.at_risk {
+            self.ask_again();
+        }
         let mut rows_changed = false;
         if stale {
             let hovering = self.tree.hovered.is_some();
@@ -2594,7 +2597,7 @@ impl State {
             self.refresh_title();
         }
         // The session holds the tabs' paths and the open folders.
-        if followed || !moves.is_empty() {
+        if followed || files.returned || !moves.is_empty() {
             self.save_session();
         }
         if followed || changed || rows_changed || status {
@@ -2738,9 +2741,17 @@ impl State {
             // writes. Both cost a version compare per open tab when nothing is
             // pending, which is the idle case.
             let now = Instant::now();
-            self.poll_autosave(now);
-            self.fire_autosave(now);
+            if self.quit.is_running() {
+                self.poll_autosave(now);
+                self.fire_autosave(now);
+            }
             self.lanes.vault().check_held(now);
+            let lanes = &mut self.lanes;
+            self.files.check_held(now, &mut self.editors, &mut |vault| {
+                lanes.replace_held_file(now, vault)
+            });
+            self.pump_files(now);
+            self.step_quit(now);
             // Pace to the compositor's clock: only draw when no frame callback is
             // outstanding, so a burst of edits or held keys between refreshes
             // collapses into a single repaint instead of racing both buffers.
@@ -2762,10 +2773,11 @@ impl State {
     /// Align the set of watched directories with the open tabs. The steady state
     /// (no tab opened or closed since last time) allocates nothing.
     fn sync_watches(&mut self) {
-        let editors = &self.editors;
-        self.lanes
-            .vault()
-            .watch_files(|| editors.iter().flat_map(PaneGroup::paths));
+        let (editors, files) = (&self.editors, &self.files);
+        self.lanes.vault().watch_files(|| {
+            let departing = files.departing().filter_map(|d| d.path.as_deref());
+            editors.iter().flat_map(PaneGroup::paths).chain(departing)
+        });
     }
 
     /// Wait for the compositor socket or the file watcher to become ready, up to
@@ -2916,6 +2928,26 @@ impl State {
                 continue;
             }
             self.editors[i].ensure_layout(&self.fonts, rect);
+            if !self.editors[i].is_ready() {
+                let ed = &self.editors[i];
+                let left = ed
+                    .layout_cache
+                    .as_ref()
+                    .map_or(rect.x + self.scale().px(MARGIN), |l| l.left());
+                let status = match ed.load_error() {
+                    Some(why) => (why, PANE_STATUS_ERROR),
+                    None => ("Loading", PANE_STATUS_TEXT),
+                };
+                push_pane_status(
+                    &mut list,
+                    &self.fonts,
+                    (rect, left),
+                    self.scale(),
+                    self.body_size,
+                    status,
+                );
+                continue;
+            }
             let ch = self.editors[i].content_height;
             self.editors[i].scroll_y = scroll::clamp(self.editors[i].scroll_y, ch, rect.h);
             tick_scrollbar(&mut self.editors[i].scrollbar, ch, rect.h, now);
@@ -3107,6 +3139,32 @@ impl State {
                 (self.width as i32, self.height as i32),
             );
         }
+        // The confirm is asked over everything else, the AI modal included, and holds
+        // the keyboard and the pointer until it is answered.
+        if let Some(confirm) = &self.confirm {
+            let ctx = BarCtx::new(&self.fonts, scale, self.body_size);
+            let window = (self.width as i32, self.height as i32);
+            push_confirm(
+                &mut list,
+                &ctx,
+                confirm,
+                &self.confirm_layout(confirm),
+                window,
+            );
+        } else {
+            let names = self
+                .editors
+                .iter()
+                .flat_map(PaneGroup::docs)
+                .chain(self.files.departing())
+                .filter(|d| d.saving())
+                .map(EditorPane::tab_name);
+            if let Some((heading, detail)) = self.quit.notice(names) {
+                let ctx = BarCtx::new(&self.fonts, scale, self.body_size);
+                let window = (self.width as i32, self.height as i32);
+                push_quit_notice(&mut list, &ctx, &heading, detail.as_deref(), window);
+            }
+        }
         Rc::new(list)
     }
 
@@ -3124,7 +3182,7 @@ impl State {
         let from_pointer = self.caret_from_pointer;
         let fonts = &self.fonts;
         let ed = &mut self.editors[i];
-        if !ed.has_tabs() {
+        if !ed.has_tabs() || !ed.is_ready() {
             return None;
         }
         // Off-window: the cursor scrolled outside the painted band. Snap so a later
@@ -3425,7 +3483,7 @@ impl State {
                         self.pending_size = Some((w.min(MAX_DIMENSION), h.min(MAX_DIMENSION)));
                     }
                 }
-                xdg_toplevel::EV_CLOSE => self.closed = true,
+                xdg_toplevel::EV_CLOSE => self.request_quit(),
                 _ => {}
             }
             return Ok(());
@@ -3647,48 +3705,184 @@ impl State {
     ///
     /// A buffer with no file (a blank tab) has nowhere to go yet, and this is the
     /// one place a user asked in so many words, so it is the one place that says so.
-    fn save(&mut self) -> Result<()> {
+    fn save(&mut self) {
         let i = self.active_editor();
-        let saved = self.editors[i].active_doc_mut().save()?;
-        if saved == Saved::NoPath {
+        let doc = self.editors[i].active_doc_mut();
+        if doc.path.is_none() {
             eprintln!("bnknotes: no file to save to; start bnknotes with a path");
         }
-        self.after_save(saved);
-        Ok(())
+        doc.want_save();
     }
 
-    /// Save every open document with unsaved edits, across both panes and all their
-    /// tabs, and report whether anything reached the disk.
-    ///
-    /// Everything that lets a document go calls this: the idle autosave, a tab
-    /// closing, a vault switching, the window shutting, the focus leaving. A
-    /// background tab can hold unsaved edits (typing in one pane while the other is
-    /// focused, a replace-all across tabs), and the point of an autosave is that no
-    /// document is ever the one that quietly did not get written.
-    fn save_all(&mut self) -> bool {
-        let mut wrote = false;
+    /// Ask for every open document with unsaved edits to be written, across both
+    /// panes and all their tabs. The idle autosave and the focus leaving call this.
+    fn save_all(&mut self) {
         for group in &mut self.editors {
-            for doc in group.docs_mut() {
-                match doc.save() {
-                    Ok(saved) => wrote |= saved == Saved::Written,
-                    // One unwritable document must not stop the rest from being
-                    // saved, nor take the editor down on the way out of a vault.
-                    Err(e) => eprintln!("bnknotes: could not save: {e}"),
+            group.want_saves();
+        }
+    }
+
+    /// Send what the documents want of the file lane: their saves, checks, follows
+    /// and loads.
+    fn pump_files(&mut self, now: Instant) {
+        let focused = self.active_editor();
+        let lanes = &self.lanes;
+        self.files
+            .pump(&mut self.editors, focused, now, &mut |tag, request| {
+                lanes.send_file(tag, request)
+            });
+    }
+
+    /// The window was asked to close. Every document is asked to save first; the
+    /// window waits for those saves when they keep all the text, and asks
+    /// otherwise. A request while a question is up changes nothing.
+    fn request_quit(&mut self) {
+        if self.confirm.is_some() {
+            return;
+        }
+        let next = self
+            .quit
+            .close(Instant::now(), &mut self.editors, self.files.departing());
+        self.quit_next(next);
+    }
+
+    /// Act on what a close, or an answer the quit took, came to.
+    fn quit_next(&mut self, next: quit::Next) {
+        match next {
+            // Input stops while the window waits, and the window says what for.
+            quit::Next::Wait => {
+                self.end_left_drags(false);
+                self.dirty = true;
+            }
+            quit::Next::Ask(confirm) => self.open_confirm(confirm),
+            quit::Next::Exit => self.closed = true,
+            quit::Next::Stay => {}
+        }
+    }
+
+    /// Take a pass of the quit wait.
+    fn step_quit(&mut self, now: Instant) {
+        if self.quit.is_running() {
+            return;
+        }
+        let saving = self.files.saving(&self.editors);
+        let open = self.confirm.as_ref().map(Confirm::subject);
+        match self.quit.step(now, saving, self.sessions.is_idle(), open) {
+            quit::Step::Nothing => {}
+            quit::Step::Repaint => self.dirty = true,
+            // Remember the layout for next launch: column sizes, tree root and open
+            // folders, and each pane's file with its caret and scroll.
+            quit::Step::SaveLayout => {
+                self.save_session();
+                self.dirty = true;
+            }
+            quit::Step::Exit => self.closed = true,
+        }
+    }
+
+    /// A save found a conflict or failed. A panel up for the window's close or a
+    /// vault switch is asked again with that note listed, and while the window
+    /// waits to quit the wait turns into the panel.
+    fn ask_again(&mut self) {
+        let open = self.confirm.as_ref().map(Confirm::subject);
+        if let Some(confirm) = self.quit.ask(open, &self.editors) {
+            self.open_confirm(confirm);
+        }
+    }
+
+    /// Ask before text is let go. Whatever else floats over the window gives way,
+    /// and a drag in progress ends where it is, so nothing acts under the question.
+    pub(super) fn open_confirm(&mut self, confirm: Confirm) {
+        self.close_menu();
+        self.close_palette();
+        self.cancel_tree_field();
+        self.close_image_view();
+        self.end_left_drags(false);
+        self.hovered_tab = None;
+        self.confirm = Some(confirm);
+        self.update_confirm_hover();
+        self.update_cursor_shape();
+        self.dirty = true;
+    }
+
+    /// Carry out the answer to the open question.
+    pub(super) fn resolve_confirm(&mut self, choice: Choice) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        self.dirty = true;
+        self.update_cursor_shape();
+        match (confirm.subject(), choice) {
+            (Subject::Quit | Subject::Saving, _) => {
+                let next = self
+                    .quit
+                    .answer(&confirm, choice, Instant::now(), &mut self.editors);
+                let stay = matches!(next, quit::Next::Stay);
+                self.quit_next(next);
+                if !stay {
+                    return;
                 }
             }
+            (Subject::Switch { root }, Choice::Discard) => {
+                // The listed text is let go: the saves those notes still want are
+                // dropped. A save already in flight still answers, and one that
+                // fails brings its tab back.
+                for item in confirm.items() {
+                    if let Some(doc) = self
+                        .editors
+                        .iter_mut()
+                        .find_map(|g| g.doc_by_id_mut(item.doc))
+                    {
+                        doc.drop_save();
+                    }
+                }
+                self.enter_vault(root.clone());
+                return;
+            }
+            _ => {}
         }
-        if wrote {
-            self.after_save(Saved::Written);
+        let Some(asked) = confirm.items().first() else {
+            return;
+        };
+        let Some(g) = self
+            .editors
+            .iter()
+            .position(|group| group.docs().any(|d| d.id == asked.doc))
+        else {
+            return;
+        };
+        match confirm.subject() {
+            Subject::Tab => {
+                let closing = self.editors[g].answer_close(asked, choice);
+                self.settle_close(g, closing);
+            }
+            // The first document listed comes to the front, where its own banner
+            // offers the finer choices.
+            _ => {
+                if g == 1 && !self.panes.second_open {
+                    self.panes.second_open = true;
+                    self.save_session();
+                }
+                self.editors[g].focus_doc(asked.doc);
+                self.focus_pane(g);
+            }
         }
-        wrote
     }
 
-    /// Settle the window after a save: a conflict raised by one needs painting, and
-    /// a write clears the title's modified marker.
-    fn after_save(&mut self, saved: Saved) {
-        if matches!(saved, Saved::Written | Saved::Conflict) {
-            self.dirty = true;
-            self.refresh_title();
+    /// Act on what closing a tab of pane g came to.
+    pub(super) fn settle_close(&mut self, g: usize, closing: Closing) {
+        match closing {
+            Closing::Closed => self.after_close(g),
+            Closing::Departs(doc) => {
+                self.files.depart(*doc, g);
+                self.after_close(g);
+            }
+            Closing::Ask(item) => {
+                if let Some(confirm) = Confirm::new(Subject::Tab, [item]) {
+                    self.open_confirm(confirm);
+                }
+            }
+            Closing::Kept => {}
         }
     }
 
@@ -3701,15 +3895,15 @@ impl State {
         let mut edited = false;
         let mut pending = false;
         for group in &mut self.editors {
-            for doc in group.docs_mut() {
-                edited |= doc.poll_edited();
-                pending |= doc.text.is_modified() && doc.path.is_some();
-            }
+            let (changed, unsaved) = group.poll_unsaved();
+            edited |= changed;
+            pending |= unsaved;
         }
         self.autosave_at = autosave_deadline(edited, pending, self.autosave_at, now);
     }
 
-    /// Write the pending documents once the typing has stopped for [`AUTOSAVE_IDLE`].
+    /// Ask for the pending documents to be written once the typing has stopped for
+    /// AUTOSAVE_IDLE.
     fn fire_autosave(&mut self, now: Instant) {
         if self.autosave_at.is_some_and(|at| now >= at) {
             self.autosave_at = None;
@@ -3740,7 +3934,13 @@ impl State {
     /// The title tracks the active pane, its file, and its modified flag, so every
     /// focus change routes through `focus_pane` to call this; the compare then
     /// dedupes the protocol request on the unchanged common path.
+    ///
+    /// The startup's round trips run the loop, and a note's text can arrive in one
+    /// before the toplevel exists; bring_up sends the title once it does.
     fn refresh_title(&mut self) {
+        if self.toplevel == 0 {
+            return;
+        }
         self.write_window_title();
         if self.title_scratch == self.title {
             return;
@@ -3804,6 +4004,8 @@ impl State {
             autosave,
             slot,
             self.lanes.vault_check_at().map(until),
+            self.files.check_at().map(until),
+            self.quit.deadline().map(until),
         ]
         .into_iter()
         .flatten()

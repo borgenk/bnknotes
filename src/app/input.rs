@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use crate::app::clipboard::PasteMode;
 use crate::app::{State, TabDrag, TabHover, TreeDrag, VaultDrag};
+use crate::confirm::Confirm;
 use crate::find;
 use crate::keymap::{self, KeyAction};
 use crate::menu::{Menu, MenuLayout};
-use crate::paint::{BannerButton, conflict_banner_layout};
+use crate::paint::{BannerButton, BarCtx, ConfirmLayout, conflict_banner_layout};
 use crate::palette::{Palette, PaletteLayout, Rows, Submit};
 use crate::pane::{
     CaretAnim, Columns, DeleteKey, DiskConflict, EditorPane, Focus, Hit, ImagePress, SPLITTER,
@@ -288,9 +289,11 @@ impl State {
         self.caret.focus_out();
         self.dirty = true;
         // Turning to another window is the user done with this one for now, so it
-        // does not wait out the idle window: what they typed is on disk by the time
-        // they are reading it somewhere else.
-        self.save_all();
+        // does not wait out the idle window: what they typed is on its way to disk
+        // by the time they are reading it somewhere else.
+        if self.quit.is_running() {
+            self.save_all();
+        }
     }
 
     /// The pointer is gone from the surface, by leave or because the pointer
@@ -309,6 +312,7 @@ impl State {
         self.hovered_vault = None;
         self.tree.filter_hovered = false;
         self.hovered_tab = None;
+        let lit = lit | self.confirm.as_mut().is_some_and(|c| c.set_hover(None));
         let mut bars = false;
         for region in [Focus::Tree, Focus::Editor(0), Focus::Editor(1)] {
             bars |= self.scrollbar_mut(region).set_near(false);
@@ -430,6 +434,21 @@ impl State {
         // rather than snapping. Set for every action (including non-caret ones); it is
         // only read when the caret's offset actually moves.
         self.caret_from_pointer = false;
+        // A question about text at risk holds the keyboard until it is answered.
+        let shift = self.xkb.shift_active();
+        if let Some(confirm) = &mut self.confirm {
+            let focused = confirm.focused();
+            let choice = confirm.key(&action, shift);
+            self.dirty |= confirm.focused() != focused;
+            if let Some(choice) = choice {
+                self.resolve_confirm(choice);
+            }
+            return Ok(());
+        }
+        // While the window waits to quit, nothing edits or moves under the notice.
+        if !self.quit.is_running() {
+            return Ok(());
+        }
         if action != KeyAction::None {
             self.clear_tree_notice();
         }
@@ -530,7 +549,7 @@ impl State {
                 let g = self.last_editor;
                 let active = self.editors[g].active_index();
                 if self.editors[g].has_tabs() && !self.editors[g].is_pinned(active) {
-                    self.close_tab(g, active);
+                    self.request_close_tab(g, active);
                 }
                 return Ok(());
             }
@@ -574,6 +593,11 @@ impl State {
             return Ok(());
         }
         if matches!(action, KeyAction::Find | KeyAction::Replace) {
+            // A tab whose text is not here draws no bar, and one opened unseen
+            // would take the pane's keys.
+            if !self.editors[i].is_ready() {
+                return Ok(());
+            }
             let ed = self.editors[i].active_doc_mut();
             let cursor = ed.text.cursor();
             let target = if action == KeyAction::Find {
@@ -621,9 +645,7 @@ impl State {
                 false
             }
             KeyAction::Save => {
-                if let Err(e) = self.save() {
-                    eprintln!("bnknotes: save failed: {e}");
-                }
+                self.save();
                 false
             }
             _ => apply_editor_action(&mut self.editors[i], &self.fonts, rect, extend, action),
@@ -929,7 +951,12 @@ impl State {
                 self.pointer_x = scale.scale_f32(r.fixed()?);
                 self.pointer_y = scale.scale_f32(r.fixed()?);
                 let (px, py) = (self.pointer_x, self.pointer_y);
-                if let Some(s) = self.drags.splitter {
+                if self.confirm.is_some() {
+                    self.update_confirm_hover();
+                    self.update_cursor_shape();
+                } else if !self.quit.is_running() {
+                    // The wait to quit takes no hover and no drag.
+                } else if let Some(s) = self.drags.splitter {
                     self.drag_splitter_to(s, px);
                 } else if self.drags.scroll.is_some() {
                     self.drag_scroll_to(py);
@@ -969,10 +996,18 @@ impl State {
                 let _time = r.u32()?;
                 let button = r.u32()?;
                 let state = r.u32()?;
-                // A modal AI preview is driven by the keyboard (Enter accepts, Escape
-                // discards): a press is swallowed, not acted on, so refocusing the
-                // window or a stray click cannot discard the diff by accident.
-                if self.ai.is_some() {
+                // A question about text at risk takes every press: one on a choice
+                // answers it, and any other does nothing.
+                if self.confirm.is_some() {
+                    if button == wl_pointer::BTN_LEFT && state == wl_pointer::BUTTON_STATE_PRESSED {
+                        self.confirm_press();
+                    }
+                    return Ok(());
+                }
+                // A modal AI preview is driven by the keyboard, so a press is
+                // swallowed and a stray click cannot discard the diff. The wait to
+                // quit swallows presses the same way.
+                if self.ai.is_some() || !self.quit.is_running() {
                     return Ok(());
                 }
                 if button == wl_pointer::BTN_RIGHT {
@@ -1002,6 +1037,9 @@ impl State {
                 // notch moves the same physical distance at any DPI.
                 let delta = self.scale().scale_f32(value * SCROLL_FACTOR).round() as i32;
                 let (px, py) = (self.pointer_x, self.pointer_y);
+                if self.confirm.is_some() || !self.quit.is_running() {
+                    return Ok(());
+                }
                 let vertical = axis == wl_pointer::AXIS_VERTICAL_SCROLL;
                 // Scroll whichever region the pointer is over, not just the focused
                 // one. A tab strip slides horizontally on either wheel axis; the panes
@@ -1121,7 +1159,41 @@ impl State {
         )
     }
 
-    /// Where `palette` is on screen this frame, measured on demand for the reason the
+    /// Where the confirm panel is on screen this frame, measured on demand for the
+    /// reason the menu's is.
+    pub(super) fn confirm_layout(&self, confirm: &Confirm) -> ConfirmLayout {
+        let ctx = BarCtx::new(&self.fonts, self.scale(), self.body_size);
+        crate::paint::confirm_layout(&ctx, confirm, (self.width as i32, self.height as i32))
+    }
+
+    /// A press while the confirm is up: one on a choice's button takes it.
+    fn confirm_press(&mut self) {
+        let Some(confirm) = &self.confirm else {
+            return;
+        };
+        let choice = self
+            .confirm_layout(confirm)
+            .button_at(self.pointer_x, self.pointer_y)
+            .and_then(|i| confirm.choices().get(i).copied());
+        if let Some(choice) = choice {
+            self.resolve_confirm(choice);
+        }
+    }
+
+    /// Light the confirm's button under the pointer.
+    pub(super) fn update_confirm_hover(&mut self) {
+        let Some(confirm) = &self.confirm else {
+            return;
+        };
+        let hover = self
+            .confirm_layout(confirm)
+            .button_at(self.pointer_x, self.pointer_y);
+        if let Some(confirm) = &mut self.confirm {
+            self.dirty |= confirm.set_hover(hover);
+        }
+    }
+
+    /// Where palette is on screen this frame, measured on demand for the reason the
     /// menu's is.
     pub(super) fn palette_layout(&self, palette: &Palette) -> PaletteLayout {
         palette.layout(
@@ -1267,7 +1339,7 @@ impl State {
     /// the pointer went away with it held. A splitter, tab or chip that moved stays
     /// where it was left and the session remembers it; a chip that never moved was a
     /// click, which only a release completes.
-    fn end_left_drags(&mut self, released: bool) {
+    pub(super) fn end_left_drags(&mut self, released: bool) {
         let carried_row = self.drags.tree.as_ref().is_some_and(|d| d.moved);
         let end = self.drags.end(released);
         if let Some(naming) = &mut self.tree.naming {
@@ -1429,18 +1501,14 @@ impl State {
         }
     }
 
-    /// Open `path` as a tab in the last-focused content pane and focus it: a note
-    /// already open there is re-focused rather than duplicated. An unreadable file
-    /// is reported without disturbing the pane.
+    /// Open path as a tab in the last-focused content pane and focus it, or focus
+    /// the tab already holding it. The tab shows at once and its text follows from
+    /// the file lane.
     pub(super) fn open_file(&mut self, path: &Path) {
         let i = self.last_editor;
-        match self.editors[i].open_or_focus(path) {
-            Ok(()) => {
-                self.focus_pane(i);
-                self.save_session();
-            }
-            Err(e) => eprintln!("bnknotes: cannot open {}: {e}", path.display()),
-        }
+        self.editors[i].open_or_focus(path);
+        self.focus_pane(i);
+        self.save_session();
     }
 
     /// The metrics the sidebar lays out in: its own text size, a step below the body.
@@ -1570,7 +1638,12 @@ impl State {
         // A scrollbar is a control, not text, so over its grab band the I-beam gives way.
         // The tree's name field is the exception: a press anywhere on its row goes to
         // the field, the scrollbar band included.
-        let shape = if self.drags.tree.as_ref().is_some_and(|d| d.moved) {
+        let shape = if let Some(confirm) = &self.confirm {
+            match self.confirm_layout(confirm).button_at(px, py) {
+                Some(_) => SHAPE_POINTER,
+                None => SHAPE_DEFAULT,
+            }
+        } else if self.drags.tree.as_ref().is_some_and(|d| d.moved) {
             SHAPE_GRABBING
         } else if self.on_tree_field(px, py) {
             SHAPE_TEXT
@@ -1845,7 +1918,7 @@ impl State {
                 if self.editors[g].is_pinned(i) {
                     self.toggle_pin_tab(g, i);
                 } else {
-                    self.close_tab(g, i);
+                    self.request_close_tab(g, i);
                 }
             }
             Hit::NewTab(g) => self.new_tab_in(g),
@@ -1874,34 +1947,25 @@ impl State {
         true
     }
 
-    /// Apply the user's choice on pane `i`'s disk-conflict banner: take the on-disk
+    /// Apply the user's choice on pane i's disk-conflict banner: take the on-disk
     /// version, or keep the buffer's.
     fn resolve_conflict(&mut self, i: usize, kind: DiskConflict, button: BannerButton) {
+        let doc = self.editors[i].active_doc_mut();
         match (kind, button) {
-            // Reload: drop the buffer's edits for the file's on-disk contents.
-            (DiskConflict::Changed, BannerButton::Primary) => {
-                if let Err(e) = self.editors[i].active_doc_mut().reload_from_disk() {
-                    eprintln!("bnknotes: reload failed: {e}");
-                }
-            }
-            // Keep mine: accept the on-disk version as seen and keep the edits, so a
-            // later save overwrites it deliberately rather than being blocked again.
-            (DiskConflict::Changed, BannerButton::Secondary) => {
-                self.editors[i].active_doc_mut().sync_disk();
-            }
+            // Reload: drop the buffer's edits for the file's on-disk contents, once
+            // they arrive.
+            (DiskConflict::Changed, BannerButton::Primary) => doc.want_reload(),
+            // Keep mine: keep the edits over the version the banner was raised for, so
+            // a later save writes over that version deliberately.
+            (DiskConflict::Changed, BannerButton::Secondary) => doc.keep_mine(),
             // Save: recreate the deleted file from the buffer. The save's success
             // clears the conflict.
             (DiskConflict::Deleted, BannerButton::Primary) => {
-                self.focus_pane(i);
-                if let Err(e) = self.save() {
-                    eprintln!("bnknotes: {e}");
-                }
+                doc.want_save();
             }
             // Dismiss: treat the file as gone (an unsaved buffer); a later save
             // recreates it.
-            (DiskConflict::Deleted, BannerButton::Secondary) => {
-                self.editors[i].active_doc_mut().sync_disk();
-            }
+            (DiskConflict::Deleted, BannerButton::Secondary) => doc.forget_disk(),
         }
         self.dirty = true;
         self.refresh_title();
@@ -2017,19 +2081,19 @@ impl State {
         self.save_session();
     }
 
-    /// Close tab `i` of pane `g` (a blank tab remains if it was the last) and focus
-    /// that pane on its now-active tab.
-    ///
-    /// Closing drops the document, so its edits go to disk first, on the same terms
-    /// as everything else: nothing typed is lost by being closed, and the idle window
-    /// is not a race against Ctrl+W.
-    fn close_tab(&mut self, g: usize, i: usize) {
-        if let Some(doc) = self.editors[g].docs_mut().nth(i)
-            && let Err(e) = doc.save()
-        {
-            eprintln!("bnknotes: could not save the closing tab: {e}");
+    /// Close tab i of pane g and focus that pane on its now-active tab. A document
+    /// with edits leaves with its save; one whose text no save can keep is asked
+    /// about, and its tab stays until the answer.
+    fn request_close_tab(&mut self, g: usize, i: usize) {
+        if self.confirm.is_some() {
+            return;
         }
-        self.editors[g].close(i);
+        let closing = self.editors[g].close_tab(i);
+        self.settle_close(g, closing);
+    }
+
+    /// Settle the window after a tab of pane g closed.
+    pub(super) fn after_close(&mut self, g: usize) {
         self.hovered_tab = None;
         self.focus_pane(g);
         self.save_session();

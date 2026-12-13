@@ -600,13 +600,15 @@ impl Batcher<'_> {
     }
 }
 
-/// A 0x00RRGGBB display-list color as straight-alpha RGBA floats.
+/// A display-list color as straight-alpha RGBA floats. The low three bytes are
+/// 0xRRGGBB and the top byte is transparency, so a color with a zero top byte is
+/// opaque.
 fn color_f32(color: u32) -> [f32; 4] {
     [
         ((color >> 16) & 0xff) as f32 / 255.0,
         ((color >> 8) & 0xff) as f32 / 255.0,
         (color & 0xff) as f32 / 255.0,
-        1.0,
+        1.0 - ((color >> 24) & 0xff) as f32 / 255.0,
     ]
 }
 

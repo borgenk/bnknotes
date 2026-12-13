@@ -3,17 +3,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::CaretConfig;
+use crate::confirm::{Choice, Item};
 use crate::field::TextField;
-use crate::file::{self, FileFormat};
+use crate::file::{DiskSnapshot, FileFormat};
 use crate::find::FindState;
 use crate::fold::{self, FoldMap, Folds};
 use crate::frontmatter;
 use crate::index::{Caps, Cut, Progress};
+use crate::lane::file::{Answer, Loaded, Request, SaveJob, SaveOutcome, Seen, Settled};
 use crate::lane::vault::Moved;
 use crate::layout::{
     Adjust, ImageUi, Layout, LayoutCtx, LineIndex, NO_REVEAL, RevealAdjust, VisualLine,
 };
 use crate::markdown;
+#[cfg(test)]
 use crate::platform::error::{Error, Result};
 use crate::platform::freetype::Fonts;
 use crate::platform::geom::Rect;
@@ -26,11 +29,6 @@ use crate::store;
 use crate::text::{DragGrain, TextBuffer};
 use crate::theme::{DIFF_MARGIN, FONT_SIZE, MARGIN, RAIL_W};
 use crate::tree;
-
-/// Largest file the editor will open, as a guard against mapping a huge file into
-/// memory on startup. Generous for a text editor; a bigger file is a clean error,
-/// not an out-of-memory crash.
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// While drag-selecting, a pointer this close to the top or bottom edge (in
 /// pixels) auto-scrolls the view so the selection can extend past what is shown.
@@ -598,32 +596,6 @@ impl CaretAnim {
     }
 }
 
-/// Read `path` into buffer text and its on-disk [`FileFormat`]. A path that does
-/// not exist yet is not an error: it opens an empty buffer that a later save
-/// creates, so `bnknotes new-note.md` works.
-#[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
-fn load(path: &Path) -> Result<(String, FileFormat)> {
-    // Reject an oversized file up front (by its stat size) rather than reading it
-    // all into memory. A missing file is not an error here, so a stat failure
-    // falls through to the read, which maps NotFound to an empty buffer.
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.len() > MAX_FILE_BYTES
-    {
-        return Err(Error::msg(format!(
-            "file is {} bytes; refusing to open files larger than {} MiB",
-            meta.len(),
-            MAX_FILE_BYTES / (1024 * 1024)
-        )));
-    }
-    match std::fs::read(path) {
-        Ok(bytes) => file::decode(&bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok((String::new(), FileFormat::default()))
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// The inputs the laid-out geometry depends on, used to memoize it: content
 /// version, surface width, body font size, the display scale (as its 120ths
 /// factor, so a DPI change reflows even at an unchanged column width and body
@@ -1047,6 +1019,19 @@ pub(crate) enum DiskConflict {
     Deleted,
 }
 
+/// Why a document's text cannot be let go on a save alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AtRisk {
+    /// A tab with no file holds text.
+    Scratch,
+    /// The file changed on disk while the buffer held edits.
+    Changed,
+    /// The last save of the edits failed, for this reason.
+    SaveFailed(String),
+    /// A save is wanted or in flight while the window waits to quit.
+    Saving,
+}
+
 /// What a press landed on in a picture's neighborhood, for a caller that has to
 /// treat the picture and its raw-source button differently.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1060,11 +1045,9 @@ pub(crate) enum ImagePress {
     Picture,
 }
 
-/// What a call to [`EditorPane::save`] came to. A save is asked for by a keystroke,
-/// by the idle autosave, and by everything that lets a document go (a tab closing,
-/// a vault switching, the window shutting), so most of these are the ordinary
-/// answers to "save this" rather than failures: only the caller knows which are
-/// worth a word to the user.
+/// What a save run inline came to, for the tests that save a document and look at
+/// the answer.
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Saved {
     /// The buffer is on disk now.
@@ -1076,6 +1059,137 @@ pub(crate) enum Saved {
     /// The file changed on disk since the buffer last agreed with it, so it was
     /// left alone and a conflict was raised for the user.
     Conflict,
+}
+
+/// Where a document's text stands. A document that is not Ready has an empty buffer
+/// that takes no edits, and is never saved.
+#[derive(Debug)]
+pub(crate) enum LoadState {
+    Ready,
+    /// The text is to be read.
+    Wanted {
+        view: PendingView,
+    },
+    Loading {
+        ticket: u32,
+        view: PendingView,
+    },
+    /// The read failed, and the tab says why. It closes normally.
+    Failed {
+        message: String,
+        view: PendingView,
+    },
+}
+
+/// Where a document that has not loaded yet puts its caret, scroll and folds when
+/// its text arrives, and what the session keeps for it meanwhile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingView {
+    /// A byte offset, clamped into the text when it arrives. None parks the caret
+    /// past the frontmatter at the top.
+    pub cursor: Option<usize>,
+    pub scroll_y: i32,
+    pub folds: Vec<u32>,
+}
+
+/// A document's save: the one in flight, and whether another is wanted. A want
+/// while one is in flight captures nothing; the next save is cut from the buffer
+/// as it is when the answer arrives.
+#[derive(Debug, Default)]
+struct SaveState {
+    in_flight: Option<SaveTicket>,
+    wanted: bool,
+}
+
+/// A save in flight: its ticket, and the buffer version its text was cut at.
+#[derive(Clone, Copy, Debug)]
+struct SaveTicket {
+    ticket: u32,
+    version: u64,
+}
+
+/// A document's check against its file: the one in flight, and whether another is
+/// wanted. No check is sent while a save of the document is in flight.
+#[derive(Debug, Default)]
+struct CheckState {
+    in_flight: Option<CheckTicket>,
+    wanted: bool,
+}
+
+/// A check in flight: the identity it was asked against and the buffer version it
+/// was asked at. Its answer is judged against the document as it is on arrival.
+#[derive(Clone, Copy, Debug)]
+struct CheckTicket {
+    ticket: u32,
+    known: Option<DiskSnapshot>,
+    version: u64,
+}
+
+/// A move made outside the editor that would carry the document from from to to,
+/// waiting for the lane's identity check (ticket set once sent). The document's
+/// saves and checks wait for its answer, so none of them goes to the old path.
+#[derive(Debug)]
+struct Follow {
+    from: PathBuf,
+    to: PathBuf,
+    ticket: Option<u32>,
+}
+
+/// A reload the user asked for: wanted, or in flight. The buffer version it was asked
+/// at decides on arrival whether the text replaces the buffer.
+#[derive(Clone, Copy, Debug)]
+struct Reload {
+    ticket: Option<u32>,
+    version: u64,
+}
+
+/// What a document has asked of the file lane, and what is in flight.
+#[derive(Debug)]
+struct FileWork {
+    load: LoadState,
+    save: SaveState,
+    check: CheckState,
+    follow: Option<Follow>,
+    reload: Option<Reload>,
+    /// The file desk's vault generation the document's tab left, if it ever did.
+    /// Its requests carry it from then on.
+    left_under: Option<u64>,
+    next_ticket: u32,
+}
+
+impl FileWork {
+    /// A ticket no request of this document has carried.
+    fn next(&mut self) -> u32 {
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.next_ticket
+    }
+}
+
+impl Default for FileWork {
+    fn default() -> Self {
+        Self {
+            load: LoadState::Ready,
+            save: SaveState::default(),
+            check: CheckState::default(),
+            follow: None,
+            reload: None,
+            left_under: None,
+            next_ticket: 0,
+        }
+    }
+}
+
+/// What closing a tab came to.
+pub(crate) enum Closing {
+    /// The tab is gone, with nothing left to write.
+    Closed,
+    /// The tab is gone and its document leaves with a save wanted or in flight, to
+    /// be held until the save answers.
+    Departs(Box<EditorPane>),
+    /// The tab stays: its text is at risk, and the user is asked first.
+    Ask(Item),
+    /// The tab stays, as the answer to a question asked.
+    Kept,
 }
 
 /// A process-unique handle to one open document, stamped by its [`PaneGroup`] when the
@@ -1111,10 +1225,16 @@ pub(crate) struct EditorPane {
     /// The file's on-disk identity the last time the buffer and the file agreed
     /// (at open, after a save, or after a reload), against which an external
     /// change is measured. `None` for a buffer whose file does not exist yet.
-    pub(crate) disk: Option<file::DiskSnapshot>,
+    pub(crate) disk: Option<DiskSnapshot>,
     /// An unresolved external change awaiting the user's decision; drawn as a
     /// banner over the pane. `None` when the buffer and the file are in sync.
     pub(crate) conflict: Option<DiskConflict>,
+    /// The identity the file had when a Changed conflict was raised. Keeping the
+    /// buffer's version adopts it, so the next save writes over what the user saw.
+    conflict_disk: Option<DiskSnapshot>,
+    /// Why the last save failed. A save that does not fail clears it.
+    save_error: Option<String>,
+    work: FileWork,
     pub(crate) images: ImageStore,
     pub(crate) raw_image: Option<usize>,
     pub(crate) find: FindState,
@@ -1172,6 +1292,9 @@ impl EditorPane {
             format: FileFormat::default(),
             disk: None,
             conflict: None,
+            conflict_disk: None,
+            save_error: None,
+            work: FileWork::default(),
             images: ImageStore::new(None),
             raw_image: None,
             find: FindState::new(),
@@ -1214,21 +1337,21 @@ impl EditorPane {
         self.images.set_vault(root.map(Path::to_path_buf));
     }
 
-    /// Load `path` into a fresh pane, resolving inline images against its
-    /// directory. An unreadable file is an error the caller surfaces.
-    pub(crate) fn open(path: &Path) -> Result<Self> {
-        let (contents, format) = load(path)?;
+    /// A document for the note at path whose text is still to be read, resolving
+    /// inline images against its folder. Nothing touches the disk here: the tab
+    /// shows at once, and view applies when the text arrives.
+    pub(crate) fn pending(path: &Path, view: PendingView) -> Self {
         let image_dir = path.parent().map(Path::to_path_buf);
-        let mut doc = Self {
-            text: TextBuffer::from_text(contents),
+        Self {
+            text: TextBuffer::locked(),
             path: Some(path.to_path_buf()),
-            format,
-            disk: file::DiskSnapshot::of(path),
             images: ImageStore::new(image_dir),
+            work: FileWork {
+                load: LoadState::Wanted { view },
+                ..FileWork::default()
+            },
             ..Self::empty()
-        };
-        doc.park_past_frontmatter();
-        Ok(doc)
+        }
     }
 
     /// Move a caret sitting in the frontmatter block down to the note's first
@@ -1266,96 +1389,485 @@ impl EditorPane {
         edited
     }
 
-    /// Write the buffer to its backing file, atomically and in the file's original
-    /// on-disk format, and report what that came to. Saving is the document's own
-    /// business (the text, the path, the format, and the disk snapshot are all
-    /// here), so a caller only has to decide which documents to ask and what to say
-    /// about the answer.
-    ///
-    /// A file that changed on disk since this buffer last agreed with it is not
-    /// overwritten: another writer's version is sitting there, so this raises a
-    /// conflict for the user instead. A missing file is safe to recreate, and an
-    /// unchanged snapshot is our own last save.
-    pub(crate) fn save(&mut self) -> Result<Saved> {
-        let Some(path) = self.path.clone() else {
-            return Ok(Saved::NoPath);
-        };
-        if !self.text.is_modified() {
-            return Ok(Saved::Unchanged);
-        }
-        let current = file::DiskSnapshot::of(&path);
-        if current.is_some() && current != self.disk {
-            self.conflict = Some(DiskConflict::Changed);
-            return Ok(Saved::Conflict);
-        }
-        let bytes = file::encode(&self.text.text(), &self.format);
-        file::save_atomic(&path, &bytes)?;
-        self.text.mark_saved();
-        // Record the just-written file as the new synced state, so its own change
-        // events (and any conflict) clear rather than bounce back as external.
-        self.sync_disk();
-        Ok(Saved::Written)
+    /// Whether the document's text is here and takes edits.
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self.work.load, LoadState::Ready)
     }
 
-    /// Record the file's current on-disk identity as the last-synced state and
-    /// clear any conflict, so a later external change is measured against this
-    /// point. Called after a save writes the buffer out, and when the user keeps
-    /// their version in a conflict (accepting that the next save overwrites).
-    pub(crate) fn sync_disk(&mut self) {
-        self.disk = self.path.as_deref().and_then(file::DiskSnapshot::of);
-        self.conflict = None;
+    /// Why the text could not be read, for a tab whose load failed.
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        match &self.work.load {
+            LoadState::Failed { message, .. } => Some(message),
+            _ => None,
+        }
     }
 
-    /// Replace the buffer with the file's current on-disk contents, re-syncing the
-    /// change-tracking snapshot and clearing any conflict. Used when the file
-    /// changed outside the editor and the buffer's edits are being discarded (or
-    /// there were none). A file-less buffer has nothing to reload.
-    pub(crate) fn reload_from_disk(&mut self) -> Result<()> {
-        let Some(path) = self.path.clone() else {
-            return Ok(());
-        };
-        let (contents, format) = load(&path)?;
-        self.format = format;
-        // A fresh version invalidates the layout and index caches (their keys
-        // carry it), so the next frame re-measures against the new contents.
-        self.text.reload(contents);
-        self.disk = file::DiskSnapshot::of(&path);
-        self.conflict = None;
-        self.scan_images();
-        self.request_caret_snap();
-        Ok(())
+    /// The place a document that has not loaded keeps for its text.
+    fn pending_view(&self) -> Option<&PendingView> {
+        match &self.work.load {
+            LoadState::Ready => None,
+            LoadState::Wanted { view }
+            | LoadState::Loading { view, .. }
+            | LoadState::Failed { view, .. } => Some(view),
+        }
     }
 
-    /// Compare the file on disk against the last-synced snapshot and react to any
-    /// change made outside the editor: reload silently when the buffer is clean,
-    /// raise a conflict for the user when it holds unsaved edits, or flag a delete
-    /// when the file is gone. Returns whether the document changed, so the caller
-    /// repaints. A file-less buffer, an in-sync file, or one already in conflict is
-    /// left untouched.
-    pub(crate) fn recheck_disk(&mut self) -> bool {
-        let Some(path) = self.path.clone() else {
+    /// Put the caret at offset, now or when the text arrives.
+    pub(crate) fn place_cursor(&mut self, offset: usize) {
+        match &mut self.work.load {
+            LoadState::Ready => self.text.set_cursor(offset, false),
+            LoadState::Wanted { view }
+            | LoadState::Loading { view, .. }
+            | LoadState::Failed { view, .. } => view.cursor = Some(offset),
+        }
+    }
+
+    /// Mark the document as gone from the tabs of the vault at generation vault.
+    /// The first vault it left is the one its file belongs to, and is kept.
+    pub(crate) fn leave_vault(&mut self, vault: u64) {
+        self.work.left_under.get_or_insert(vault);
+    }
+
+    /// The vault generation the document's requests are made under: the one it
+    /// left, or current while it has never left one.
+    pub(crate) fn vault_tag(&self, current: u64) -> u64 {
+        self.work.left_under.unwrap_or(current)
+    }
+
+    /// Whether a save of the document is in flight, or wanted with something to
+    /// write.
+    pub(crate) fn saving(&self) -> bool {
+        self.work.save.in_flight.is_some() || (self.work.save.wanted && self.can_save())
+    }
+
+    /// Whether a save would write anything: the text is here, the document has a
+    /// file, the buffer differs from what the disk holds once a save in flight
+    /// lands, and no Changed conflict waits on the user.
+    fn can_save(&self) -> bool {
+        let unwritten = match self.work.save.in_flight {
+            Some(sent) => self.text.version() != sent.version,
+            None => self.text.is_modified(),
+        };
+        self.is_ready()
+            && self.path.is_some()
+            && unwritten
+            && self.conflict != Some(DiskConflict::Changed)
+    }
+
+    /// Ask for the buffer to be written to its file. Returns whether a save is now
+    /// wanted. A want while a save is in flight is kept, and the next save is cut
+    /// when that one answers.
+    pub(crate) fn want_save(&mut self) -> bool {
+        let wanted = self.can_save();
+        self.work.save.wanted |= wanted;
+        wanted
+    }
+
+    /// Ask for the file to be compared with the buffer, after a change was seen in
+    /// its folder. A standing conflict is the user's to settle first, unless a
+    /// reload is out, whose text may be older than the change.
+    pub(crate) fn want_check(&mut self) {
+        if self.path.is_some() && (self.conflict.is_none() || self.work.reload.is_some()) {
+            self.work.check.wanted = true;
+        }
+    }
+
+    /// Ask for the buffer to be replaced with the file's text, the user dropping
+    /// their edits. The banner stays until the text arrives.
+    pub(crate) fn want_reload(&mut self) {
+        if self.is_ready() && self.path.is_some() {
+            self.work.reload = Some(Reload {
+                ticket: None,
+                version: self.text.version(),
+            });
+        }
+    }
+
+    /// Fold the renames and moves made outside the editor into where they would
+    /// carry this document, and ask the lane whether its file is there. A move
+    /// that changes the extension, as a save's backup does, is not followed.
+    pub(crate) fn want_follow(&mut self, moves: &[Moved]) -> bool {
+        let (Some(path), Some(_)) = (self.path.as_deref(), self.disk) else {
             return false;
         };
-        // A conflict is already parked for the user; don't re-raise it each event.
-        if self.conflict.is_some() {
+        let start = self.work.follow.as_ref().map_or(path, |f| f.to.as_path());
+        let end = moves.iter().fold(start.to_path_buf(), |p, m| {
+            tree::renamed_path(&p, &m.from, &m.to).unwrap_or(p)
+        });
+        if end == start || end.extension() != path.extension() {
             return false;
         }
-        let current = file::DiskSnapshot::of(&path);
-        if current == self.disk {
-            return false;
-        }
-        if current.is_none() {
-            self.conflict = Some(DiskConflict::Deleted);
-            return true;
-        }
-        if self.text.is_modified() {
-            self.conflict = Some(DiskConflict::Changed);
-        } else if self.reload_from_disk().is_err() {
-            // The file changed but a re-read failed (a transient rename in
-            // flight, a permission flip): surface it rather than sit out of sync.
-            self.conflict = Some(DiskConflict::Changed);
-        }
+        self.work.follow = Some(Follow {
+            from: path.to_path_buf(),
+            to: end,
+            ticket: None,
+        });
         true
+    }
+
+    /// Keep the buffer's version over the file's, the banner's Keep mine. The next
+    /// save writes over the version the user was shown, and over nothing newer.
+    pub(crate) fn keep_mine(&mut self) {
+        if self.conflict == Some(DiskConflict::Changed) {
+            self.disk = self.conflict_disk.take().or(self.disk);
+        }
+        self.conflict = None;
+        // A Reload pressed before this choice gives way to it.
+        self.work.reload = None;
+    }
+
+    /// Drop a save that is wanted and not yet sent, the user having chosen to let
+    /// the text go.
+    pub(crate) fn drop_save(&mut self) {
+        self.work.save.wanted = false;
+    }
+
+    /// Treat the file as gone, the Deleted banner's Dismiss: the buffer reads as
+    /// one with no file yet, and its next save makes one.
+    pub(crate) fn forget_disk(&mut self) {
+        self.disk = None;
+        self.conflict = None;
+        self.conflict_disk = None;
+    }
+
+    /// The save this document wants, cut from the buffer as it is now, once no save
+    /// is in flight and no move of its file is being checked.
+    pub(crate) fn take_save(&mut self) -> Option<Request> {
+        let work = &mut self.work;
+        if !work.save.wanted || work.save.in_flight.is_some() || work.follow.is_some() {
+            return None;
+        }
+        work.save.wanted = false;
+        if !self.can_save() {
+            return None;
+        }
+        let work = &mut self.work;
+        let path = self.path.as_ref()?;
+        let ticket = work.next();
+        let version = self.text.version();
+        // The text written is this version, so the next edit starts its own undo
+        // step and undoing back to what is on disk is possible.
+        self.text.end_group();
+        work.save.in_flight = Some(SaveTicket { ticket, version });
+        Some(Request::Save(SaveJob {
+            doc: self.id,
+            ticket,
+            path: path.clone(),
+            text: self.text.rope().clone(),
+            format: self.format,
+            expect: self.disk,
+        }))
+    }
+
+    /// The identity check for a move this document wants followed, once no save of
+    /// it is in flight.
+    pub(crate) fn take_follow(&mut self) -> Option<Request> {
+        let work = &mut self.work;
+        let follow = work.follow.as_ref()?;
+        if follow.ticket.is_some() || work.save.in_flight.is_some() {
+            return None;
+        }
+        let Some(known) = self.disk else {
+            work.follow = None;
+            return None;
+        };
+        let ticket = work.next();
+        let follow = work.follow.as_mut()?;
+        follow.ticket = Some(ticket);
+        Some(Request::Follow {
+            doc: self.id,
+            ticket,
+            from: follow.from.clone(),
+            to: follow.to.clone(),
+            known,
+        })
+    }
+
+    /// The check this document wants, once its text is here and nothing else of it
+    /// is in flight that would change what the check compares.
+    pub(crate) fn take_check(&mut self) -> Option<Request> {
+        let work = &mut self.work;
+        if !work.check.wanted
+            || work.check.in_flight.is_some()
+            || work.save.in_flight.is_some()
+            || work.follow.is_some()
+            || work.reload.is_some()
+            || !matches!(work.load, LoadState::Ready)
+        {
+            return None;
+        }
+        work.check.wanted = false;
+        let path = self.path.as_ref()?;
+        if self.conflict.is_some() {
+            return None;
+        }
+        let ticket = work.next();
+        let known = self.disk;
+        work.check.in_flight = Some(CheckTicket {
+            ticket,
+            known,
+            version: self.text.version(),
+        });
+        Some(Request::Check {
+            doc: self.id,
+            ticket,
+            path: path.clone(),
+            known,
+            clean: !self.text.is_modified(),
+        })
+    }
+
+    /// The read this document wants: its text, or a reload the user asked for.
+    pub(crate) fn take_load(&mut self) -> Option<Request> {
+        let work = &mut self.work;
+        let reload = work.reload.is_some_and(|r| r.ticket.is_none());
+        if !reload && !matches!(work.load, LoadState::Wanted { .. }) {
+            return None;
+        }
+        let path = self.path.as_ref()?;
+        let ticket = work.next();
+        if let Some(r) = work.reload.as_mut().filter(|_| reload) {
+            r.ticket = Some(ticket);
+        } else if let LoadState::Wanted { view } = &mut work.load {
+            let view = std::mem::take(view);
+            work.load = LoadState::Loading { ticket, view };
+        }
+        Some(Request::Load {
+            doc: self.id,
+            ticket,
+            path: path.clone(),
+        })
+    }
+
+    /// Ask again for the reads in flight, which went to a lane thread retired
+    /// since. A save in flight stays with the old thread, since sending it again
+    /// could write twice.
+    pub(crate) fn resend_reads(&mut self) {
+        let work = &mut self.work;
+        if let LoadState::Loading { view, .. } = &mut work.load {
+            let view = std::mem::take(view);
+            work.load = LoadState::Wanted { view };
+        }
+        if let Some(reload) = work.reload.as_mut() {
+            reload.ticket = None;
+        }
+        if work.check.in_flight.take().is_some() {
+            work.check.wanted = true;
+        }
+        if let Some(follow) = work.follow.as_mut() {
+            follow.ticket = None;
+        }
+    }
+
+    /// Take back request, which the lane's queue had no room for: it is wanted
+    /// again, and goes out on a later pump.
+    pub(crate) fn refused(&mut self, request: Request) {
+        let work = &mut self.work;
+        match request {
+            Request::Save(job) => {
+                if work.save.in_flight.is_some_and(|s| s.ticket == job.ticket) {
+                    work.save.in_flight = None;
+                    work.save.wanted = true;
+                }
+            }
+            Request::Check { ticket, .. } => {
+                if work.check.in_flight.is_some_and(|c| c.ticket == ticket) {
+                    work.check.in_flight = None;
+                    work.check.wanted = true;
+                }
+            }
+            Request::Follow { ticket, .. } => {
+                if let Some(f) = work.follow.as_mut().filter(|f| f.ticket == Some(ticket)) {
+                    f.ticket = None;
+                }
+            }
+            Request::Load { ticket, .. } => {
+                if let Some(r) = work.reload.as_mut().filter(|r| r.ticket == Some(ticket)) {
+                    r.ticket = None;
+                } else if let LoadState::Loading { ticket: t, view } = &mut work.load
+                    && *t == ticket
+                {
+                    let view = std::mem::take(view);
+                    work.load = LoadState::Wanted { view };
+                }
+            }
+        }
+    }
+
+    /// Apply the lane's answer to one of this document's requests. An answer whose
+    /// ticket is not the one in flight is stale and changes nothing.
+    pub(crate) fn finish(&mut self, answer: Answer) -> Settled {
+        match answer {
+            Answer::Loaded { ticket, result, .. } => self.finish_load(ticket, result),
+            Answer::Saved {
+                ticket, outcome, ..
+            } => self.finish_save(ticket, outcome),
+            Answer::Checked { ticket, seen, .. } => self.finish_check(ticket, seen),
+            Answer::Followed {
+                ticket, same_file, ..
+            } => self.finish_follow(ticket, same_file),
+        }
+    }
+
+    fn finish_load(&mut self, ticket: u32, result: std::result::Result<Loaded, String>) -> Settled {
+        let changed = Settled {
+            changed: true,
+            ..Settled::default()
+        };
+        if let LoadState::Loading { ticket: t, view } = &mut self.work.load
+            && *t == ticket
+        {
+            let view = std::mem::take(view);
+            match result {
+                Ok(loaded) => {
+                    self.work.load = LoadState::Ready;
+                    self.take_text(loaded);
+                    self.apply_view(view);
+                }
+                Err(message) => self.work.load = LoadState::Failed { message, view },
+            }
+            return changed;
+        }
+        let Some(reload) = self.work.reload.filter(|r| r.ticket == Some(ticket)) else {
+            return Settled::default();
+        };
+        self.work.reload = None;
+        match result {
+            // Words typed since Reload was pressed are kept, and the banner stays.
+            Ok(loaded) if self.text.version() != reload.version => {
+                self.conflict_disk = loaded.disk.or(self.conflict_disk);
+            }
+            Ok(loaded) => {
+                self.take_text(loaded);
+                self.scan_images();
+            }
+            Err(e) => eprintln!("bnknotes: reload failed: {e}"),
+        }
+        changed
+    }
+
+    /// Take text freshly read from the file as the buffer, clean and in sync.
+    fn take_text(&mut self, loaded: Loaded) {
+        // A fresh version invalidates the layout and index caches (their keys carry
+        // it), so the next frame re-measures against the new contents.
+        self.text.reload(loaded.text);
+        self.format = loaded.format;
+        self.disk = loaded.disk;
+        self.conflict = None;
+        self.conflict_disk = None;
+        self.save_error = None;
+        self.request_caret_snap();
+    }
+
+    /// Put the caret, scroll and folds where a saved tab or a search hit left them.
+    fn apply_view(&mut self, view: PendingView) {
+        if let Some(cursor) = view.cursor {
+            self.text.set_cursor(cursor, false);
+        }
+        self.park_past_frontmatter();
+        self.scroll_y = view.scroll_y.max(0);
+        self.folds = Folds::from_lines(view.folds.iter().map(|&l| l as usize));
+    }
+
+    fn finish_save(&mut self, ticket: u32, outcome: SaveOutcome) -> Settled {
+        let save = &mut self.work.save;
+        let Some(sent) = save.in_flight.filter(|s| s.ticket == ticket) else {
+            return Settled::default();
+        };
+        save.in_flight = None;
+        let at_risk = !matches!(outcome, SaveOutcome::Written(_));
+        match outcome {
+            SaveOutcome::Written(disk) => {
+                // The dot clears only if nothing was typed since the job was cut.
+                self.text.mark_saved_at(sent.version);
+                self.disk = Some(disk);
+                self.conflict = None;
+                self.conflict_disk = None;
+                self.save_error = None;
+            }
+            SaveOutcome::Conflict(seen) => {
+                save.wanted = false;
+                self.conflict = Some(DiskConflict::Changed);
+                self.conflict_disk = Some(seen);
+                self.save_error = None;
+            }
+            SaveOutcome::Failed(why) => {
+                save.wanted = false;
+                eprintln!("bnknotes: could not save: {why}");
+                self.save_error = Some(why);
+            }
+        }
+        Settled {
+            changed: true,
+            at_risk,
+            ..Settled::default()
+        }
+    }
+
+    fn finish_check(&mut self, ticket: u32, seen: Seen) -> Settled {
+        let check = &mut self.work.check;
+        let Some(sent) = check.in_flight.filter(|c| c.ticket == ticket) else {
+            return Settled::default();
+        };
+        check.in_flight = None;
+        // A save answered while the check was out, or one sent after it is still
+        // out, so the lane may have compared against an identity the buffer no
+        // longer agrees with: ask again once the save answers.
+        if self.disk != sent.known || self.work.save.in_flight.is_some() {
+            check.wanted = true;
+            return Settled::default();
+        }
+        if self.conflict.is_some() || !self.is_ready() {
+            return Settled::default();
+        }
+        match seen {
+            Seen::Same => return Settled::default(),
+            Seen::Deleted => self.conflict = Some(DiskConflict::Deleted),
+            Seen::Changed { disk, text } => match text {
+                // Clean when asked and still clean at the same version now: take the
+                // file's text. Anything typed during the round trip keeps the buffer.
+                Some(Ok(loaded))
+                    if !self.text.is_modified() && self.text.version() == sent.version =>
+                {
+                    self.take_text(loaded);
+                    self.scan_images();
+                }
+                _ => {
+                    self.conflict = Some(DiskConflict::Changed);
+                    self.conflict_disk = Some(disk);
+                    // Edits under the conflict wait for the user, so a save wanted
+                    // for them goes nowhere.
+                    return Settled {
+                        changed: true,
+                        at_risk: self.text.is_modified(),
+                        ..Settled::default()
+                    };
+                }
+            },
+        }
+        Settled {
+            changed: true,
+            ..Settled::default()
+        }
+    }
+
+    fn finish_follow(&mut self, ticket: u32, same_file: bool) -> Settled {
+        let Some(follow) = self.work.follow.take_if(|f| f.ticket == Some(ticket)) else {
+            return Settled::default();
+        };
+        if !same_file || self.path.as_deref() != Some(follow.from.as_path()) {
+            return Settled::default();
+        }
+        self.relocate(&follow.from, &follow.to);
+        // The file the buffer tracks turned up at the new name.
+        if self.conflict == Some(DiskConflict::Deleted) {
+            self.conflict = None;
+        }
+        Settled {
+            changed: true,
+            moved: true,
+            ..Settled::default()
+        }
     }
 
     /// Follow a rename or move on disk from from to to, when this document is from
@@ -1384,48 +1896,28 @@ impl EditorPane {
         self.path = Some(path);
     }
 
-    /// Follow the renames and moves made outside the editor, in order, when they
-    /// carry this document's path somewhere and its file is there now. The file has
-    /// to be the one the buffer tracks (same device and inode), so a stale event, or
-    /// another file taking the name, moves nothing. Only where the moves end is
-    /// checked, so a note renamed twice in one burst still follows. A raised Deleted
-    /// is the same file turning up again, so it clears. Returns whether the document
-    /// moved.
-    ///
-    /// A save that first renames the file to a backup (note.md to note.md~) and
-    /// writes the new contents under the old name looks like a move. The tab stays
-    /// with the name when the move changed the file's extension or the old name is
-    /// taken again, and the re-check against disk reads the new contents there.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the file lane checks a moved file's identity"
-    )]
-    pub(crate) fn follow_moves(&mut self, moves: &[Moved]) -> bool {
-        let (Some(path), Some(disk)) = (self.path.as_deref(), self.disk) else {
-            return false;
-        };
-        let end = moves.iter().fold(path.to_path_buf(), |p, m| {
-            tree::renamed_path(&p, &m.from, &m.to).unwrap_or(p)
-        });
-        if end == path
-            || end.extension() != path.extension()
-            || std::fs::symlink_metadata(path).is_ok()
-            || !file::DiskSnapshot::of(&end).is_some_and(|s| s.same_file(&disk))
-        {
-            return false;
+    /// What letting this document go would lose, when its save cannot keep it: the
+    /// text of a scratch tab, or edits a change on disk or a failed save holds
+    /// back. A file that is gone holds nothing back, since the save makes it again.
+    pub(crate) fn at_risk(&self) -> Option<AtRisk> {
+        if !self.is_ready() {
+            return None;
         }
-        for m in moves {
-            self.relocate(&m.from, &m.to);
+        if self.path.is_none() {
+            return (self.text.rope().len() > 0).then_some(AtRisk::Scratch);
         }
-        if self.conflict == Some(DiskConflict::Deleted) {
-            self.conflict = None;
+        if !self.text.is_modified() {
+            return None;
         }
-        true
+        if let Some(why) = &self.save_error {
+            return Some(AtRisk::SaveFailed(why.clone()));
+        }
+        (self.conflict == Some(DiskConflict::Changed)).then_some(AtRisk::Changed)
     }
 
     /// The tab's label: the file's name without its .md suffix (matching the
     /// tree), or "untitled" for a file-less scratch buffer.
-    fn tab_name(&self) -> &str {
+    pub(crate) fn tab_name(&self) -> &str {
         self.path
             .as_deref()
             .and_then(Path::file_stem)
@@ -3364,6 +3856,92 @@ impl PaneGroup {
         true
     }
 
+    /// Close tab i. A document whose text is at risk keeps its tab and is asked
+    /// about; one with edits to write leaves with its save; any other closes.
+    pub(crate) fn close_tab(&mut self, i: usize) -> Closing {
+        if let Some(doc) = self.tabs.get_mut(i).and_then(Tab::as_doc_mut) {
+            if let Some(item) = Item::of(doc) {
+                return Closing::Ask(item);
+            }
+            doc.want_save();
+            if doc.saving() {
+                return self
+                    .detach(i)
+                    .map_or(Closing::Closed, |doc| Closing::Departs(Box::new(doc)));
+            }
+        }
+        self.close(i);
+        Closing::Closed
+    }
+
+    /// Carry out the answer to a close that asked about asked: Save writes the text
+    /// anyway and the document leaves with that save, Discard closes the tab,
+    /// Cancel leaves it. A risk that arrived meanwhile is asked about next.
+    pub(crate) fn answer_close(&mut self, asked: &Item, choice: Choice) -> Closing {
+        let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.as_doc().is_some_and(|d| d.id == asked.doc))
+        else {
+            return Closing::Kept;
+        };
+        match choice {
+            Choice::Cancel => Closing::Kept,
+            Choice::Discard => {
+                self.close(i);
+                Closing::Closed
+            }
+            Choice::Save => {
+                let Some(doc) = self.tabs.get_mut(i).and_then(Tab::as_doc_mut) else {
+                    return Closing::Kept;
+                };
+                match asked.risk {
+                    AtRisk::Changed => {
+                        if doc.conflict == Some(DiskConflict::Changed) {
+                            doc.keep_mine();
+                        }
+                    }
+                    AtRisk::SaveFailed(_) => doc.save_error = None,
+                    AtRisk::Scratch | AtRisk::Saving => {}
+                }
+                if let Some(item) = Item::of(doc).filter(|item| item.risk != asked.risk) {
+                    return Closing::Ask(item);
+                }
+                doc.want_save();
+                if doc.saving() {
+                    return self
+                        .detach(i)
+                        .map_or(Closing::Closed, |doc| Closing::Departs(Box::new(doc)));
+                }
+                self.close(i);
+                Closing::Closed
+            }
+        }
+    }
+
+    /// Ask for every document with unsaved edits to be written, and report whether
+    /// any save is now wanted.
+    pub(crate) fn want_saves(&mut self) -> bool {
+        let mut wanted = false;
+        for doc in self.docs_mut() {
+            wanted |= doc.want_save();
+        }
+        wanted
+    }
+
+    /// Whether any tab's text changed since this was last asked, and whether any
+    /// holds text a save would write. A tab undone to its saved text while a save
+    /// is out holds some: the disk has the other text once that save lands.
+    pub(crate) fn poll_unsaved(&mut self) -> (bool, bool) {
+        let mut edited = false;
+        let mut unsaved = false;
+        for doc in self.docs_mut() {
+            edited |= doc.poll_edited();
+            unsaved |= doc.can_save();
+        }
+        (edited, unsaved)
+    }
+
     /// Close the active tab, if there is one. Used to dismiss a resolved diff review.
     pub(crate) fn close_active(&mut self) {
         if self.active < self.tabs.len() {
@@ -3418,6 +3996,11 @@ impl PaneGroup {
         self.tabs.iter_mut().filter_map(Tab::as_doc_mut)
     }
 
+    /// The group's documents, given up by a group being replaced.
+    pub(crate) fn into_docs(self) -> impl Iterator<Item = EditorPane> {
+        self.tabs.into_iter().filter_map(Tab::into_doc)
+    }
+
     /// The group's open documents, for a reader that needs more of one than its path
     /// (a search wanting the buffer's text, which is what is on screen).
     pub(crate) fn docs(&self) -> impl Iterator<Item = &EditorPane> {
@@ -3432,29 +4015,26 @@ impl PaneGroup {
         }
     }
 
-    /// Follow the renames and moves made outside the editor: every document whose
-    /// file they carried somewhere goes with it. Returns whether any did.
-    pub(crate) fn follow_moves(&mut self, moves: &[Moved]) -> bool {
-        let mut moved = false;
+    /// Ask for every document the renames and moves made outside the editor would
+    /// carry somewhere to follow its file there. Returns whether any is asked.
+    pub(crate) fn want_follows(&mut self, moves: &[Moved]) -> bool {
+        let mut wanted = false;
         for doc in self.docs_mut() {
-            moved |= doc.follow_moves(moves);
+            wanted |= doc.want_follow(moves);
         }
-        moved
+        wanted
     }
 
-    /// Re-check every open document tab against its file on disk, reloading clean
-    /// buffers and flagging conflicts on dirty ones. Returns whether any tab changed.
-    pub(crate) fn recheck_disk(&mut self) -> bool {
-        let mut changed = false;
+    /// Ask for every open document to be compared with its file.
+    pub(crate) fn want_checks(&mut self) {
         for doc in self.docs_mut() {
-            changed |= doc.recheck_disk();
+            doc.want_check();
         }
-        changed
     }
 
-    /// Re-check against disk the documents whose file sits directly in one of dirs.
-    pub(crate) fn recheck_disk_in(&mut self, dirs: &[PathBuf]) -> bool {
-        let mut changed = false;
+    /// Ask for the documents whose file sits directly in one of dirs to be compared
+    /// with it.
+    pub(crate) fn want_checks_in(&mut self, dirs: &[PathBuf]) {
         for doc in self.docs_mut() {
             let touched = doc
                 .path
@@ -3462,10 +4042,20 @@ impl PaneGroup {
                 .map(crate::lane::vault::file_dir)
                 .is_some_and(|dir| dirs.iter().any(|d| d == dir));
             if touched {
-                changed |= doc.recheck_disk();
+                doc.want_check();
             }
         }
-        changed
+    }
+
+    /// The document the active tab shows, if it is one.
+    pub(crate) fn shown_doc_mut(&mut self) -> Option<&mut EditorPane> {
+        self.tabs.get_mut(self.active).and_then(Tab::as_doc_mut)
+    }
+
+    /// The id the group mints next. A group that replaces this one starts from it,
+    /// so no id names two documents while one of them is held for its save.
+    pub(crate) fn next_seed(&self) -> u64 {
+        self.next_id
     }
 
     /// Switch the active tab. Out-of-range indices are ignored.
@@ -3485,10 +4075,10 @@ impl PaneGroup {
         self.active = self.push_doc(doc);
     }
 
-    /// Open `path`: focus an existing tab holding it, replace a blank scratch tab
-    /// in place, or stack a new tab and focus it. The new document adopts the
-    /// group's current scale so it renders crisp immediately at any DPI.
-    pub(crate) fn open_or_focus(&mut self, path: &Path) -> Result<()> {
+    /// Open path: focus an existing tab holding it, replace a blank scratch tab in
+    /// place, or stack a new tab and focus it, and return the tab's index. A new
+    /// document's text is read by the file lane; the tab shows at once.
+    pub(crate) fn open_or_focus(&mut self, path: &Path) -> usize {
         if let Some(i) = self
             .tabs
             .iter()
@@ -3496,24 +4086,26 @@ impl PaneGroup {
         {
             self.active = i;
             self.active_doc_mut().request_caret_snap();
-            return Ok(());
+            return i;
         }
-        let mut doc = EditorPane::open(path)?;
+        let mut doc = EditorPane::pending(path, PendingView::default());
         doc.set_scale(self.scale, self.body_size);
         doc.set_vault_root(self.vault.as_deref());
         // Replace a lone blank scratch tab (a just-opened new tab); otherwise stack.
         // A pinned blank tab is left alone, since pinning it asks to keep it.
-        if self
+        let blank = self
             .tabs
             .get(self.active)
-            .is_some_and(|t| !t.pinned && t.as_doc().is_some_and(EditorPane::is_blank))
-        {
+            .is_some_and(|t| !t.pinned && t.as_doc().is_some_and(EditorPane::is_blank));
+        if blank {
             doc.id = self.mint_id();
-            self.tabs[self.active] = Tab::doc(doc);
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                *tab = Tab::doc(doc);
+            }
         } else {
             self.active = self.push_doc(doc);
         }
-        Ok(())
+        self.active
     }
 
     /// Close tab `i`. Closing the last tab empties the pane (no tabs). The active
@@ -3539,6 +4131,16 @@ impl PaneGroup {
         // does not resume a smear from wherever it last left off.
         self.active_doc_mut().request_caret_snap();
         tab.into_doc()
+    }
+
+    /// Add doc as the last tab, leaving the active one where it is, so keys typed
+    /// in it keep going there. An empty pane shows it.
+    pub(crate) fn push_behind(&mut self, mut doc: EditorPane) {
+        doc.set_scale(self.scale, self.body_size);
+        self.tabs.push(Tab::doc(doc));
+        if self.tabs.len() == 1 {
+            self.active = 0;
+        }
     }
 
     /// Insert `doc` as a tab at index `i` (clamped to the end), adopt it under the
@@ -3606,17 +4208,132 @@ impl PaneGroup {
                 .tabs
                 .iter()
                 .filter_map(|t| {
-                    t.as_doc().map(|d| store::PaneSession {
-                        path: d.path.clone(),
-                        cursor: d.text.cursor() as u64,
-                        scroll_y: d.scroll_y,
-                        folds: d.folds.lines().map(|l| l as u32).collect(),
-                        pinned: t.pinned,
+                    t.as_doc().map(|d| match d.pending_view() {
+                        // A tab whose text has not arrived keeps the place it was
+                        // opened with, so a quick quit does not lose it.
+                        Some(view) => store::PaneSession {
+                            path: d.path.clone(),
+                            cursor: view.cursor.unwrap_or(0) as u64,
+                            scroll_y: view.scroll_y,
+                            folds: view.folds.clone(),
+                            pinned: t.pinned,
+                        },
+                        None => store::PaneSession {
+                            path: d.path.clone(),
+                            cursor: d.text.cursor() as u64,
+                            scroll_y: d.scroll_y,
+                            folds: d.folds.lines().map(|l| l as u32).collect(),
+                            pinned: t.pinned,
+                        },
                     })
                 })
                 .collect(),
             active: active as u32,
         }
+    }
+}
+
+/// Synchronous helpers for tests that open, save or check a document and look at
+/// the result: each request runs through the lane's own work, inline.
+#[cfg(test)]
+impl EditorPane {
+    /// The document for the note at path, its text read by the lane's load.
+    pub(crate) fn opened(path: &Path) -> Self {
+        let mut doc = Self::pending(path, PendingView::default());
+        doc.serve_inline();
+        doc
+    }
+
+    /// Run what the document wants through the lane's work until it wants nothing.
+    pub(crate) fn serve_inline(&mut self) -> Settled {
+        let mut settled = Settled::default();
+        while let Some(request) = self
+            .take_save()
+            .or_else(|| self.take_follow())
+            .or_else(|| self.take_check())
+            .or_else(|| self.take_load())
+        {
+            settled.merge(self.finish(crate::lane::file::serve(request)));
+        }
+        settled
+    }
+
+    /// Save now and say what came of it.
+    pub(crate) fn save_now(&mut self) -> Result<Saved> {
+        if self.path.is_none() {
+            return Ok(Saved::NoPath);
+        }
+        if !self.text.is_modified() {
+            return Ok(Saved::Unchanged);
+        }
+        if !self.want_save() {
+            return Ok(Saved::Conflict);
+        }
+        let Some(request) = self.take_save() else {
+            return Ok(Saved::Unchanged);
+        };
+        let answer = crate::lane::file::serve(request);
+        let failed = match &answer {
+            Answer::Saved {
+                outcome: SaveOutcome::Failed(why),
+                ..
+            } => Some(why.clone()),
+            _ => None,
+        };
+        let conflict = matches!(
+            answer,
+            Answer::Saved {
+                outcome: SaveOutcome::Conflict(_),
+                ..
+            }
+        );
+        self.finish(answer);
+        match (failed, conflict) {
+            (Some(why), _) => Err(Error::msg(why)),
+            (None, true) => Ok(Saved::Conflict),
+            (None, false) => Ok(Saved::Written),
+        }
+    }
+
+    /// Compare the buffer with its file now, and report whether the document
+    /// changed.
+    pub(crate) fn recheck_now(&mut self) -> bool {
+        self.want_check();
+        self.serve_inline().changed
+    }
+
+    /// Follow moves now, and report whether the document moved.
+    pub(crate) fn follow_now(&mut self, moves: &[Moved]) -> bool {
+        self.want_follow(moves) && self.serve_inline().moved
+    }
+}
+
+#[cfg(test)]
+impl PaneGroup {
+    /// Open path and read its text inline.
+    pub(crate) fn open_loaded(&mut self, path: &Path) {
+        self.open_or_focus(path);
+        self.active_doc_mut().serve_inline();
+    }
+
+    /// Run what every document wants through the lane's work, inline.
+    pub(crate) fn serve_inline(&mut self) -> Settled {
+        let mut settled = Settled::default();
+        for doc in self.docs_mut() {
+            settled.merge(doc.serve_inline());
+        }
+        settled
+    }
+
+    /// Compare every document with its file now, and report whether any changed.
+    pub(crate) fn recheck_now(&mut self) -> bool {
+        self.want_checks();
+        self.serve_inline().changed
+    }
+
+    /// Follow moves now, and report whether any document moved.
+    pub(crate) fn follow_now(&mut self, moves: &[Moved]) -> bool {
+        self.want_follows(moves) && self.serve_inline().moved
     }
 }
 
@@ -3897,24 +4614,20 @@ pub(crate) fn restore_group(
     group
 }
 
-/// Build one document from a saved tab, restoring its caret, scroll, and folds.
-/// Best-effort: an unreadable or missing file yields an empty document (logged,
-/// not fatal) so a moved-away note never stops the editor opening. `set_cursor`
-/// clamps the offset into the (possibly changed) file, and a fold anchor that no
-/// longer lands on a heading is dropped once the document is first indexed.
+/// Build one document from a saved tab. Its text is read by the file lane, and
+/// the saved caret, scroll and folds apply when it arrives.
 fn restore_doc(saved: &store::PaneSession) -> EditorPane {
-    let mut doc = match saved.path.as_deref() {
-        Some(p) => EditorPane::open(p).unwrap_or_else(|e| {
-            eprintln!("bnknotes: could not reopen {}: {e}", p.display());
-            EditorPane::empty()
-        }),
+    match saved.path.as_deref() {
+        Some(p) => EditorPane::pending(
+            p,
+            PendingView {
+                cursor: Some(saved.cursor as usize),
+                scroll_y: saved.scroll_y.max(0),
+                folds: saved.folds.clone(),
+            },
+        ),
         None => EditorPane::empty(),
-    };
-    doc.text.set_cursor(saved.cursor as usize, false);
-    doc.park_past_frontmatter();
-    doc.scroll_y = saved.scroll_y.max(0);
-    doc.folds = Folds::from_lines(saved.folds.iter().map(|&l| l as usize));
-    doc
+    }
 }
 
 /// The Smart Home target within a visual line spanning bytes `[start, end)`
@@ -3936,6 +4649,9 @@ fn smart_home_target(line: &str, start: usize, end: usize, cursor: usize) -> usi
 
 #[cfg(test)]
 mod tests {
+    use crate::confirm::{Subject, save_and_ask};
+    use crate::file;
+    use crate::lane::file::FileDesk;
     use crate::pane::*;
     use std::sync::Arc;
 
@@ -3977,12 +4693,12 @@ mod tests {
     #[test]
     fn recheck_reloads_a_clean_buffer_changed_on_disk() {
         let path = tmp_note("clean-reload", "original\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         assert_eq!(ed.text.text(), "original\n");
 
         // Another writer changes the file; the buffer has no edits.
         std::fs::write(&path, "rewritten from elsewhere\n").unwrap();
-        assert!(ed.recheck_disk(), "an external change is detected");
+        assert!(ed.recheck_now(), "an external change is detected");
         assert_eq!(
             ed.text.text(),
             "rewritten from elsewhere\n",
@@ -3996,13 +4712,13 @@ mod tests {
     #[test]
     fn recheck_flags_a_conflict_on_a_dirty_buffer() {
         let path = tmp_note("dirty-conflict", "original\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         // The buffer has unsaved edits.
         ed.text.insert_str("my local edit ");
         assert!(ed.text.is_modified());
 
         std::fs::write(&path, "someone else's version\n").unwrap();
-        assert!(ed.recheck_disk());
+        assert!(ed.recheck_now());
         assert_eq!(
             ed.conflict,
             Some(DiskConflict::Changed),
@@ -4019,10 +4735,10 @@ mod tests {
     #[test]
     fn recheck_flags_a_delete() {
         let path = tmp_note("deleted", "here for now\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
 
         std::fs::remove_file(&path).unwrap();
-        assert!(ed.recheck_disk());
+        assert!(ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
@@ -4031,8 +4747,8 @@ mod tests {
     #[test]
     fn recheck_is_a_no_op_when_the_file_is_unchanged() {
         let path = tmp_note("unchanged", "steady\n");
-        let mut ed = EditorPane::open(&path).unwrap();
-        assert!(!ed.recheck_disk(), "no external change means no work");
+        let mut ed = EditorPane::opened(&path);
+        assert!(!ed.recheck_now(), "no external change means no work");
         assert!(ed.conflict.is_none());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
@@ -4042,15 +4758,15 @@ mod tests {
         // Once a conflict is parked for the user, further events must not thrash it
         // (or silently reload over the pending decision).
         let path = tmp_note("held", "v1\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("edit ");
         std::fs::write(&path, "v2\n").unwrap();
-        assert!(ed.recheck_disk());
+        assert!(ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Changed));
 
         // A second external change while the conflict stands changes nothing.
         std::fs::write(&path, "v3\n").unwrap();
-        assert!(!ed.recheck_disk(), "a standing conflict is not re-raised");
+        assert!(!ed.recheck_now(), "a standing conflict is not re-raised");
         assert_eq!(ed.conflict, Some(DiskConflict::Changed));
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
@@ -4059,16 +4775,16 @@ mod tests {
     #[test]
     fn save_writes_the_buffer_and_marks_it_clean() {
         let path = tmp_note("save-writes", "before\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("after ");
         assert!(ed.text.is_modified());
 
-        assert_eq!(ed.save().unwrap(), Saved::Written);
+        assert_eq!(ed.save_now().unwrap(), Saved::Written);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after before\n");
         assert!(!ed.text.is_modified(), "a written buffer is clean");
         // The file it just wrote is the synced state, so its own change does not
         // come back as an external one.
-        assert!(!ed.recheck_disk());
+        assert!(!ed.recheck_now());
         assert!(ed.conflict.is_none());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
@@ -4078,12 +4794,12 @@ mod tests {
         // What makes an autosave on a timer affordable: an idle document costs a
         // version compare, not a write.
         let path = tmp_note("save-clean", "steady\n");
-        let mut ed = EditorPane::open(&path).unwrap();
-        assert_eq!(ed.save().unwrap(), Saved::Unchanged);
+        let mut ed = EditorPane::opened(&path);
+        assert_eq!(ed.save_now().unwrap(), Saved::Unchanged);
 
         // Nothing was rewritten: the file's identity is untouched.
         let before = file::DiskSnapshot::of(&path);
-        assert_eq!(ed.save().unwrap(), Saved::Unchanged);
+        assert_eq!(ed.save_now().unwrap(), Saved::Unchanged);
         assert_eq!(file::DiskSnapshot::of(&path), before);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
@@ -4093,11 +4809,11 @@ mod tests {
         // The guard the autosave leans on hardest: firing on a timer must never be
         // how another writer's edit gets clobbered.
         let path = tmp_note("save-conflict", "v1\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("mine ");
         std::fs::write(&path, "theirs\n").unwrap();
 
-        assert_eq!(ed.save().unwrap(), Saved::Conflict);
+        assert_eq!(ed.save_now().unwrap(), Saved::Conflict);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "theirs\n",
@@ -4112,11 +4828,11 @@ mod tests {
     fn save_recreates_a_file_deleted_underneath_it() {
         // A missing file is not another writer's version, so saving puts it back.
         let path = tmp_note("save-deleted", "v1\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("kept ");
         std::fs::remove_file(&path).unwrap();
 
-        assert_eq!(ed.save().unwrap(), Saved::Written);
+        assert_eq!(ed.save_now().unwrap(), Saved::Written);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
@@ -4125,7 +4841,7 @@ mod tests {
     fn save_has_nowhere_to_put_a_blank_tab() {
         let mut ed = EditorPane::empty();
         ed.text.insert_str("scratch");
-        assert_eq!(ed.save().unwrap(), Saved::NoPath);
+        assert_eq!(ed.save_now().unwrap(), Saved::NoPath);
         assert!(ed.text.is_modified(), "it stays put, and stays dirty");
     }
 
@@ -4134,9 +4850,9 @@ mod tests {
         // The autosave writes as often as the typing pauses, so it must not be what
         // silently rewrites a CRLF file to LF.
         let path = tmp_note("save-crlf", "one\r\ntwo\r\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("zero\n");
-        assert_eq!(ed.save().unwrap(), Saved::Written);
+        assert_eq!(ed.save_now().unwrap(), Saved::Written);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "zero\r\none\r\ntwo\r\n"
@@ -4173,10 +4889,10 @@ mod tests {
         // A save does not move the text, so it must not re-arm the window it just
         // satisfied (which would autosave on a loop forever).
         let path = tmp_note("poll-save", "note\n");
-        let mut ed = EditorPane::open(&path).unwrap();
+        let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("edit ");
         assert!(ed.poll_edited());
-        assert_eq!(ed.save().unwrap(), Saved::Written);
+        assert_eq!(ed.save_now().unwrap(), Saved::Written);
         assert!(!ed.poll_edited(), "the save is not itself an edit");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
@@ -4875,6 +5591,7 @@ ran the numbers
             None,
             0,
         );
+        group.serve_inline();
         let ls = group.active_doc_mut().text.rope().line_to_byte(2);
         assert!(group.active_doc_mut().toggle_fold_at(&fonts, rect, ls));
 
@@ -4883,6 +5600,7 @@ ran the numbers
 
         // Reopening the same file restores it, and it hides the same lines.
         let mut reopened = restore_group(&saved.tabs, saved.active as usize, None, 0);
+        reopened.serve_inline();
         assert_eq!(
             reopened.active_doc_mut().folds.lines().collect::<Vec<_>>(),
             vec![2]
@@ -5864,15 +6582,15 @@ ran the numbers
         let mut group = PaneGroup::empty();
         // An empty pane has no tabs; opening a file gives it its first tab.
         assert!(!group.has_tabs());
-        group.open_or_focus(&a).expect("open a");
+        group.open_loaded(&a);
         assert_eq!(tab_labels(&group), vec!["a"]);
         assert_eq!(group.active_index(), 0);
         // A second, different file stacks a new tab and focuses it.
-        group.open_or_focus(&b).expect("open b");
+        group.open_loaded(&b);
         assert_eq!(tab_labels(&group), vec!["a", "b"]);
         assert_eq!(group.active_index(), 1);
         // Reopening the first file focuses its existing tab, no duplicate.
-        group.open_or_focus(&a).expect("reopen a");
+        group.open_loaded(&a);
         assert_eq!(tab_labels(&group).len(), 2);
         assert_eq!(group.active_index(), 0);
         // A fresh blank tab (the new-tab button) is replaced in place by an open.
@@ -5880,7 +6598,7 @@ ran the numbers
         assert_eq!(tab_labels(&group), vec!["a", "b", "untitled"]);
         let c = dir.join("c.md");
         std::fs::write(&c, b"gamma").expect("write c");
-        group.open_or_focus(&c).expect("open c");
+        group.open_loaded(&c);
         assert_eq!(tab_labels(&group), vec!["a", "b", "c"]);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5910,10 +6628,10 @@ ran the numbers
 
         let mut group = PaneGroup::empty();
         for p in [&a, &b, &c] {
-            group.open_or_focus(p).expect("open");
+            group.open_loaded(p);
         }
         // The note carries an unsaved edit and a decoded picture across the rename.
-        group.open_or_focus(&a).expect("focus a");
+        group.open_loaded(&a);
         group.active_doc_mut().text.insert_str("edit ");
         group.active_doc_mut().images.ensure("pic.png");
 
@@ -5931,10 +6649,13 @@ ran the numbers
         assert_eq!(paths, [to.join("a.md"), to.join("sub/b.md"), c.clone()]);
         // Each file is where its tab says, untouched, so a check against disk finds
         // nothing to reload or flag.
-        assert!(!group.recheck_disk());
+        assert!(!group.recheck_now());
         assert!(group.docs().all(|d| d.conflict.is_none()));
         // The edit saves into the new folder and does not bring the old one back.
-        assert!(matches!(group.active_doc_mut().save(), Ok(Saved::Written)));
+        assert!(matches!(
+            group.active_doc_mut().save_now(),
+            Ok(Saved::Written)
+        ));
         assert_eq!(
             std::fs::read_to_string(to.join("a.md")).expect("read a"),
             "edit text\n"
@@ -5959,7 +6680,7 @@ ran the numbers
         std::fs::write(&a, b"alpha").expect("write draft");
 
         let mut group = PaneGroup::empty();
-        group.open_or_focus(&a).expect("open draft");
+        group.open_loaded(&a);
         let to = tree::EntryEdit::Rename {
             path: a.clone(),
             is_dir: false,
@@ -5970,7 +6691,7 @@ ran the numbers
 
         assert_eq!(tab_labels(&group), vec!["final"]);
         assert_eq!(group.active_doc_mut().path.as_deref(), Some(to.as_path()));
-        assert!(!group.recheck_disk());
+        assert!(!group.recheck_now());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6004,14 +6725,14 @@ ran the numbers
         };
         let fresh_height = |path: &Path| {
             let mut group = PaneGroup::empty();
-            group.open_or_focus(path).expect("open fresh");
+            group.open_loaded(path);
             let doc = group.active_doc_mut();
             doc.ensure_index(&fonts, rect);
             doc.content_height
         };
 
         let mut group = PaneGroup::empty();
-        group.open_or_focus(&a).expect("open a");
+        group.open_loaded(&a);
         group.active_doc_mut().ensure_index(&fonts, rect);
         let before = group.active_doc_mut().content_height;
 
@@ -6065,7 +6786,7 @@ ran the numbers
         };
 
         let mut group = PaneGroup::empty();
-        group.open_or_focus(&n).expect("open n");
+        group.open_loaded(&n);
         let doc = group.active_doc_mut();
         doc.ensure_index(&fonts, rect);
         assert_eq!(doc.images.dimensions("../pic.png"), Some((2, 2)));
@@ -6079,7 +6800,7 @@ ran the numbers
         assert_eq!(doc.images.dimensions("in.png"), Some((2, 2)));
         let moved_height = doc.content_height;
         let mut fresh = PaneGroup::empty();
-        fresh.open_or_focus(&to.join("n.md")).expect("open fresh");
+        fresh.open_loaded(&to.join("n.md"));
         let doc = fresh.active_doc_mut();
         doc.ensure_index(&fonts, rect);
         assert_eq!(moved_height, doc.content_height);
@@ -6100,7 +6821,7 @@ ran the numbers
         group.toggle_pin(0);
         // Pinning the blank tab asks to keep it: the open stacks a new tab rather
         // than filling the blank in place.
-        group.open_or_focus(&a).expect("open a");
+        group.open_loaded(&a);
         assert_eq!(tab_labels(&group), vec!["untitled", "a"]);
         assert_eq!(pinned_flags(&group), vec![true, false]);
 
@@ -6145,7 +6866,7 @@ ran the numbers
             .collect();
         let mut group = PaneGroup::empty();
         for p in &paths {
-            group.open_or_focus(p).expect("open");
+            group.open_loaded(p);
         }
         // Active is the third tab (index 2); closing the first slides it to 1.
         assert_eq!(group.active_index(), 2);
@@ -6174,7 +6895,7 @@ ran the numbers
     fn a_diff_review_sits_by_its_source_and_never_persists() {
         let a = tmp_note("diff-src", "teh cat\n");
         let mut group = PaneGroup::empty();
-        group.open_or_focus(&a).expect("open the source");
+        group.open_loaded(&a);
         open_review(&mut group);
         // It is active, is a diff, sits right after its source, and shows the label.
         assert!(group.active_is_diff());
@@ -6193,7 +6914,7 @@ ran the numbers
     fn detaching_a_diff_review_removes_it_and_yields_no_document() {
         let a = tmp_note("diff-detach", "teh cat\n");
         let mut group = PaneGroup::empty();
-        group.open_or_focus(&a).expect("open the source");
+        group.open_loaded(&a);
         open_review(&mut group);
         assert!(group.tab_is_diff(1));
         // A diff re-homes to no document: detach removes it but hands back nothing.
@@ -6230,7 +6951,7 @@ ran the numbers
         group.set_scale(scale, 21);
         // Every existing tab adopts the new body size, and so does one opened after.
         assert_eq!(group.body_size, 21);
-        group.open_or_focus(&a).expect("open");
+        group.open_loaded(&a);
         assert_eq!(group.active_doc_mut().body_size, 21);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7004,13 +7725,13 @@ ran the numbers
         std::fs::write(&a, "note\n").unwrap();
         std::fs::write(&other, "other\n").unwrap();
         let mut group = PaneGroup::empty();
-        group.open_or_focus(&other).unwrap();
-        group.open_or_focus(&a).unwrap();
+        group.open_loaded(&other);
+        group.open_loaded(&a);
         group.active_doc_mut().text.insert_str("edit ");
 
         let to = v.0.join("archive/a.md");
         std::fs::rename(&a, &to).unwrap();
-        assert!(group.follow_moves(&[moved(&a, &to)]));
+        assert!(group.follow_now(&[moved(&a, &to)]));
         let paths: Vec<PathBuf> = group.paths().map(Path::to_path_buf).collect();
         assert_eq!(
             paths,
@@ -7019,21 +7740,24 @@ ran the numbers
         );
         // The file is where the tab now says, so the check against disk that follows
         // every drain finds nothing to reload or flag.
-        assert!(!group.recheck_disk());
+        assert!(!group.recheck_now());
         assert!(group.docs().all(|d| d.conflict.is_none()));
 
         // A folder moved with the note inside takes the tab along too.
         let done = v.0.join("done");
         std::fs::rename(v.0.join("archive"), &done).unwrap();
-        assert!(group.follow_moves(&[moved(&v.0.join("archive"), &done)]));
+        assert!(group.follow_now(&[moved(&v.0.join("archive"), &done)]));
         assert_eq!(
             group.active_doc_mut().path.as_deref(),
             Some(done.join("a.md").as_path())
         );
-        assert!(!group.recheck_disk());
+        assert!(!group.recheck_now());
 
         // The unsaved edit goes to the new place and nothing comes back at the old.
-        assert!(matches!(group.active_doc_mut().save(), Ok(Saved::Written)));
+        assert!(matches!(
+            group.active_doc_mut().save_now(),
+            Ok(Saved::Written)
+        ));
         assert_eq!(
             std::fs::read_to_string(done.join("a.md")).unwrap(),
             "edit note\n"
@@ -7046,22 +7770,22 @@ ran the numbers
         let v = OutsideDir::new("identity");
         let (a, b, c) = (v.0.join("a.md"), v.0.join("b.md"), v.0.join("c.md"));
         std::fs::write(&a, "mine\n").unwrap();
-        let mut ed = EditorPane::open(&a).unwrap();
+        let mut ed = EditorPane::opened(&a);
 
         // Renamed twice in one burst: the first rename's name is empty again by the
         // time it is read, and the tab follows both to where the file is.
         std::fs::rename(&a, &b).unwrap();
         std::fs::rename(&b, &c).unwrap();
-        assert!(ed.follow_moves(&[moved(&a, &b), moved(&b, &c)]));
+        assert!(ed.follow_now(&[moved(&a, &b), moved(&b, &c)]));
         assert_eq!(ed.path.as_deref(), Some(c.as_path()));
 
         // The file is deleted and another takes the name it was moved to: the tab
         // stays put, and the check against disk says the file is gone.
         std::fs::remove_file(&c).unwrap();
         std::fs::write(&a, "someone else's\n").unwrap();
-        assert!(!ed.follow_moves(&[moved(&c, &a)]));
+        assert!(!ed.follow_now(&[moved(&c, &a)]));
         assert_eq!(ed.path.as_deref(), Some(c.as_path()));
-        assert!(ed.recheck_disk());
+        assert!(ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
     }
 
@@ -7072,12 +7796,12 @@ ran the numbers
         let v = OutsideDir::new("backup");
         let (a, backup) = (v.0.join("a.md"), v.0.join("a.md~"));
         std::fs::write(&a, "old\n").unwrap();
-        let mut ed = EditorPane::open(&a).unwrap();
+        let mut ed = EditorPane::opened(&a);
         std::fs::rename(&a, &backup).unwrap();
-        assert!(!ed.follow_moves(&[moved(&a, &backup)]));
+        assert!(!ed.follow_now(&[moved(&a, &backup)]));
         std::fs::write(&a, "new\n").unwrap();
         std::fs::remove_file(&backup).unwrap();
-        assert!(ed.recheck_disk());
+        assert!(ed.recheck_now());
         assert_eq!(
             ed.text.text(),
             "new\n",
@@ -7090,8 +7814,8 @@ ran the numbers
         let kept = v.0.join("kept.md");
         std::fs::rename(&a, &kept).unwrap();
         std::fs::write(&a, "newer\n").unwrap();
-        assert!(!ed.follow_moves(&[moved(&a, &kept)]));
-        assert!(ed.recheck_disk());
+        assert!(!ed.follow_now(&[moved(&a, &kept)]));
+        assert!(ed.recheck_now());
         assert_eq!(ed.text.text(), "newer\n");
         assert_eq!(ed.path.as_deref(), Some(a.as_path()));
     }
@@ -7103,15 +7827,15 @@ ran the numbers
         let v = OutsideDir::new("late");
         let (a, b) = (v.0.join("a.md"), v.0.join("b.md"));
         std::fs::write(&a, "note\n").unwrap();
-        let mut ed = EditorPane::open(&a).unwrap();
+        let mut ed = EditorPane::opened(&a);
         std::fs::rename(&a, &b).unwrap();
-        assert!(ed.recheck_disk());
+        assert!(ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
 
-        assert!(ed.follow_moves(&[moved(&a, &b)]));
+        assert!(ed.follow_now(&[moved(&a, &b)]));
         assert_eq!(ed.conflict, None);
         assert!(
-            !ed.recheck_disk(),
+            !ed.recheck_now(),
             "the file at the new path is the one tracked"
         );
     }
@@ -7238,5 +7962,523 @@ ran the numbers
             "the rows did not change"
         );
         assert_eq!((pane.selected, pane.hovered), (Some(0), Some(0)));
+    }
+
+    /// Settle what closing came to the way the window does, the save a departing
+    /// document leaves with run inline through the desk: the document the panel
+    /// asks about next, if any.
+    fn settle(group: &mut PaneGroup, closing: Closing) -> Option<Item> {
+        match closing {
+            Closing::Ask(item) => Some(item),
+            Closing::Departs(doc) => {
+                let id = doc.id;
+                let mut desk = FileDesk::default();
+                desk.depart(*doc, 0);
+                desk.serve_inline(std::slice::from_mut(group), 0);
+                assert!(desk.departing().next().is_none(), "the save answered");
+                group.docs().find(|d| d.id == id).and_then(Item::of)
+            }
+            Closing::Closed | Closing::Kept => None,
+        }
+    }
+
+    fn close_now(group: &mut PaneGroup, i: usize) -> Option<Item> {
+        let closing = group.close_tab(i);
+        settle(group, closing)
+    }
+
+    fn answer_now(group: &mut PaneGroup, asked: &Item, choice: Choice) -> Option<Item> {
+        let closing = group.answer_close(asked, choice);
+        settle(group, closing)
+    }
+
+    /// A group holding one scratch tab with text typed into it.
+    fn scratch_with(text: &str) -> PaneGroup {
+        let mut group = PaneGroup::empty();
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.active_doc_mut().text.insert_str(text);
+        group
+    }
+
+    #[test]
+    fn closing_a_scratch_tab_with_text_asks_first() {
+        let mut group = scratch_with("a thought");
+        let at_risk = close_now(&mut group, 0).map(|item| item.risk);
+        assert_eq!(at_risk, Some(AtRisk::Scratch));
+        assert_eq!(group.tab_count(), 1, "the tab stays");
+        assert_eq!(group.text.text(), "a thought");
+    }
+
+    #[test]
+    fn closing_an_empty_scratch_tab_does_not_ask() {
+        let mut group = PaneGroup::empty();
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        assert!(close_now(&mut group, 0).is_none());
+        assert_eq!(group.tab_count(), 0);
+    }
+
+    #[test]
+    fn closing_a_modified_note_saves_and_does_not_ask() {
+        let path = tmp_note("close-saves", "v1\n");
+        let mut group = PaneGroup::empty();
+        group.open_loaded(&path);
+        group.active_doc_mut().text.insert_str("more ");
+        assert!(close_now(&mut group, 0).is_none());
+        assert_eq!(group.tab_count(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "more v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A group with the note at path open and edited, and the file rewritten by
+    /// another writer since.
+    fn edited_under_another_writer(path: &Path) -> PaneGroup {
+        let mut group = PaneGroup::empty();
+        group.open_loaded(path);
+        group.active_doc_mut().text.insert_str("mine ");
+        std::fs::write(path, "theirs, longer\n").unwrap();
+        group
+    }
+
+    #[test]
+    fn a_closed_tabs_conflicting_save_brings_the_tab_back() {
+        let path = tmp_note("close-conflict", "v1\n");
+        let mut group = edited_under_another_writer(&path);
+        // The change is not known at the close, so the tab goes at once with its save.
+        let Closing::Departs(doc) = group.close_tab(0) else {
+            panic!("the tab departs with its save");
+        };
+        assert_eq!(group.tab_count(), 0);
+        let at_risk = settle(&mut group, Closing::Departs(doc)).map(|item| item.risk);
+        assert_eq!(at_risk, Some(AtRisk::Changed));
+        assert_eq!(group.tab_count(), 1, "the tab comes back with its edits");
+        assert_eq!(group.text.text(), "mine v1\n");
+        assert_eq!(group.conflict, Some(DiskConflict::Changed));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_tab_that_came_back_asks_when_closed_again() {
+        let path = tmp_note("close-came-back", "v1\n");
+        let mut group = edited_under_another_writer(&path);
+        assert!(close_now(&mut group, 0).is_some(), "the tab came back");
+        let Closing::Ask(item) = group.close_tab(0) else {
+            panic!("closing it again asks");
+        };
+        assert_eq!(item.risk, AtRisk::Changed);
+        assert_eq!(group.tab_count(), 1);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn overwrite_writes_the_buffer_and_closes() {
+        let path = tmp_note("close-overwrite", "v1\n");
+        let mut group = edited_under_another_writer(&path);
+        let asked = close_now(&mut group, 0).unwrap();
+        assert!(answer_now(&mut group, &asked, Choice::Save).is_none());
+        assert_eq!(group.tab_count(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn discard_closes_and_leaves_the_other_writers_bytes() {
+        let path = tmp_note("close-discard", "v1\n");
+        let mut group = edited_under_another_writer(&path);
+        let asked = close_now(&mut group, 0).unwrap();
+        assert!(answer_now(&mut group, &asked, Choice::Discard).is_none());
+        assert_eq!(group.tab_count(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn cancel_keeps_the_tab_its_text_and_its_banner() {
+        let path = tmp_note("close-cancel", "v1\n");
+        let mut group = edited_under_another_writer(&path);
+        let asked = close_now(&mut group, 0).unwrap();
+        assert!(answer_now(&mut group, &asked, Choice::Cancel).is_none());
+        assert_eq!(group.tab_count(), 1);
+        assert_eq!(group.text.text(), "mine v1\n");
+        assert_eq!(group.conflict, Some(DiskConflict::Changed));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_save_that_fails_at_close_asks_with_the_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp_note("close-fails", "v1\n");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut group = PaneGroup::empty();
+        group.open_loaded(&path);
+        group.active_doc_mut().text.insert_str("kept ");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let asked = close_now(&mut group, 0);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Some(asked) = asked else {
+            panic!("asks with the reason, got None");
+        };
+        let AtRisk::SaveFailed(why) = &asked.risk else {
+            panic!("asks with the reason, got {:?}", asked.risk);
+        };
+        assert!(why.contains("ermission denied"), "{why}");
+        assert_eq!(group.tab_count(), 1);
+        // With the folder writable again, Try again saves and closes.
+        assert!(answer_now(&mut group, &asked, Choice::Save).is_none());
+        assert_eq!(group.tab_count(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn try_again_asks_about_a_change_that_arrived_while_asking() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp_note("close-fails-then-changes", "v1\n");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut group = PaneGroup::empty();
+        group.open_loaded(&path);
+        group.active_doc_mut().text.insert_str("kept ");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let asked = close_now(&mut group, 0);
+        // While the panel says the save failed, another writer changes the note.
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        group.recheck_now();
+        let asked = asked.unwrap();
+        let again = answer_now(&mut group, &asked, Choice::Save).map(|item| item.risk);
+        assert_eq!(again, Some(AtRisk::Changed));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
+        assert_eq!(group.text.text(), "kept v1\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn closing_a_review_tab_does_not_ask() {
+        let path = tmp_note("close-review", "teh cat\n");
+        let mut group = PaneGroup::empty();
+        group.open_loaded(&path);
+        group.active_doc_mut().text.insert_str("x");
+        open_review(&mut group);
+        assert!(close_now(&mut group, 1).is_none());
+        assert_eq!(tab_labels(&group), vec!["note"]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn closing_a_tab_after_a_review_tab_saves_that_tab() {
+        let a = tmp_note("close-after-review-a", "teh cat\n");
+        let b = tmp_note("close-after-review-b", "b\n");
+        let mut group = PaneGroup::empty();
+        group.open_loaded(&a);
+        open_review(&mut group);
+        group.open_loaded(&b);
+        group.active_doc_mut().text.insert_str("typed ");
+        // Tabs: a, its review, b. Closing b writes b's edits to b.
+        assert!(close_now(&mut group, 2).is_none());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "typed b\n");
+        assert_eq!(tab_labels(&group), vec!["note", "Fix spelling & grammar"]);
+        std::fs::remove_dir_all(a.parent().unwrap()).ok();
+        std::fs::remove_dir_all(b.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn closing_the_window_with_a_scratch_tab_asks_and_lists_it() {
+        let path = tmp_note("quit-scratch", "v1\n");
+        let mut a = PaneGroup::with_seed(0);
+        a.open_loaded(&path);
+        a.active_doc_mut().text.insert_str("saved ");
+        let mut groups = [a, scratch_with("a thought")];
+        let confirm = save_and_ask(Subject::Quit, &mut groups).unwrap();
+        let listed: Vec<_> = confirm.items().iter().map(|i| confirm.line(i)).collect();
+        assert_eq!(listed, ["untitled: not saved to a file"]);
+        FileDesk::default().serve_inline(&mut groups, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn closing_the_window_with_nothing_at_risk_quits_at_once() {
+        let path = tmp_note("quit-clean", "v1\n");
+        let mut a = PaneGroup::with_seed(0);
+        a.open_loaded(&path);
+        a.active_doc_mut().text.insert_str("saved ");
+        let mut b = PaneGroup::with_seed(1);
+        b.new_tab(Scale::ONE, FONT_SIZE);
+        let mut groups = [a, b];
+        assert!(save_and_ask(Subject::Quit, &mut groups).is_none());
+        FileDesk::default().serve_inline(&mut groups, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A group whose one note was deleted on disk, the banner up, then edited.
+    fn edited_after_its_file_went(path: &Path) -> PaneGroup {
+        let mut group = PaneGroup::with_seed(0);
+        group.open_loaded(path);
+        std::fs::remove_file(path).unwrap();
+        assert!(group.active_doc_mut().recheck_now());
+        assert_eq!(group.conflict, Some(DiskConflict::Deleted));
+        group.active_doc_mut().text.insert_str("kept ");
+        group
+    }
+
+    #[test]
+    fn closing_a_note_whose_file_is_gone_saves_it_and_does_not_ask() {
+        let path = tmp_note("close-deleted", "v1\n");
+        let mut group = edited_after_its_file_went(&path);
+        assert!(close_now(&mut group, 0).is_none());
+        assert_eq!(group.tab_count(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn closing_the_window_over_a_note_whose_file_is_gone_lists_nothing() {
+        // The save the close asks for makes the file again, so the panel has no
+        // text to name that a choice on it could still let go.
+        let path = tmp_note("quit-deleted", "v1\n");
+        let mut groups = [edited_after_its_file_went(&path), PaneGroup::with_seed(1)];
+        assert!(save_and_ask(Subject::Quit, &mut groups).is_none());
+        FileDesk::default().serve_inline(&mut groups, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
+        assert_eq!(groups[0].conflict, None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn switching_vault_with_a_scratch_tab_holding_text_asks() {
+        let mut groups = [scratch_with("a thought"), PaneGroup::with_seed(1)];
+        let switch = Subject::Switch {
+            root: PathBuf::from("/home/user/work"),
+        };
+        let confirm = save_and_ask(switch, &mut groups).unwrap();
+        assert_eq!(confirm.label(Choice::Discard), "Switch without saving");
+        assert_eq!(confirm.items().len(), 1);
+    }
+
+    #[test]
+    fn a_restored_tab_takes_its_saved_place_when_its_text_arrives() {
+        let path = tmp_note("restored-place", FOLDABLE);
+        let saved = store::PaneSession {
+            path: Some(path.clone()),
+            cursor: 9,
+            scroll_y: 40,
+            folds: vec![2],
+            pinned: false,
+        };
+        let mut group = restore_group(&[saved], 0, None, 0);
+        assert!(!group.is_ready());
+        assert_eq!(group.text.text(), "");
+        group.serve_inline();
+        assert!(group.is_ready());
+        assert_eq!(group.text.text(), FOLDABLE);
+        assert_eq!(group.text.cursor(), 9);
+        assert_eq!(group.scroll_y, 40);
+        assert_eq!(group.folds.lines().collect::<Vec<_>>(), vec![2]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_tab_that_never_loaded_keeps_its_saved_place_in_the_session() {
+        let path = tmp_note("unloaded-place", "a\n");
+        let saved = store::PaneSession {
+            path: Some(path.clone()),
+            cursor: 120,
+            scroll_y: 300,
+            folds: vec![4, 9],
+            pinned: true,
+        };
+        let group = restore_group(std::slice::from_ref(&saved), 0, None, 0);
+        assert_eq!(group.to_session().tabs, vec![saved]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_loading_tab_is_never_saved() {
+        let path = tmp_note("loading-unsaved", "keep me\n");
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        groups[0].open_or_focus(&path);
+        // Autosave and Ctrl+S ask for a save, and the window's close asks every
+        // document; none of them has anything to write.
+        assert!(!groups[0].want_saves());
+        assert!(!groups[0].active_doc_mut().want_save());
+        assert!(save_and_ask(Subject::Quit, &mut groups).is_none());
+        let mut sent = Vec::new();
+        FileDesk::default().pump(&mut groups, 0, Instant::now(), &mut |_, request| {
+            sent.push(request);
+            Ok(())
+        });
+        assert!(matches!(
+            sent.as_slice(),
+            [crate::lane::file::Request::Load { .. }]
+        ));
+        assert!(matches!(groups[0].close_tab(0), Closing::Closed));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_loading_tab_takes_no_edits() {
+        let path = tmp_note("loading-no-edits", "from disk\n");
+        let mut ed = EditorPane::pending(&path, PendingView::default());
+        let version = ed.text.version();
+        ed.text.insert_str("typed ");
+        ed.text.paste_str("pasted");
+        ed.text.enter();
+        // A replace-all and an accepted AI revision both land as replaced ranges.
+        assert!(!ed.text.replace_ranges(&[(0, 0)], "replaced"));
+        ed.text.undo();
+        assert_eq!(ed.text.text(), "");
+        assert_eq!(ed.text.version(), version);
+        assert!(!ed.text.is_modified());
+        ed.serve_inline();
+        assert_eq!(ed.text.text(), "from disk\n");
+        assert!(!ed.text.is_modified());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_stale_load_answer_is_dropped() {
+        let path = tmp_note("stale-load", "old\n");
+        let mut ed = EditorPane::pending(&path, PendingView::default());
+        let Some(first) = ed.take_load() else {
+            panic!("the load goes out");
+        };
+        let early = crate::lane::file::serve(first);
+        let ticket = match &early {
+            crate::lane::file::Answer::Loaded { ticket, .. } => *ticket,
+            _ => panic!("a load answers with Loaded"),
+        };
+        ed.finish(early);
+        // The note changes and the user reloads it; the reload answers first, then an
+        // answer carrying the first load's ticket and the old text arrives.
+        std::fs::write(&path, "new\n").unwrap();
+        ed.want_reload();
+        ed.serve_inline();
+        assert_eq!(ed.text.text(), "new\n");
+        let late = crate::lane::file::Answer::Loaded {
+            doc: ed.id,
+            ticket,
+            result: Ok(crate::lane::file::Loaded {
+                text: "old\n".to_string(),
+                format: FileFormat::default(),
+                disk: None,
+            }),
+        };
+        assert_eq!(ed.finish(late), Settled::default());
+        assert_eq!(ed.text.text(), "new\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_read_error_shows_in_the_tab() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp_note("read-error", "secret\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut group = PaneGroup::empty();
+        group.open_loaded(&path);
+        let why = group.load_error().map(str::to_string);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let why = why.expect("the tab says why");
+        assert!(why.contains("ermission denied"), "{why}");
+        assert!(!group.is_ready());
+        assert_eq!(group.at_risk(), None);
+        assert!(matches!(group.close_tab(0), Closing::Closed));
+        assert_eq!(group.tab_count(), 0);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn saves_of_one_note_run_one_at_a_time_and_the_next_holds_the_latest_text() {
+        let path = tmp_note("one-at-a-time", "v1\n");
+        let mut ed = EditorPane::opened(&path);
+        ed.text.insert_str("a ");
+        assert!(ed.want_save());
+        let Some(first) = ed.take_save() else {
+            panic!("a save goes out");
+        };
+        for word in ["b ", "c ", "d "] {
+            ed.text.insert_str(word);
+            assert!(ed.want_save());
+            assert!(ed.take_save().is_none(), "one save at a time");
+        }
+        ed.finish(crate::lane::file::serve(first));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a v1\n");
+        let Some(crate::lane::file::Request::Save(next)) = ed.take_save() else {
+            panic!("one more save");
+        };
+        assert_eq!(next.text.to_string(), "a b c d v1\n");
+        assert!(ed.take_save().is_none(), "and only one");
+        ed.finish(crate::lane::file::serve(crate::lane::file::Request::Save(
+            next,
+        )));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a b c d v1\n");
+        assert!(!ed.text.is_modified());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn typing_during_a_save_keeps_the_dot() {
+        let path = tmp_note("typing-during-save", "v1\n");
+        let mut ed = EditorPane::opened(&path);
+        ed.text.insert_str("a ");
+        ed.want_save();
+        let Some(job) = ed.take_save() else {
+            panic!("a save goes out");
+        };
+        ed.text.insert_str("b ");
+        ed.finish(crate::lane::file::serve(job));
+        assert!(
+            ed.text.is_modified(),
+            "the word typed during the write is unsaved"
+        );
+        assert!(ed.want_save(), "and the autosave still has it to write");
+        // Undoing back to the written text reads clean.
+        ed.text.undo();
+        assert_eq!(ed.text.text(), "a v1\n");
+        assert!(!ed.text.is_modified());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn no_check_is_sent_while_a_save_is_in_flight() {
+        let path = tmp_note("no-check-during-save", "v1\n");
+        let mut ed = EditorPane::opened(&path);
+        ed.text.insert_str("mine ");
+        ed.want_save();
+        let Some(job) = ed.take_save() else {
+            panic!("a save goes out");
+        };
+        // The save's own write raises a watch event before its answer.
+        ed.want_check();
+        assert!(ed.take_check().is_none());
+        ed.finish(crate::lane::file::serve(job));
+        let Some(check) = ed.take_check() else {
+            panic!("the check goes out once the save answers");
+        };
+        ed.finish(crate::lane::file::serve(check));
+        assert_eq!(ed.conflict, None);
+        assert!(!ed.text.is_modified());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_clean_buffer_reloads_only_if_it_is_still_clean_at_arrival() {
+        let path = tmp_note("clean-at-arrival", "v1\n");
+        let mut ed = EditorPane::opened(&path);
+        std::fs::write(&path, "v2, longer\n").unwrap();
+        ed.want_check();
+        let Some(check) = ed.take_check() else {
+            panic!("the check goes out");
+        };
+        // The lane reads the file's text for the clean buffer; the user types before
+        // the answer arrives.
+        let answer = crate::lane::file::serve(check);
+        ed.text.insert_str("typed ");
+        ed.finish(answer);
+        assert_eq!(ed.conflict, Some(DiskConflict::Changed));
+        assert_eq!(ed.text.text(), "typed v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

@@ -29,6 +29,7 @@ mod ai;
 pub mod app;
 mod cli;
 mod config;
+mod confirm;
 #[cfg(any(test, feature = "dev"))]
 mod dev;
 mod field;
@@ -47,6 +48,7 @@ mod paint;
 mod palette;
 mod pane;
 mod platform;
+mod quit;
 mod regex;
 mod render;
 mod rope;

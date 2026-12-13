@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use crate::ai::{self, DiffKind, Preview};
 use crate::config::{Vault, VaultKind};
+use crate::confirm::Confirm;
 use crate::find::{self, FindState};
 use crate::layout::{
     CellLine, Gutter, Layout, TABLE_BORDER, TABLE_CELL_PAD_Y, TableRow, aligned_x, cell_line_top,
@@ -24,29 +25,31 @@ use crate::theme::{
     AI_PANEL_BORDER, AI_PANEL_BORDER_W, AI_PANEL_PAD, AI_PANEL_RADIUS, AI_PANEL_TOP,
     AI_PANEL_WIDTH, AI_TEXT, BACKGROUND, CARET_COLOR, CARET_WIDTH, CODE_BG, CODE_COLOR,
     CODE_COMMENT_COLOR, CODE_KEYWORD_COLOR, CODE_MARKER_COLOR, CODE_NUMBER_COLOR, CODE_PAD_X,
-    CODE_PAD_Y, CODE_RADIUS, CODE_STRING_COLOR, CONFLICT_BANNER_BG, CONFLICT_BANNER_TEXT,
-    CONFLICT_BUTTON_BG, CONFLICT_BUTTON_HOVER_BG, DECOR_TEXT_GAP, DIFF_DELETE_ACCENT, DIFF_DIVIDER,
-    DIFF_DIVIDER_W, DIFF_GUTTER_BORDER, DIFF_GUTTER_PAD, DIFF_GUTTER_TEXT, DIFF_HATCH,
-    DIFF_HATCH_PERIOD, DIFF_HATCH_STROKE, DIFF_INSERT_ACCENT, DIFF_LINE_DELETE_BG,
-    DIFF_LINE_INSERT_BG, DIFF_LINE_PAD, FIND_BG, FIND_ERROR_COLOR, FIND_MATCH_COLOR,
-    FIND_TICK_COLOR, FOREGROUND, HEADING_COLORS, IMAGE_BORDER_COLOR, IMAGE_BORDER_THICKNESS,
-    IMAGE_BUTTON_BG, IMAGE_BUTTON_RADIUS, IMAGE_VIEW_BG, IMAGE_VIEW_PAD, LINK_COLOR, MARGIN,
-    MARKER_COLOR, MENU_BG, MENU_BORDER, MENU_BORDER_W, MENU_HOVER_BG, MENU_ITEM_PAD_X,
-    MENU_ITEM_RADIUS, MENU_RADIUS, MENU_TEXT, PALETTE_BG, PALETTE_BORDER, PALETTE_BORDER_W,
-    PALETTE_HINT, PALETTE_MATCH, PALETTE_RADIUS, PALETTE_ROW_PAD_X, PALETTE_ROW_RADIUS,
-    PALETTE_SELECTED_BG, PALETTE_TEXT, PANEL_SELECTION_COLOR, QUOTE_BAR_COLOR, QUOTE_BAR_WIDTH,
-    RAIL_ACTIVE_COLOR, RAIL_ACTIVE_SPAN, RAIL_ACTIVE_W, RAIL_BG, RAIL_GAP, RAIL_HOVER_INK,
-    RAIL_HOVER_LIFT, RAIL_INK_DARK, RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_TEMP_RING,
-    RULE_COLOR, RULE_THICKNESS, SCROLL_INK, SCROLL_INSET, SCROLL_MIN_THUMB, SCROLL_NEAR,
-    SCROLL_THIN, SCROLL_THUMB_COVER, SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER, SCROLL_WIDE,
-    SELECTION_COLOR, SELECTION_RADIUS, SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT,
-    TAB_BUTTON_HOVER_BG, TAB_BUTTON_RADIUS, TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_DIRTY_COLOR,
-    TAB_HOVER_BG, TAB_INACTIVE_TEXT, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W,
-    TAB_VPAD, TABLE_BORDER_COLOR, TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG,
-    TREE_DRAG_LABEL_OFFSET, TREE_FIELD_BORDER, TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER,
-    TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_GAP,
-    TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT, TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD,
-    TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS, TREE_TEXT_COLOR, VAULT_PAD_X,
+    CODE_PAD_Y, CODE_RADIUS, CODE_STRING_COLOR, CONFIRM_BUTTON_BG, CONFIRM_BUTTON_HOVER_BG,
+    CONFIRM_GAP, CONFIRM_HINT, CONFIRM_LINE_VPAD, CONFIRM_MARGIN, CONFIRM_MIN_WIDTH, CONFIRM_PAD,
+    CONFIRM_SHADE, CONFIRM_TEXT, CONFLICT_BANNER_BG, CONFLICT_BANNER_TEXT, CONFLICT_BUTTON_BG,
+    CONFLICT_BUTTON_HOVER_BG, DECOR_TEXT_GAP, DIFF_DELETE_ACCENT, DIFF_DIVIDER, DIFF_DIVIDER_W,
+    DIFF_GUTTER_BORDER, DIFF_GUTTER_PAD, DIFF_GUTTER_TEXT, DIFF_HATCH, DIFF_HATCH_PERIOD,
+    DIFF_HATCH_STROKE, DIFF_INSERT_ACCENT, DIFF_LINE_DELETE_BG, DIFF_LINE_INSERT_BG, DIFF_LINE_PAD,
+    FIND_BG, FIND_ERROR_COLOR, FIND_MATCH_COLOR, FIND_TICK_COLOR, FOREGROUND, HEADING_COLORS,
+    IMAGE_BORDER_COLOR, IMAGE_BORDER_THICKNESS, IMAGE_BUTTON_BG, IMAGE_BUTTON_RADIUS,
+    IMAGE_VIEW_BG, IMAGE_VIEW_PAD, LINK_COLOR, MARGIN, MARKER_COLOR, MENU_BG, MENU_BORDER,
+    MENU_BORDER_W, MENU_HOVER_BG, MENU_ITEM_PAD_X, MENU_ITEM_RADIUS, MENU_RADIUS, MENU_TEXT,
+    PALETTE_BG, PALETTE_BORDER, PALETTE_BORDER_W, PALETTE_HINT, PALETTE_MATCH, PALETTE_RADIUS,
+    PALETTE_ROW_PAD_X, PALETTE_ROW_RADIUS, PALETTE_SELECTED_BG, PALETTE_TEXT,
+    PANEL_SELECTION_COLOR, QUOTE_BAR_COLOR, QUOTE_BAR_WIDTH, RAIL_ACTIVE_COLOR, RAIL_ACTIVE_SPAN,
+    RAIL_ACTIVE_W, RAIL_BG, RAIL_GAP, RAIL_HOVER_INK, RAIL_HOVER_LIFT, RAIL_INK_DARK,
+    RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_TEMP_RING, RULE_COLOR, RULE_THICKNESS, SCROLL_INK,
+    SCROLL_INSET, SCROLL_MIN_THUMB, SCROLL_NEAR, SCROLL_THIN, SCROLL_THUMB_COVER,
+    SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER, SCROLL_WIDE, SELECTION_COLOR, SELECTION_RADIUS,
+    SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT, TAB_BUTTON_HOVER_BG, TAB_BUTTON_RADIUS,
+    TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_DIRTY_COLOR, TAB_HOVER_BG, TAB_INACTIVE_TEXT, TAB_MAX_W,
+    TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W, TAB_VPAD, TABLE_BORDER_COLOR, TABLE_HEADER_BG,
+    TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET, TREE_FIELD_BORDER,
+    TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X,
+    TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_GAP, TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT,
+    TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS,
+    TREE_TEXT_COLOR, VAULT_PAD_X,
 };
 
 /// The per-frame inputs [`build_display_list`] needs beyond the layout itself:
@@ -4198,23 +4201,16 @@ pub(crate) fn conflict_banner_layout(
     };
 
     let (_, primary_label, secondary_label) = banner_labels(kind);
-    let button_w = |label: &str| shape::text_advance(face, label).ceil() as i32 + 2 * pad;
     let btn_h = row_h + pad;
-    let btn_y = bar.y + (h - btn_h) / 2;
-    let sec_w = button_w(secondary_label);
-    let pri_w = button_w(primary_label);
-    let secondary = Rect {
-        x: bar.x + bar.w - pad - sec_w,
-        y: btn_y,
-        w: sec_w,
-        h: btn_h,
-    };
-    let primary = Rect {
-        x: secondary.x - pad - pri_w,
-        y: btn_y,
-        w: pri_w,
-        h: btn_h,
-    };
+    let mut rects = [NO_RECT; 2];
+    button_row(
+        face,
+        &[primary_label, secondary_label],
+        (bar.x + bar.w - pad, bar.y + (h - btn_h) / 2),
+        (btn_h, pad),
+        &mut rects,
+    );
+    let [primary, secondary] = rects;
     BannerLayout {
         bar,
         primary,
@@ -4262,38 +4258,348 @@ pub(crate) fn push_conflict_banner(
         m,
     ));
 
-    let mut button = |rect: Rect, label: &str, hot: bool| {
-        list.push(DrawCmd::Fill {
-            rect,
-            color: if hot {
-                CONFLICT_BUTTON_HOVER_BG
-            } else {
-                CONFLICT_BUTTON_BG
-            },
-        });
-        let label_w = shape::text_advance(face, label).ceil() as i32;
-        let lx = rect.x + (rect.w - label_w) / 2;
-        let lb = rect.y + (rect.h - (m.ascent + m.descent)) / 2 + m.ascent;
-        list.push(text_cmd(
-            key,
-            lx,
-            lb,
-            lx + label_w,
-            FOREGROUND,
-            label.to_string(),
-            m,
+    for (rect, label, which) in [
+        (layout.primary, primary_label, BannerButton::Primary),
+        (layout.secondary, secondary_label, BannerButton::Secondary),
+    ] {
+        let fill = if hover == Some(which) {
+            CONFLICT_BUTTON_HOVER_BG
+        } else {
+            CONFLICT_BUTTON_BG
+        };
+        push_button(list, (face, key, m), rect, label, fill);
+    }
+}
+
+const NO_RECT: Rect = Rect {
+    x: 0,
+    y: 0,
+    w: 0,
+    h: 0,
+};
+
+/// Lay out a row of buttons, one per label in out, each as wide as its label with
+/// pad on either side and h tall. The row is right-aligned: its last button ends at
+/// x of end, at y of end, and pad separates neighbors.
+fn button_row(
+    face: &Face,
+    labels: &[&str],
+    end: (i32, i32),
+    (h, pad): (i32, i32),
+    out: &mut [Rect],
+) {
+    let (mut right, y) = end;
+    for (rect, label) in out.iter_mut().zip(labels).rev() {
+        let w = shape::text_advance(face, label).ceil() as i32 + 2 * pad;
+        *rect = Rect {
+            x: right - w,
+            y,
+            w,
+            h,
+        };
+        right = rect.x - pad;
+    }
+}
+
+/// Draw one button: its fill, and its label centered on it.
+fn push_button(
+    list: &mut DisplayList,
+    (face, key, m): (&Face, FaceKey, Metrics),
+    rect: Rect,
+    label: &str,
+    fill: u32,
+) {
+    list.push(DrawCmd::Fill { rect, color: fill });
+    let label_w = shape::text_advance(face, label).ceil() as i32;
+    let lx = rect.x + (rect.w - label_w) / 2;
+    let lb = rect.y + (rect.h - (m.ascent + m.descent)) / 2 + m.ascent;
+    list.push(text_cmd(
+        key,
+        lx,
+        lb,
+        lx + label_w,
+        FOREGROUND,
+        label.to_string(),
+        m,
+    ));
+}
+
+/// Where the confirm panel sits and what it holds this frame: the panel, its
+/// lines' top, how many of the listed documents fit, and one button per choice.
+pub(crate) struct ConfirmLayout {
+    pub panel: Rect,
+    /// The top of the heading's line.
+    top: i32,
+    pad: i32,
+    line_h: i32,
+    /// How many of the listed documents the panel shows. The rest join the count
+    /// on the last line, when there is room for one.
+    lines: usize,
+    count: bool,
+    buttons: [Rect; MAX_CHOICES],
+    choices: usize,
+}
+
+/// The most choices a confirm offers.
+const MAX_CHOICES: usize = 3;
+
+impl ConfirmLayout {
+    /// The index of the choice whose button holds window point (x, y).
+    pub(crate) fn button_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.buttons
+            .iter()
+            .take(self.choices)
+            .position(|&b| rect_contains(b, x, y))
+    }
+}
+
+/// Lay out the confirm panel, centered over a window of size window. It is as wide
+/// as its widest line or its buttons need, within the window, and lists as many of
+/// the documents as the window's height allows.
+pub(crate) fn confirm_layout(ctx: &BarCtx, confirm: &Confirm, window: (i32, i32)) -> ConfirmLayout {
+    let scale = ctx.scale;
+    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
+    let bold = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
+    let m = ctx.fonts.metrics(ctx.body_size);
+    let pad = scale.px(CONFIRM_PAD);
+    let gap = scale.px(CONFIRM_GAP);
+    let line_h = m.ascent + m.descent + scale.px(CONFIRM_LINE_VPAD);
+    let btn_pad = (ctx.body_size as i32 / 2).max(4);
+    let btn_h = m.ascent + m.descent + btn_pad;
+    let margin = scale.px(CONFIRM_MARGIN);
+
+    let choices = confirm.choices();
+    let buttons_w: i32 = choices
+        .iter()
+        .map(|&c| shape::text_advance(face, confirm.label(c)).ceil() as i32 + 3 * btn_pad)
+        .sum();
+    let heading_w = shape::text_advance(bold, &confirm.heading()).ceil() as i32;
+    let lines_w = confirm
+        .items()
+        .iter()
+        .map(|item| shape::text_advance(face, &confirm.line(item)).ceil() as i32)
+        .max()
+        .unwrap_or(0);
+    let w = (heading_w.max(lines_w).max(buttons_w) + 2 * pad)
+        .max(scale.px(CONFIRM_MIN_WIDTH))
+        .min((window.0 - 2 * margin).max(0));
+
+    // The heading, the gap below it, the buttons and the padding are fixed; the
+    // list takes what height is left, one line held back for the count.
+    let fixed = 2 * pad + line_h + 2 * gap + btn_h;
+    let room = ((window.1 - 2 * margin - fixed) / line_h.max(1)).max(0) as usize;
+    let listed = confirm.items().len();
+    let counted = listed + confirm.more();
+    let lines = if counted <= room {
+        listed
+    } else {
+        room.saturating_sub(1).min(listed)
+    };
+    let count = counted > lines && room > 0;
+    let h = fixed + (lines + usize::from(count)) as i32 * line_h;
+    let panel = Rect {
+        x: (window.0 - w) / 2,
+        y: ((window.1 - h) / 2).max(0),
+        w,
+        h,
+    };
+    let mut buttons = [NO_RECT; MAX_CHOICES];
+    let labels: [&str; MAX_CHOICES] =
+        [0, 1, 2].map(|i| choices.get(i).map_or("", |&c| confirm.label(c)));
+    let n = choices.len().min(MAX_CHOICES);
+    button_row(
+        face,
+        labels.get(..n).unwrap_or(&[]),
+        (panel.x + panel.w - pad, panel.y + panel.h - pad - btn_h),
+        (btn_h, btn_pad),
+        &mut buttons,
+    );
+    ConfirmLayout {
+        panel,
+        top: panel.y + pad,
+        pad,
+        line_h,
+        lines,
+        count,
+        buttons,
+        choices: n,
+    }
+}
+
+/// A shade over the whole window and the palette's panel at panel, for what the
+/// window asks or says over everything else.
+fn push_shaded_panel(list: &mut DisplayList, scale: Scale, panel: Rect, window: (i32, i32)) {
+    list.push(DrawCmd::Fill {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: window.0,
+            h: window.1,
+        },
+        color: CONFIRM_SHADE,
+    });
+    let radius = scale.px(PALETTE_RADIUS);
+    let border = scale.px(PALETTE_BORDER_W).max(1);
+    list.push(DrawCmd::RoundRect {
+        rect: panel,
+        color: PALETTE_BORDER,
+        radius,
+        corners: display::RoundedCorners::ALL,
+    });
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: panel.x + border,
+            y: panel.y + border,
+            w: panel.w - 2 * border,
+            h: panel.h - 2 * border,
+        },
+        color: PALETTE_BG,
+        radius: (radius - border).max(0),
+        corners: display::RoundedCorners::ALL,
+    });
+}
+
+/// Draw what the window says while it waits to quit: the confirm's shaded panel,
+/// centered, with heading in bold and detail below it when there is one. A line too
+/// wide for the window is cut at the panel's padding.
+pub(crate) fn push_quit_notice(
+    list: &mut DisplayList,
+    ctx: &BarCtx,
+    heading: &str,
+    detail: Option<&str>,
+    window: (i32, i32),
+) {
+    let scale = ctx.scale;
+    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
+    let bold_face = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
+    let m = ctx.fonts.metrics(ctx.body_size);
+    let pad = scale.px(CONFIRM_PAD);
+    let line_h = m.ascent + m.descent + scale.px(CONFIRM_LINE_VPAD);
+    let margin = scale.px(CONFIRM_MARGIN);
+    let heading_w = shape::text_advance(bold_face, heading).ceil() as i32;
+    let detail_w = detail.map_or(0, |d| shape::text_advance(face, d).ceil() as i32);
+    let w = (heading_w.max(detail_w) + 2 * pad)
+        .max(scale.px(CONFIRM_MIN_WIDTH))
+        .min((window.0 - 2 * margin).max(0));
+    let lines = 1 + i32::from(detail.is_some());
+    let h = 2 * pad + lines * line_h;
+    let panel = Rect {
+        x: (window.0 - w) / 2,
+        y: ((window.1 - h) / 2).max(0),
+        w,
+        h,
+    };
+    push_shaded_panel(list, scale, panel, window);
+    let (left, right) = (panel.x + pad, panel.x + panel.w - pad);
+    let rows = [
+        (heading, bold_face, FontStyle::Bold),
+        (detail.unwrap_or(""), face, FontStyle::Regular),
+    ];
+    for (row, (text, face, style)) in rows.into_iter().take(lines as usize).enumerate() {
+        let top = panel.y + pad + row as i32 * line_h;
+        let baseline = top + (line_h - (m.ascent + m.descent)) / 2 + m.ascent;
+        let end = left + shape::text_advance(face, text).ceil() as i32;
+        let key = FaceKey::Prose {
+            size: ctx.body_size,
+            style,
+        };
+        list.push(clip_text_x(
+            text_cmd(key, left, baseline, end, CONFIRM_TEXT, text.to_string(), m),
+            left,
+            right,
+        ));
+    }
+}
+
+/// Draw what a tab whose text has not arrived shows in its body: Loading, or why the
+/// read failed, on the first line of the column whose left edge is left.
+pub(crate) fn push_pane_status(
+    list: &mut DisplayList,
+    fonts: &Fonts,
+    (rect, left): (Rect, i32),
+    scale: Scale,
+    body_size: u32,
+    (text, color): (&str, u32),
+) {
+    let m = fonts.metrics(body_size);
+    let face = fonts.face(body_size, FontStyle::Regular);
+    let right = rect.x + rect.w - scale.px(MARGIN);
+    let end = left + shape::text_advance(face, text).ceil() as i32;
+    let key = FaceKey::Prose {
+        size: body_size,
+        style: FontStyle::Regular,
+    };
+    let baseline = rect.y + scale.px(MARGIN) + m.ascent;
+    list.push(clip_text_x(
+        text_cmd(key, left, baseline, end, color, text.to_string(), m),
+        left,
+        right.max(left),
+    ));
+}
+
+/// Draw the confirm: a shade over the whole window, then the panel with its heading,
+/// the documents at risk, and its buttons, the focused one filled the way a
+/// selected row is.
+pub(crate) fn push_confirm(
+    list: &mut DisplayList,
+    ctx: &BarCtx,
+    confirm: &Confirm,
+    layout: &ConfirmLayout,
+    window: (i32, i32),
+) {
+    let scale = ctx.scale;
+    let panel = layout.panel;
+    push_shaded_panel(list, scale, panel, window);
+
+    let m = ctx.fonts.metrics(ctx.body_size);
+    let regular = FaceKey::Prose {
+        size: ctx.body_size,
+        style: FontStyle::Regular,
+    };
+    let bold = FaceKey::Prose {
+        size: ctx.body_size,
+        style: FontStyle::Bold,
+    };
+    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
+    let bold_face = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
+    let (left, right) = (panel.x + layout.pad, panel.x + panel.w - layout.pad);
+    // One line of text whose row starts at top, clipped to the panel's padding.
+    let mut line = |top: i32, (face, key): (&Face, FaceKey), color: u32, text: String| {
+        let baseline = top + (layout.line_h - (m.ascent + m.descent)) / 2 + m.ascent;
+        let end = left + shape::text_advance(face, &text).ceil() as i32;
+        list.push(clip_text_x(
+            text_cmd(key, left, baseline, end, color, text, m),
+            left,
+            right,
         ));
     };
-    button(
-        layout.primary,
-        primary_label,
-        hover == Some(BannerButton::Primary),
+    line(
+        layout.top,
+        (bold_face, bold),
+        CONFIRM_TEXT,
+        confirm.heading(),
     );
-    button(
-        layout.secondary,
-        secondary_label,
-        hover == Some(BannerButton::Secondary),
-    );
+    let mut top = layout.top + layout.line_h + scale.px(CONFIRM_GAP);
+    for item in confirm.items().iter().take(layout.lines) {
+        line(top, (face, regular), CONFIRM_TEXT, confirm.line(item));
+        top += layout.line_h;
+    }
+    if layout.count {
+        let left_out = confirm.items().len().saturating_sub(layout.lines) + confirm.more();
+        let text = format!("and {left_out} more");
+        line(top, (face, regular), CONFIRM_HINT, text);
+    }
+
+    for (i, (&choice, &rect)) in confirm.choices().iter().zip(&layout.buttons).enumerate() {
+        let fill = if i == confirm.focused() {
+            PANEL_SELECTION_COLOR
+        } else if confirm.hover() == Some(i) {
+            CONFIRM_BUTTON_HOVER_BG
+        } else {
+            CONFIRM_BUTTON_BG
+        };
+        push_button(list, (face, regular, m), rect, confirm.label(choice), fill);
+    }
 }
 
 #[cfg(test)]
@@ -6845,6 +7151,60 @@ mod tests {
             !banner.contains(px, (banner.bar.y + banner.bar.h + 5) as f32),
             "a point below the strip is not on the banner"
         );
+    }
+
+    #[test]
+    fn the_confirm_panel_fits_a_short_window_and_counts_the_rest() {
+        use crate::confirm::{Confirm, Item, Subject};
+        use crate::pane::{AtRisk, DocId};
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        let items = (0..40).map(|n| Item {
+            doc: DocId::from_raw(n),
+            name: format!("note {n}"),
+            risk: AtRisk::Scratch,
+        });
+        let confirm = Confirm::new(Subject::Quit, items).unwrap();
+        let window = (800, 300);
+        let layout = confirm_layout(&ctx, &confirm, window);
+        assert!(layout.panel.y >= 0 && layout.panel.y + layout.panel.h <= window.1);
+        assert!(
+            layout.lines < confirm.items().len(),
+            "a short window lists fewer"
+        );
+        let mut list = DisplayList::new();
+        push_confirm(&mut list, &ctx, &confirm, &layout, window);
+        let count = format!("and {} more", 40 - layout.lines);
+        assert!(
+            list.iter()
+                .any(|c| matches!(c, DrawCmd::Text { text, .. } if *text == count)),
+            "the last line counts every document not shown"
+        );
+        // Each button is hit where it is drawn, in the order of the choices, and the
+        // focused one, Cancel, takes the selection fill.
+        let mid = |r: Rect| ((r.x + r.w / 2) as f32, (r.y + r.h / 2) as f32);
+        for (i, &rect) in layout
+            .buttons
+            .iter()
+            .take(confirm.choices().len())
+            .enumerate()
+        {
+            let (x, y) = mid(rect);
+            assert_eq!(layout.button_at(x, y), Some(i));
+        }
+        let cancel = layout.buttons[confirm.focused()];
+        assert!(
+            list.iter()
+                .any(|c| matches!(c, DrawCmd::Fill { rect, color }
+            if *rect == cancel && *color == PANEL_SELECTION_COLOR))
+        );
+        let (x, y) = (layout.panel.x as f32 + 2.0, layout.panel.y as f32 + 2.0);
+        assert_eq!(layout.button_at(x, y), None);
+        // A window with no room for a line keeps the heading and the buttons inside.
+        let window = (800, 120);
+        let layout = confirm_layout(&ctx, &confirm, window);
+        assert_eq!((layout.lines, layout.count), (0, false));
+        assert!(layout.panel.y >= 0 && layout.panel.y + layout.panel.h <= window.1);
     }
 
     #[test]

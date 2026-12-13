@@ -14,6 +14,7 @@
     reason = "the lanes are where storage calls and blocking waits run"
 )]
 
+pub(crate) mod file;
 pub(crate) mod state;
 pub(crate) mod vault;
 
@@ -391,12 +392,14 @@ pub(crate) struct Lanes {
     wake: Wake,
     state: Lane<state::Core>,
     vault: vault::VaultLane,
+    file: Lane<file::Core>,
 }
 
 /// One answer taken by Lanes::next_answer, by the lane it came from.
 pub(crate) enum Answer {
     State(state::Answer),
     Vault(vault::Event),
+    File(file::Answer),
 }
 
 /// The answers taken in one pass of the frame loop, against the per-pass bounds.
@@ -404,6 +407,7 @@ pub(crate) enum Answer {
 pub(crate) struct Pass {
     state: usize,
     vault: usize,
+    file: usize,
     resignaled: bool,
 }
 
@@ -416,7 +420,13 @@ impl Lanes {
             state::Core::new(config_dir.clone())
         })?;
         let vault = vault::VaultLane::start(&wake)?;
-        Ok(Self { wake, state, vault })
+        let file = Lane::start("file", file::QUEUE, file::ANSWERS, &wake, || file::Core)?;
+        Ok(Self {
+            wake,
+            state,
+            vault,
+            file,
+        })
     }
 
     pub fn wake(&self) -> &Wake {
@@ -438,6 +448,23 @@ impl Lanes {
         self.state.send(state::TAG, request)
     }
 
+    /// Queue request on the file lane, made under vault generation tag. A full
+    /// queue hands it back unanswered.
+    pub fn send_file(
+        &self,
+        tag: u64,
+        request: file::Request,
+    ) -> std::result::Result<(), file::Request> {
+        self.file.send(tag, request)
+    }
+
+    /// Move the file lane to a new thread when a call made under a vault generation
+    /// older than current has held it past the limit. The old thread finishes what
+    /// it was given. Returns whether the lane moved.
+    pub fn replace_held_file(&mut self, now: Instant, current: u64) -> bool {
+        self.file.held(now, current) && self.file.replace()
+    }
+
     /// The next answer to apply this pass, taking the lanes in a fixed order. None
     /// when every lane is empty or at its bound for the pass; a lane stopped by its
     /// bound signals the wake once, to bring the loop back.
@@ -446,6 +473,17 @@ impl Lanes {
             return None;
         }
         let (wake, resignaled) = (&self.wake, &mut pass.resignaled);
+        // The file lane goes first, so a save's own answer is applied before the
+        // watch event the save caused.
+        if let Some(answer) = bounded(
+            &self.file,
+            ANSWERS_PER_PASS,
+            wake,
+            &mut pass.file,
+            resignaled,
+        ) {
+            return Some(Answer::File(answer));
+        }
         if let Some(answer) = bounded(
             &self.state,
             ANSWERS_PER_PASS,

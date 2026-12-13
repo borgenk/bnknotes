@@ -315,6 +315,29 @@ pub(crate) const PALETTE_ROW_VPAD: i32 = 6;
 pub(crate) const PALETTE_ROW_PAD_X: i32 = 10;
 pub(crate) const PALETTE_ROW_RADIUS: i32 = MENU_ITEM_RADIUS;
 
+/// The confirm asked before unsaved text is let go: the palette's panel over a shade
+/// that dims the window. The shade is black with its top byte set, which the
+/// renderer reads as transparency.
+pub(crate) const CONFIRM_SHADE: u32 = 0x9900_0000;
+pub(crate) const CONFIRM_TEXT: u32 = FOREGROUND;
+/// The count of documents the list leaves out, in the muted chrome tone.
+pub(crate) const CONFIRM_HINT: u32 = TAB_INACTIVE_TEXT;
+pub(crate) const CONFIRM_BUTTON_BG: u32 = 0x0033_3747;
+pub(crate) const CONFIRM_BUTTON_HOVER_BG: u32 = 0x003d_4254;
+/// The padding inside the panel, the gap between the heading, the list and the
+/// buttons, the padding below each line, the panel's least width, and the least
+/// space it keeps from the window's edges.
+pub(crate) const CONFIRM_PAD: i32 = 18;
+pub(crate) const CONFIRM_GAP: i32 = 12;
+pub(crate) const CONFIRM_LINE_VPAD: i32 = 6;
+pub(crate) const CONFIRM_MIN_WIDTH: i32 = 380;
+pub(crate) const CONFIRM_MARGIN: i32 = 24;
+
+/// What a tab whose text has not arrived shows in its body: Loading in the muted
+/// chrome tone, and why a read failed in the error tone.
+pub(crate) const PANE_STATUS_TEXT: u32 = TAB_INACTIVE_TEXT;
+pub(crate) const PANE_STATUS_ERROR: u32 = FIND_ERROR_COLOR;
+
 /// The AI text-action preview: a floating panel, like the palette, holding the diff
 /// between a selection and the tool's revision. It borrows the palette's panel look
 /// and adds the diff's colors: an insertion in green, a deletion struck through in

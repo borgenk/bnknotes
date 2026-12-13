@@ -340,6 +340,10 @@ impl State {
     /// Open a vetted link target. With xdg-activation, the browser launches once
     /// the compositor answers with a token for this click, so its window comes to
     /// the front; without it, or with too many links waiting, it launches now.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the file lane checks and opens a link target"
+    )]
     fn open_link(&mut self, target: String) {
         if let (Some(activation), Some(seat), false) =
             (self.activation, self.seat, self.link_tokens.is_full())
@@ -2160,6 +2164,10 @@ impl State {
     /// A text press in editor `i`'s column: chain the click count and act on it,
     /// after handling image/checkbox/rule/link interactions. Routed from
     /// [`Self::on_left_press`] once the pane is chosen and focused.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the file lane checks a link target"
+    )]
     pub(super) fn editor_press(&mut self, i: usize, rect: Rect, px: f32, py: f32) {
         let shift = self.xkb.shift_active();
         // A click takes focus back from this editor's find bar.

@@ -139,6 +139,7 @@ struct VaultDirs {
 impl Watches {
     /// Watch dir, or take another hold on its watch when the folder is watched
     /// already.
+    #[expect(clippy::disallowed_methods, reason = "moves to the vault lane")]
     fn acquire(&mut self, dir: &Path) -> io::Result<Wd> {
         let wd = self.inotify.add_dir(dir)?;
         let watch = self.by_wd.entry(wd).or_insert(Watch {
@@ -473,6 +474,7 @@ fn file_dir(file: &Path) -> &Path {
 /// followed. The walk keeps to the vault search's depth and folder limits, so a
 /// root holding far more than notes cannot spend the user's inotify watches, and
 /// the list never grows past the folder limit.
+#[expect(clippy::disallowed_methods, reason = "moves to the vault lane")]
 fn vault_folders(root: &Path, budget: Budget) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut queue = VecDeque::from([(root.to_path_buf(), 0)]);

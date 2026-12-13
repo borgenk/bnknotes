@@ -799,6 +799,10 @@ fn tick_scrollbar(bar: &mut Scrollbar, content_height: i32, view_h: i32, now: In
 ///
 /// None when there is no argument and no configured vault: a vault is opened only
 /// when one is asked for, never assumed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a vault's real path is resolved on its own thread"
+)]
 fn resolve_vault(
     arg: Option<&Path>,
     session_root: Option<&Path>,
@@ -1013,6 +1017,7 @@ fn rail_vaults(
 ///
 /// One decode, two crops. `None` when the picture cannot be read or decoded, which
 /// is a file that has moved or been deleted since it was pasted.
+#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
 fn bake_icon(icon: &icon::VaultIcon, side: i32, radius: i32) -> Option<(Image, Image)> {
     let size = u32::try_from(side).ok()?;
     let bytes = std::fs::read(&icon.source).ok()?;
@@ -3067,6 +3072,10 @@ impl State {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the file lane opens a link target"
+    )]
     fn handle(&mut self, msg: Message) -> Result<()> {
         let mut r = Reader::new(msg.body());
 

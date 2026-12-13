@@ -571,6 +571,10 @@ impl Job {
     /// worker-thread and wake plumbing with a plain local program rather than the
     /// provider. `scratch` is the job's reserved stderr file; `answer_path`, when set,
     /// is the file the answer is read from instead of stdout.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the AI job's thread spawns its child"
+    )]
     fn spawn_command(
         mut cmd: Command,
         program: &str,
@@ -649,6 +653,10 @@ impl Job {
 
     /// If the worker has posted its result, reap the child and return the outcome;
     /// `None` while it is still running. Called after the wake pipe reports readable.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the AI job's thread reaps its child"
+    )]
     pub fn take_outcome(&mut self) -> Option<Outcome> {
         match self.stdout_rx.try_recv() {
             Ok(stdout) => Some(self.finish(stdout)),
@@ -666,6 +674,10 @@ impl Job {
     /// Reap the exited child and turn its stdout, exit status, and stderr into an
     /// outcome. The child has closed stdout by the time the worker sends, so the wait
     /// returns at once.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the AI job's thread reaps its child and reads its files"
+    )]
     fn finish(&mut self, stdout: Result<String>) -> Outcome {
         let status = self.child.wait();
         let stderr = self
@@ -706,6 +718,10 @@ impl Job {
     /// a job that already cleaned up cannot delete a file a newer job reserved under
     /// the freed name. The answer file goes first: the stderr file is the reservation,
     /// so the name frees only once nothing of this job's is left under it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the AI job's thread removes its scratch files"
+    )]
     fn remove_scratch(&mut self) {
         for path in [self.answer_path.take(), self.stderr_path.take()]
             .into_iter()
@@ -720,6 +736,10 @@ impl Drop for Job {
     /// A job dropped before it finished (a canceled preview, or shutdown) kills its
     /// child and cleans up. Idempotent: a job already reaped by [`Self::finish`] just
     /// no-ops here.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the AI job's thread reaps its child"
+    )]
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -750,6 +770,10 @@ impl Scratch {
         Self::reserve_in(&dir)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the AI job's thread reserves its scratch files"
+    )]
     fn reserve_in(dir: &Path) -> Result<Self> {
         let pid = std::process::id();
         for n in 0..Self::SLOTS {

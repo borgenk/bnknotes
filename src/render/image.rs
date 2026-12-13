@@ -205,6 +205,10 @@ pub fn extension(bytes: &[u8]) -> Option<&'static str> {
 /// Following the vault rather than naming one folder is what keeps pasted images
 /// in the folder the vault already uses for them. The read side searches all of
 /// them regardless, so a vault with two only decides which the next paste joins.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the file lane probes the attachment folders"
+)]
 pub fn attachment_dir(vault: &Path) -> PathBuf {
     ATTACHMENT_DIRS
         .iter()
@@ -479,6 +483,7 @@ impl ImageStore {
         self.store(raw_path.to_string(), decoded);
     }
 
+    #[expect(clippy::disallowed_methods, reason = "moves to the image lane")]
     fn load(&self, raw_path: &str) -> Option<Image> {
         self.candidates(raw_path).into_iter().find_map(|cand| {
             let bytes = std::fs::read(&cand).ok()?;
@@ -532,6 +537,7 @@ impl ImageStore {
     /// for putting the image on the clipboard. These are the file as-is (lossless),
     /// not a re-encode of the decoded pixels, so no encoder is needed. `None` if the
     /// file can no longer be read or is not a recognized image.
+    #[expect(clippy::disallowed_methods, reason = "moves to the image lane")]
     pub fn read_source(&self, raw_path: &str) -> Option<(Vec<u8>, &'static str)> {
         self.candidates(raw_path).into_iter().find_map(|cand| {
             let bytes = std::fs::read(&cand).ok()?;
@@ -547,6 +553,7 @@ impl ImageStore {
     /// [`Self::read_source`] reads, for putting the path on the clipboard. Only the
     /// head of each candidate is read, enough to tell a picture from another file of
     /// the same name. `None` if no candidate is a PNG or JPEG.
+    #[expect(clippy::disallowed_methods, reason = "moves to the image lane")]
     pub fn source_path(&self, raw_path: &str) -> Option<PathBuf> {
         self.candidates(raw_path).into_iter().find_map(|cand| {
             let mut head = Vec::with_capacity(Format::SNIFF_LEN);

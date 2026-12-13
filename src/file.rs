@@ -84,6 +84,7 @@ impl DiskSnapshot {
     /// The file's current on-disk state, or `None` when it does not exist: a
     /// buffer whose file has not been saved yet, or one deleted under us. A
     /// `None` to `Some` transition (or the reverse) is itself a change.
+    #[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
     pub fn of(path: &Path) -> Option<Self> {
         let m = std::fs::metadata(path).ok()?;
         Some(Self {
@@ -194,6 +195,7 @@ pub fn normalize_newlines(s: &str) -> String {
 /// partially-written file, and the directory flush is what keeps a crash just after
 /// the save from reverting the file to its previous contents. The temp file is
 /// removed on any failure.
+#[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
 pub fn save_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let file_name = path
         .file_name()
@@ -229,6 +231,7 @@ pub struct FileLock {
 
 impl FileLock {
     /// Take the lock at `path`, creating the lock file if it is not there.
+    #[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
     pub fn acquire(path: &Path) -> Option<Self> {
         let file = File::create(path).ok()?;
         file.lock().ok()?;
@@ -236,6 +239,7 @@ impl FileLock {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
 fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = File::create(tmp)?;
     file.write_all(bytes)?;
@@ -258,6 +262,7 @@ fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
 /// cannot leave the previous version in place. Best effort: the bytes are already on
 /// disk and the rename has happened, so a directory that cannot be opened or synced
 /// (a filesystem that does not support it) is not a failed save.
+#[expect(clippy::disallowed_methods, reason = "moves behind the lanes")]
 fn sync_parent_dir(path: &Path) {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return;

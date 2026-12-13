@@ -600,6 +600,7 @@ impl CaretAnim {
 /// Read `path` into buffer text and its on-disk [`FileFormat`]. A path that does
 /// not exist yet is not an error: it opens an empty buffer that a later save
 /// creates, so `bnknotes new-note.md` works.
+#[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
 fn load(path: &Path) -> Result<(String, FileFormat)> {
     // Reject an oversized file up front (by its stat size) rather than reading it
     // all into memory. A missing file is not an error here, so a stat failure
@@ -1394,6 +1395,10 @@ impl EditorPane {
     /// writes the new contents under the old name looks like a move. The tab stays
     /// with the name when the move changed the file's extension or the old name is
     /// taken again, and the re-check against disk reads the new contents there.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the file lane checks a moved file's identity"
+    )]
     pub(crate) fn follow_moves(&mut self, moves: &[Moved]) -> bool {
         let (Some(path), Some(disk)) = (self.path.as_deref(), self.disk) else {
             return false;

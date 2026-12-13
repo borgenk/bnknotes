@@ -6,6 +6,11 @@
 //! and the Unicode table generator (`gen_tables`). Only the dev feature and tests
 //! compile it.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "dev tooling runs off the editor's frame thread"
+)]
+
 pub(crate) mod alloc;
 pub(crate) mod corpus;
 pub(crate) mod gen_tables;

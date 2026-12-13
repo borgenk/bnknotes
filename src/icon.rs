@@ -47,6 +47,7 @@ fn icons_dir() -> Option<PathBuf> {
 /// here as everywhere. One file per vault: the name is the vault's own plus a hash
 /// of its path, so two vaults called `notes` do not fight over it, and the extension
 /// follows what the bytes actually are.
+#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
 pub fn paste(vault: &Path, bytes: &[u8]) -> Result<VaultIcon> {
     let image = Image::decode(bytes, Limits::default())?;
     let ext = image::extension(bytes).ok_or_else(|| Error::msg("not a picture this reads"))?;
@@ -61,6 +62,7 @@ pub fn paste(vault: &Path, bytes: &[u8]) -> Result<VaultIcon> {
 /// Delete the file behind `icon`, for an icon being cleared or replaced. Best
 /// effort: a file already gone is the state wanted, and one that will not delete
 /// costs a stray picture in a folder, not a chip.
+#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
 pub fn discard(icon: &VaultIcon) {
     let _ = std::fs::remove_file(&icon.source);
 }

@@ -3,6 +3,10 @@
 //! Every module but app is private, so the compiler reports code nothing reaches as
 //! dead.
 
+// Tests use the filesystem freely. The shipping build's clippy run is the one that
+// keeps filesystem calls and process waits off the frame thread.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 /// Assert a C struct mirror's layout against numbers measured from the C headers
 /// with sizeof and offsetof: its size, unless it mirrors only the leading fields of
 /// a struct the C library allocates, and every field's offset.

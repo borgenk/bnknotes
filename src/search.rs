@@ -126,6 +126,7 @@ impl OpenNotes<'_> {
 /// useful "all matches" for one letter. `narrow` restricts the scan when the caller
 /// knows a shorter query's hits (see [`Narrow`]); it is the caller's job to only
 /// narrow on a query that grew, which [`Results::can_narrow`] answers.
+#[expect(clippy::disallowed_methods, reason = "moves to the search lane")]
 pub fn search(root: &Path, query: &str, open: &OpenNotes, narrow: Narrow) -> Results {
     let mut out = Results {
         query: query.to_string(),
@@ -196,6 +197,10 @@ struct Walk {
 /// once at the end, so a vault's hits come back in the same order whatever the
 /// filesystem hands back. A folder that cannot be read is skipped, and the walk goes
 /// on. Symbolic links are not followed, so a link cycle cannot loop it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the search lane reads the vault index"
+)]
 fn walk(root: &Path, budget: Budget) -> Walk {
     let mut notes = Vec::new();
     let mut cut = false;

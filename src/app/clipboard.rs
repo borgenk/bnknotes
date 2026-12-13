@@ -95,6 +95,10 @@ impl ClipboardState {
 impl State {
     /// Ask the selection's offer for mime and read what its source sends, to the
     /// end. The read waits on the source, so the request has to have gone first.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the paste pipe joins the frame thread's poll set"
+    )]
     fn receive_offer(&mut self, mime: &str) -> Result<Vec<u8>> {
         let (read_end, write_end) = ffi::pipe()?;
         self.conn.request_with_fd(
@@ -390,6 +394,7 @@ impl State {
     /// attachment, and the folder is whichever attachment folder the vault already
     /// keeps (see [`image::attachment_dir`]), so the file lands beside the vault's
     /// other pasted images.
+    #[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
     fn write_attachment(&mut self, bytes: &[u8]) -> Result<String> {
         let ext = image::extension(bytes)
             .ok_or_else(|| Error::msg("the clipboard's image is not a PNG or a JPEG"))?;
@@ -480,6 +485,10 @@ impl State {
     /// Give transfers of our selection still in flight a bounded time to finish,
     /// since exiting would cut them short and hand the target a truncated
     /// selection.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the quitting state waits for the serve threads on the wake"
+    )]
     pub(super) fn finish_serving(&self) {
         let deadline = std::time::Instant::now() + SERVE_DRAIN;
         while self.clipboard.serving.load(Ordering::Acquire) > 0
@@ -551,6 +560,7 @@ fn timestamp() -> Result<String> {
 /// <stamp>.<ext>`, then the same with a counter. The stamp only counts to the
 /// second, so a counter is what a second paste inside one second needs; past
 /// [`MAX_ATTACHMENT_TRIES`] of them, `None`.
+#[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
 fn free_attachment_name(dir: &Path, stamp: &str, ext: &str) -> Option<(String, PathBuf)> {
     (0..MAX_ATTACHMENT_TRIES)
         .map(|n| match n {

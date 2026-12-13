@@ -252,6 +252,7 @@ fn walk(dir: &Path, depth: usize, view: &View, out: &mut Vec<Row>) {
 /// folder filter. A folder whose own notes sit in a sub-folder still counts, so the
 /// filter never hides the path to a note; the scan stops at the first one found.
 /// Hidden entries are skipped, as they are in the tree itself.
+#[expect(clippy::disallowed_methods, reason = "the tree reads the vault index")]
 fn has_notes(dir: &Path, depth: usize) -> bool {
     if depth >= MAX_SCAN_DEPTH {
         return false;
@@ -281,6 +282,7 @@ fn has_notes(dir: &Path, depth: usize) -> bool {
 /// name drops the .md suffix, while its path keeps it. Hidden entries are skipped.
 /// An unreadable directory (permissions, a race) yields nothing rather than
 /// failing, so one bad folder cannot blank the tree.
+#[expect(clippy::disallowed_methods, reason = "the tree reads the vault index")]
 fn read_dir_sorted(dir: &Path) -> Vec<(PathBuf, String, bool)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -400,6 +402,7 @@ impl EntryEdit {
     /// note keeps the suffix it had. A rename to the name it already has changes
     /// nothing, checked before the name is trimmed, so an entry whose name the
     /// checks would tidy is left alone when its name comes back untouched.
+    #[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
     pub fn apply(&self, name: &str) -> Result<PathBuf, EntryError> {
         match self {
             EntryEdit::NewNote { dir } => {
@@ -452,6 +455,7 @@ pub fn drop_dir(from: &Path, row: Option<&Row>, root: &Path) -> Option<PathBuf> 
 
 /// Move the entry at from into folder dir under the same name, returning where it
 /// went. Nothing there is replaced: a name already taken is EntryError::Exists.
+#[expect(clippy::disallowed_methods, reason = "moves to the file lane")]
 pub fn move_entry(from: &Path, dir: &Path) -> Result<PathBuf, EntryError> {
     let name = from.file_name().ok_or(EntryError::Empty)?;
     let to = dir.join(name);

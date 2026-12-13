@@ -203,6 +203,10 @@ fn same_site(shown: &str, target: &str) -> bool {
 /// through every symlink, refused when it is a launcher, an executable or nothing,
 /// else a URL encoded from that resolved path, so the file checked is the file
 /// opened.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reached only through vet, which only a lane may call"
+)]
 fn judge_file(url: &str) -> core::result::Result<String, Refusal> {
     let path = decoded_file_path(url).ok_or(Refusal::FilePath)?;
     let resolved = std::fs::canonicalize(path).map_err(|_| Refusal::Missing)?;
@@ -406,6 +410,10 @@ pub fn vet(url: &str) -> Result<String> {
 /// app. `xdg-open` launches the handler and exits almost immediately; it is reaped
 /// on a short-lived detached thread so it never lingers as a zombie and the launch
 /// never blocks the event loop.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reached only through launch, which only a lane may call"
+)]
 pub fn launch(target: &str, token: Option<&str>) -> Result<()> {
     let mut child = opener(target, token).spawn()?;
     std::thread::spawn(move || {

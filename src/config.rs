@@ -195,6 +195,10 @@ pub fn config_path() -> Option<PathBuf> {
 /// symlink, a trailing slash) is one entry and not two. A path that does not
 /// resolve, a vault or file that does not exist yet, is returned unchanged: naming
 /// a vault before creating it, and opening a new file, both still work.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a vault's real path is resolved on its own thread"
+)]
 pub fn resolve_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -228,6 +232,7 @@ fn load_from(path: &Path) -> Config {
 /// The config file's text, `None` when there is no file yet. The size is checked
 /// against [`CONFIG_MAX_BYTES`] before the read allocates, so a huge file (a note
 /// saved over the config by accident) is refused rather than read in.
+#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
 fn read_config(path: &Path) -> Result<Option<String>> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.len() > CONFIG_MAX_BYTES => {
@@ -319,6 +324,7 @@ fn vault_paths(text: &str) -> Vec<PathBuf> {
 /// The line is appended to the file as it is on disk, so the user's comments,
 /// ordering, and any field this version does not read survive untouched; a save
 /// that re-encoded the config would quietly eat all three.
+#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
 pub fn add_vault(vault: &Path) -> Result<()> {
     let path =
         config_path().ok_or_else(|| Error::msg("no XDG_CONFIG_HOME or HOME to save into"))?;

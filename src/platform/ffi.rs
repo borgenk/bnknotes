@@ -328,6 +328,10 @@ fn poll_ms(timeout: Duration) -> c_int {
 /// A filesystem or kernel without the no-replace flag answers EINVAL or ENOSYS;
 /// there the rename runs plainly after checking that the new name is free, which
 /// leaves a window between the check and the rename.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the primitive itself, which only a lane may call"
+)]
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     let old = CString::new(from.as_os_str().as_bytes())?;
     let new = CString::new(to.as_os_str().as_bytes())?;
@@ -875,6 +879,10 @@ const DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT: c_ulong =
 /// Open the GPU's DRM render node (`/dev/dri/renderD<minor>`) read-write, for
 /// creating the sync objects that back explicit sync. Render nodes need no DRM
 /// master, so a plain client can open one.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a startup device open for the GPU, outside the rule"
+)]
 pub fn open_drm_render_node(minor: u32) -> Result<OwnedFd> {
     let path = format!("/dev/dri/renderD{minor}");
     let file = std::fs::OpenOptions::new()

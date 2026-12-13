@@ -301,6 +301,7 @@ pub fn load() -> Session {
 /// missing, unreadable, corrupt, or wrong-version file. A plain absence is silent;
 /// anything else logs once. Reads need no lock: an atomic rename means a concurrent
 /// save is seen as either the whole old file or the whole new one, never a tear.
+#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
 fn load_from(path: &Path) -> Session {
     match std::fs::read(path) {
         Ok(bytes) => decode(&bytes).map(Session::sanitized).unwrap_or_else(|e| {
@@ -320,6 +321,7 @@ fn load_from(path: &Path) -> Session {
 
 /// Persist the layout, creating the config directory if needed. Best-effort at the
 /// call site: a failure to persist is reported, never fatal.
+#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
 pub fn save(session: &Session) -> Result<()> {
     let path =
         session_path().ok_or_else(|| Error::msg("no XDG_CONFIG_HOME or HOME to save state"))?;

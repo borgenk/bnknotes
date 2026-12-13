@@ -24,6 +24,7 @@ use crate::icon::ChipPx;
 use crate::index::{Caps, Cut, Index, Progress};
 use crate::lane::file::{FileDesk, Settled};
 use crate::lane::image::ImageDesk;
+use crate::lane::search::SearchDesk;
 use crate::lane::state::{Baked, Request as StateRequest, SessionDesk};
 use crate::lane::{self, Lanes, Pass};
 use crate::menu::{Menu, MenuAction, MenuItem};
@@ -627,6 +628,8 @@ struct State {
     files: FileDesk,
     /// The picture decodes in flight, and the copies and pastes waiting on them.
     pictures: ImageDesk,
+    /// The search query in flight, and the note set it reads.
+    searches: SearchDesk,
     /// Where the window's way out stands once its close is taken.
     quit: Quit,
     /// What the loop waits on, rebuilt in place each pass.
@@ -650,9 +653,8 @@ struct State {
     /// The question asked before text is let go, while it waits for an answer. It
     /// floats over everything and holds the keyboard and the pointer.
     confirm: Option<Confirm>,
-    /// The last search's answer, kept so a query that only grew can narrow to the
-    /// notes its prefix already matched rather than walking the vault again. Reset
-    /// when a search palette opens; meaningless while none is.
+    /// The search palette's answer so far: the hits that have arrived and how far
+    /// the scan has come. Reset when a search palette opens or closes.
     search: search::Results,
     /// The vault the window was rooted at before the active one, so the palette can
     /// offer going back first. Set by [`Self::switch_vault`] and so within this run
@@ -953,63 +955,6 @@ fn vault_rows(vaults: &[Vault], active: Option<usize>, last: Option<&Path>) -> V
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-/// A search's hits as palette rows, in the order the scan found them: the note and
-/// line a match is on, then the line itself. The note is named relative to the vault,
-/// which is the only part of the path that says anything the user did not choose.
-///
-/// The rows are the query's answer, so the palette shows them as given
-/// ([`Rows::AsGiven`]) rather than ranking a hit by how its own label reads.
-fn search_rows(results: &search::Results, root: &Path) -> Vec<PaletteRow> {
-    results
-        .hits
-        .iter()
-        .map(|hit| PaletteRow {
-            label: format!(
-                "{}:{}  {}",
-                search::relative(&hit.path, root).display(),
-                hit.line,
-                hit.text
-            ),
-            action: PaletteAction::OpenMatch {
-                path: hit.path.clone(),
-                offset: hit.offset,
-            },
-        })
-        .collect()
-}
-
-/// What a search's rows cost, for the field's right-hand corner: how many matches
-/// there are, whether the cap stopped the count short of them, and whether the walk
-/// stopped short of the vault. A query too short to scan says what it is waiting for;
-/// one that found nothing says that, since an empty panel alone does not distinguish
-/// "no matches" from "not looking yet".
-fn search_note(results: &search::Results, query: &str) -> String {
-    if query.chars().count() < search::MIN_QUERY {
-        return format!("type {} characters", search::MIN_QUERY);
-    }
-    // The rows are the first n of more than n when the cap stopped them, and the
-    // notes are the first n of more when the walk's budget did. The note says which,
-    // so a partial answer never reads as whole.
-    if results.hits.is_empty() {
-        return match results.cut {
-            None => "no matches".to_string(),
-            Some(0) => "no notes within the search limits".to_string(),
-            Some(1) => "no matches in the first note".to_string(),
-            Some(notes) => format!("no matches in the first {notes} notes"),
-        };
-    }
-    let lines = match (results.hits.len(), results.truncated) {
-        (1, false) => "1 line".to_string(),
-        (n, false) => format!("{n} lines"),
-        (n, true) => format!("first {n} lines"),
-    };
-    match results.cut {
-        None => lines,
-        Some(1) => format!("first note, {lines}"),
-        Some(notes) => format!("first {notes} notes, {lines}"),
-    }
-}
-
 /// The rail this window opens with: the vaults the config names, arranged the way
 /// the rail was last left (`stored`), and after them the active `root` as a
 /// temporary vault when the config does not name it (`bnknotes .` in a directory
@@ -1117,6 +1062,7 @@ impl State {
         let config_dir = config::config_dir();
         let (config, session) = lane::state::startup(config_dir.as_deref());
         let mut lanes = Lanes::start(config_dir)?;
+        let searches = SearchDesk::new(lanes.search_generation());
         // The window opens at scale 1.0 (the compositor reports the real scale
         // after the first configure), so the body size starts at the logical
         // FONT_SIZE unless BNKNOTES_FONT_SIZE pins it.
@@ -1240,6 +1186,7 @@ impl State {
             sessions: SessionDesk::default(),
             files: FileDesk::default(),
             pictures: ImageDesk::default(),
+            searches,
             quit: Quit::Running,
             poll: PollSet::new(),
             state_op: 0,
@@ -1723,6 +1670,7 @@ impl State {
         }
         self.lanes.vault().open(&root, layout.expanded.clone(), now);
         self.pictures.switched(now);
+        self.searches.switched(now);
         if let Some(edit) = self.files.switched(now) {
             let path = match &edit {
                 tree::EntryOp::NewNote(path) | tree::EntryOp::NewFolder(path) => path,
@@ -1748,6 +1696,10 @@ impl State {
         // opened over the window is one of them: it belongs to a note that is no
         // longer open, and the store it was drawn from goes with the pane.
         self.close_image_view();
+        // A search palette open across the switch asks again, of the vault entered.
+        if self.palette.as_ref().map(Palette::mode) == Some(Rows::AsGiven) {
+            self.refresh_search();
+        }
         self.tab_scroll = [0, 0];
         self.tab_anchor = [(0, 0); 2];
         self.drags.leave_vault();
@@ -2031,49 +1983,74 @@ impl State {
         self.dirty = true;
     }
 
-    /// Answer the search palette's query again, after it changed.
-    ///
-    /// The scan is synchronous: a vault of a few hundred notes reads and scans in
-    /// about a frame, a query that only grew narrows to the notes its prefix already
-    /// matched, so every keystroke after the first scans a handful of files, and the
-    /// walk's budget bounds the first scan of a root that is not a notes folder.
+    /// Ask the search lane again for the search palette's query, after it changed.
+    /// The rows empty and fill as the lane's answers arrive; a query too short to
+    /// search stops the scan still running and asks nothing.
     pub(super) fn refresh_search(&mut self) {
-        let (Some(palette), Some(root)) = (&self.palette, self.tree.root()) else {
+        let (Some(palette), Some(tree)) = (&mut self.palette, &self.tree.tree) else {
             return;
         };
         let query = palette.query().to_string();
-        let root = root.to_path_buf();
-        // A tab's buffer is what is on screen, so a hit in a note with unsaved edits
-        // has to come from the buffer, not from the file those edits have not reached.
-        let open: Vec<(PathBuf, String)> = self
-            .editors
-            .iter()
-            .flat_map(|group| group.docs())
-            .filter(|doc| doc.text.is_modified())
-            .filter_map(|doc| doc.path.clone().map(|p| (p, doc.text.text())))
-            .collect();
-        let notes = search::OpenNotes { notes: &open };
-        let narrow = if self.search.can_narrow(&query) {
-            search::Narrow::Prior(&self.search)
+        let lanes = &self.lanes;
+        let send = &mut |tag, request| lanes.send_search(tag, request);
+        self.search = if query.chars().count() < search::MIN_QUERY {
+            self.searches.stop();
+            search::Results::default()
         } else {
-            search::Narrow::Vault(search::Budget::VAULT)
+            // A tab's buffer is what is on screen, so a hit in a note with unsaved
+            // edits has to come from the buffer, not from the file those edits have
+            // not reached.
+            let open: Vec<(PathBuf, String)> = self
+                .editors
+                .iter()
+                .flat_map(|group| group.docs())
+                .filter(|doc| doc.text.is_modified())
+                .filter_map(|doc| doc.path.clone().map(|p| (p, doc.text.text())))
+                .collect();
+            self.searches.query(tree.index(), query.clone(), open, send)
         };
-        let results = search::search(&root, &query, &notes, narrow);
-        let rows = search_rows(&results, &root);
-        let note = search_note(&results, &query);
-        self.search = results;
-        if let Some(palette) = &mut self.palette {
-            palette.set_rows(rows);
-            palette.set_note(note);
-        }
+        palette.set_rows(Vec::new());
+        palette.set_note(self.search.note(&query));
         self.dirty = true;
     }
 
-    /// Close the palette if one is open, reporting whether there was one.
+    /// Take one search answer: its hits join the palette's rows.
+    fn apply_search(&mut self, answer: lane::search::Answer) {
+        let (Some(palette), Some(root)) = (&mut self.palette, self.tree.root()) else {
+            return;
+        };
+        self.dirty |= self
+            .searches
+            .answer(answer, &mut self.search, palette, root);
+    }
+
+    /// Run the search palette's query again once the vault's first walk has ended,
+    /// when it went out while the walk was still reading.
+    fn search_after_walk(&mut self) {
+        let Some(tree) = &self.tree.tree else {
+            return;
+        };
+        if self.searches.walk_ended(tree.index())
+            && self.palette.as_ref().map(Palette::mode) == Some(Rows::AsGiven)
+        {
+            self.refresh_search();
+        }
+    }
+
+    /// Close the palette if one is open, reporting whether there was one. Closing
+    /// the search palette stops its scan and frees the text the search lane keeps.
     pub(super) fn close_palette(&mut self) -> bool {
-        let was_open = self.palette.take().is_some();
-        self.dirty |= was_open;
-        was_open
+        let Some(palette) = self.palette.take() else {
+            return false;
+        };
+        if palette.mode() == Rows::AsGiven {
+            let lanes = &self.lanes;
+            self.searches
+                .close(&mut |tag, request| lanes.send_search(tag, request));
+            self.search = search::Results::default();
+        }
+        self.dirty = true;
+        true
     }
 
     /// Run a palette row's action and close the palette behind it.
@@ -2546,6 +2523,7 @@ impl State {
                     self.vault_pass.files.merge(settled);
                 }
                 lane::Answer::Image(answer) => self.apply_image(answer),
+                lane::Answer::Search(answer) => self.apply_search(answer),
             }
         }
         self.finish_vault_pass();
@@ -2616,13 +2594,16 @@ impl State {
                 for group in &mut self.editors {
                     group.want_checks_in(&dirs);
                 }
+                self.searches.touched(&dirs);
             }
             Event::TouchedAll => {
                 for group in &mut self.editors {
                     group.want_checks();
                 }
+                self.searches.touched_all();
             }
-            Event::Folders(_) | Event::Gone(_) | Event::Walked { .. } | Event::Abandoned => {}
+            Event::Walked { .. } => self.search_after_walk(),
+            Event::Folders(_) | Event::Gone(_) | Event::Abandoned => {}
         }
     }
 
@@ -2816,6 +2797,15 @@ impl State {
                 .check_held(now, &mut self.editors, &mut |vault| {
                     lanes.replace_held_image(now, vault)
                 });
+            if self
+                .searches
+                .check_held(now, &mut |vault| lanes.replace_held_search(now, vault))
+            {
+                self.refresh_search();
+            }
+            let lanes = &self.lanes;
+            self.searches
+                .pump(&mut |tag, request| lanes.send_search(tag, request));
             self.pump_files(now);
             self.step_quit(now);
             // Pace to the compositor's clock: only draw when no frame callback is
@@ -4085,6 +4075,7 @@ impl State {
             self.lanes.vault_check_at().map(until),
             self.files.check_at().map(until),
             self.pictures.check_at().map(until),
+            self.searches.check_at().map(until),
             self.quit.deadline().map(until),
         ]
         .into_iter()
@@ -4548,87 +4539,6 @@ mod tests {
     }
 
     /// A result of `n` hits, `truncated` or not, which is all the note reads.
-    fn results(n: usize, truncated: bool) -> search::Results {
-        search::Results {
-            hits: (0..n)
-                .map(|i| search::Hit {
-                    path: PathBuf::from("a.md"),
-                    offset: i,
-                    line: 1,
-                    heading: None,
-                    text: "x".into(),
-                })
-                .collect(),
-            truncated,
-            ..search::Results::default()
-        }
-    }
-
-    #[test]
-    fn the_search_note_counts_the_matching_lines() {
-        // A row is a line, so the count is lines: calling them matches would overcount
-        // a line the query hits twice.
-        assert_eq!(search_note(&results(1, false), "gamma"), "1 line");
-        assert_eq!(search_note(&results(64, false), "gamma"), "64 lines");
-    }
-
-    #[test]
-    fn the_search_note_says_when_the_cap_cut_the_answer_short() {
-        // A capped list would otherwise read as the whole answer, which is the one
-        // thing a silent cap must never do.
-        assert_eq!(search_note(&results(2000, true), "the"), "first 2000 lines");
-    }
-
-    #[test]
-    fn the_search_note_says_when_the_walk_stopped_short_of_the_vault() {
-        // Notes past the walk's budget were never scanned, so neither a count nor "no
-        // matches" may read as the answer for the whole vault.
-        let cut = |n, truncated| search::Results {
-            cut: Some(5000),
-            ..results(n, truncated)
-        };
-        assert_eq!(
-            search_note(&cut(12, false), "gamma"),
-            "first 5000 notes, 12 lines"
-        );
-        assert_eq!(
-            search_note(&cut(1, false), "gamma"),
-            "first 5000 notes, 1 line"
-        );
-        assert_eq!(
-            search_note(&cut(2000, true), "the"),
-            "first 5000 notes, first 2000 lines"
-        );
-        assert_eq!(
-            search_note(&cut(0, false), "gamma"),
-            "no matches in the first 5000 notes"
-        );
-        // A walk can spend its folder budget on a tree with one note or none, as a
-        // filesystem root does.
-        let few = |notes, hits| search::Results {
-            cut: Some(notes),
-            ..results(hits, false)
-        };
-        assert_eq!(
-            search_note(&few(0, 0), "gamma"),
-            "no notes within the search limits"
-        );
-        assert_eq!(
-            search_note(&few(1, 0), "gamma"),
-            "no matches in the first note"
-        );
-        assert_eq!(search_note(&few(1, 3), "gamma"), "first note, 3 lines");
-    }
-
-    #[test]
-    fn the_search_note_tells_a_short_query_what_it_is_waiting_for() {
-        // An empty panel cannot say the difference between "nothing matched" and
-        // "not scanning yet" on its own.
-        assert_eq!(search_note(&results(0, false), "g"), "type 2 characters");
-        assert_eq!(search_note(&results(0, false), ""), "type 2 characters");
-        assert_eq!(search_note(&results(0, false), "gamma"), "no matches");
-    }
-
     #[test]
     fn vault_rows_leave_out_the_vault_the_window_is_already_at() {
         let v = vaults(&["/home/user/notes", "/home/user/work", "/home/user/wiki"]);

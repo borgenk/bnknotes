@@ -35,6 +35,7 @@ use crate::dev::sys;
 use crate::find::FindState;
 use crate::fold::FoldMap;
 use crate::index::{Caps, Index, Listing};
+use crate::lane::search::{Answer, KEPT_BYTES, NoteSet, Query, Stale, scan_notes};
 use crate::layout::{ImageUi, Layout, LayoutCtx, LineIndex};
 use crate::markdown;
 use crate::paint::{CaretPaint, PaintParams, build_display_list};
@@ -45,7 +46,6 @@ use crate::platform::scroll::Scrollbar;
 use crate::render::image::{Image, ImageStore};
 use crate::rope::Rope;
 use crate::scale::Scale;
-use crate::search;
 use crate::text::TextBuffer;
 use crate::theme::{FONT_SIZE, MARGIN};
 
@@ -911,23 +911,22 @@ const VAULT_CORPUS: &str = "vault";
 const VAULT_QUERY: &str = "zq";
 
 /// The vault search runs: (scenario, folders, notes, chain), the chain being folders
-/// nested one in the next past the walk's depth limit. The first fits inside the
-/// walk's budget; the second spends the note budget and the third the folder budget,
-/// the shapes of a large notes tree and of a home folder.
+/// nested past the index's depth limit. A small vault, a large notes tree, and one
+/// that spends the index's folder limit.
 const VAULT_RUNS: &[(&str, usize, usize, usize)] = &[
     ("search_small", 400, 3_500, 0),
     ("search_notes", 8_000, 60_000, 40),
     ("search_dirs", 60_000, 600, 40),
 ];
 
-/// Time the palette search's first query, a full walk within search::Budget::VAULT,
-/// over generated vaults on disk, warm, and add the numbers to history. A vault that
-/// cannot be written is removed before the error returns.
+/// Time the search lane's first query over generated vaults on disk, warm: each
+/// vault is read into an index and the query scans every note it lists. The
+/// numbers go to history.
 fn run_vault_lab(history: &mut Vec<String>, commit: &str, ts: u64) -> Result<()> {
-    let budget = search::Budget::VAULT;
+    let caps = crate::index::Caps::VAULT;
     println!(
-        "\ncorpus {VAULT_CORPUS}  (query {VAULT_QUERY:?}, budget depth {} folders {} notes {})",
-        budget.depth, budget.dirs, budget.notes
+        "\ncorpus {VAULT_CORPUS}  (query {VAULT_QUERY:?}, index limits depth {} folders {} notes {})",
+        caps.depth, caps.folders, caps.notes
     );
     println!(
         "  {:<14} {:>8} {:>8} {:>12} {:>10}",
@@ -941,9 +940,26 @@ fn run_vault_lab(history: &mut Vec<String>, commit: &str, ts: u64) -> Result<()>
             let _ = std::fs::remove_dir_all(&root);
             return Err(Error::msg(format!("write {}: {e}", root.display())));
         }
-        let open = search::OpenNotes { notes: &[] };
-        let run = || search::search(&root, VAULT_QUERY, &open, search::Narrow::Vault(budget));
-        let scanned = run().cut;
+        let set: NoteSet = crate::index::read(&root).walk_order().0.into();
+        let run = || {
+            let query = Query {
+                generation: 1,
+                vault: 0,
+                set: set.clone(),
+                set_version: 1,
+                query: VAULT_QUERY.to_string(),
+                open: Vec::new(),
+                stale: Stale::default(),
+            };
+            let mut scanned = 0;
+            scan_notes(query, &mut None, KEPT_BYTES, &mut || true, &mut |answer| {
+                if let Answer::Done { scanned: n, .. } = answer {
+                    scanned = n;
+                }
+            });
+            scanned
+        };
+        let scanned = run();
         let result = lab(name, LAB_REPS, false, run);
         let _ = std::fs::remove_dir_all(&root);
         println!(
@@ -952,7 +968,7 @@ fn run_vault_lab(history: &mut Vec<String>, commit: &str, ts: u64) -> Result<()>
             folders,
             notes,
             human_time(result.ns),
-            scanned.map_or_else(|| "all".to_string(), |n| n.to_string())
+            scanned
         );
         history.push(json_row(
             commit,

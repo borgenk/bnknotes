@@ -7,8 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::lane::vault::{Event, Moved};
-use crate::search::Budget;
+use crate::lane::vault::{Event, FolderListing, Moved};
 use crate::tree::{renamed_path, shown_below, shown_level};
 
 /// Limits on one vault's index, so a root that is not a notes folder (a home
@@ -23,9 +22,9 @@ pub(crate) struct Caps {
 
 impl Caps {
     pub const VAULT: Caps = Caps {
-        folders: Budget::VAULT.dirs,
+        folders: 20_000,
         notes: 500_000,
-        depth: Budget::VAULT.depth,
+        depth: 32,
     };
 }
 
@@ -204,6 +203,8 @@ pub(crate) struct Index {
     full: Option<Cut>,
     /// The path of the child folder being counted, reused across counts.
     child: PathBuf,
+    /// Moves whenever a folder's listing is added, changed or dropped.
+    version: u64,
 }
 
 impl Index {
@@ -216,7 +217,53 @@ impl Index {
             progress: Progress::Walking,
             full: None,
             child: PathBuf::new(),
+            version: 0,
         }
+    }
+
+    /// A number that moves whenever the folders or their listings change, so a copy
+    /// of them taken at one version is the index as long as the number stays.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The folders the index holds in the order the walk reads them, nearest the
+    /// root first. The flag says whether a folder at the depth cap lists folders
+    /// the index does not hold.
+    pub fn walk_order(&self) -> (Vec<FolderListing>, bool) {
+        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut levels = Vec::with_capacity(self.nodes.len());
+        let mut past_depth = false;
+        let folder = |(dir, node): (&Arc<Path>, &Node)| FolderListing {
+            dir: dir.clone(),
+            listing: node.listing.clone(),
+            epoch: node.epoch,
+        };
+        let Some(root) = self.nodes.get_key_value(self.root.as_path()) else {
+            return (order, past_depth);
+        };
+        order.push(folder(root));
+        levels.push(0);
+        let mut child = PathBuf::new();
+        let mut at = 0;
+        while let (Some(parent), Some(&level)) = (order.get(at), levels.get(at)) {
+            let (dir, listing) = (parent.dir.clone(), parent.listing.clone());
+            child.as_mut_os_string().clear();
+            child.push(&*dir);
+            for name in listing.folders() {
+                child.push(name);
+                match self.nodes.get_key_value(child.as_path()) {
+                    Some(found) => {
+                        order.push(folder(found));
+                        levels.push(level + 1);
+                    }
+                    None => past_depth |= level >= self.caps.depth,
+                }
+                child.pop();
+            }
+            at += 1;
+        }
+        (order, past_depth)
     }
 
     pub fn root(&self) -> &Path {
@@ -357,6 +404,13 @@ impl Index {
         for child in &dropped {
             self.drop_subtree(child);
         }
+        if self
+            .nodes
+            .get(&*dir)
+            .is_none_or(|old| *old.listing != *listing)
+        {
+            self.version = self.version.wrapping_add(1);
+        }
         let (pending, noted) = self.count(&dir, level, &listing);
         let before = self.below(&dir);
         let below = settle(listing.notes(), pending, noted);
@@ -404,6 +458,7 @@ impl Index {
         if !self.nodes.contains_key(from) {
             return;
         }
+        self.version = self.version.wrapping_add(1);
         if !shown_below(&self.root, to) {
             self.gone(from);
             return;
@@ -508,6 +563,7 @@ impl Index {
             let Some(node) = self.nodes.remove(at.as_path()) else {
                 continue;
             };
+            self.version = self.version.wrapping_add(1);
             self.notes = self.notes.saturating_sub(node.listing.notes());
             stack.extend(node.listing.folders().map(|name| at.join(name)));
         }
@@ -606,7 +662,7 @@ fn settle(notes: usize, pending: u32, noted: u32) -> Below {
 
 /// The vault at root read whole on the calling thread, each folder with the
 /// listing the vault lane builds for it.
-#[cfg(test)]
+#[cfg(any(test, feature = "dev"))]
 pub(crate) fn read(root: &Path) -> Index {
     let caps = Caps::VAULT;
     let mut index = Index::new(root.to_path_buf(), caps);
@@ -692,6 +748,82 @@ mod tests {
         assert!(l.has("c.MD", false) && !l.has("c.md", false));
         assert_eq!(shown("c.MD", false), "c");
         assert_eq!(shown("notes.md", true), "notes.md");
+    }
+
+    #[test]
+    fn the_version_moves_when_the_folders_change_and_not_when_one_is_read_again_unchanged() {
+        let root = PathBuf::from("/home/user/notes");
+        let mut index = Index::new(root.clone(), Caps::VAULT);
+        let mut last = index.version();
+        let mut moved = |index: &Index| {
+            let now = index.version();
+            let changed = now != last;
+            last = now;
+            changed
+        };
+        index.merge(at(&root, ""), listing(&[("a", true), ("n.md", false)]), 1);
+        assert!(moved(&index), "a new folder");
+        index.merge(at(&root, "a"), listing(&[("m.md", false)]), 1);
+        assert!(moved(&index), "another new folder");
+        index.merge(at(&root, ""), listing(&[("a", true), ("n.md", false)]), 2);
+        assert!(!moved(&index), "the same listing read again");
+        index.walked(2, None);
+        assert!(
+            moved(&index),
+            "the walk dropped the folder it did not read again"
+        );
+        index.merge(at(&root, "a"), listing(&[("m.md", false)]), 2);
+        index.merge(at(&root, ""), listing(&[("a", true), ("o.md", false)]), 2);
+        assert!(moved(&index), "a note renamed");
+        index.moved(&root.join("a"), &root.join("b"));
+        assert!(moved(&index), "a folder moved");
+        index.moved(&root.join("gone"), &root.join("c"));
+        assert!(!moved(&index), "a move of a folder the index does not hold");
+        index.gone(&root.join("b"));
+        assert!(moved(&index), "a folder gone");
+        index.insert_entry(&root, "new.md", false);
+        assert!(moved(&index), "a note the editor made");
+    }
+
+    #[test]
+    fn walk_order_lists_the_folders_nearest_the_root_first() {
+        let s = Scratch::new("walkorder");
+        s.files(&["z.md", "b/deep/d.md", "a/x.md", "a/y/y.md", "c"]);
+        let index = read(&s.0);
+        let (order, past_depth) = index.walk_order();
+        let dirs: Vec<String> = order
+            .iter()
+            .map(|f| f.dir.strip_prefix(&s.0).unwrap().display().to_string())
+            .collect();
+        assert_eq!(dirs, ["", "a", "b", "c", "a/y", "b/deep"]);
+        assert!(!past_depth);
+    }
+
+    #[test]
+    fn walk_order_says_when_the_depth_cap_leaves_folders_out() {
+        let s = Scratch::new("pastdepth");
+        s.files(&["a.md", "x/b.md", "x/y/c.md"]);
+        let caps = Caps {
+            depth: 1,
+            ..Caps::VAULT
+        };
+        let mut index = Index::new(s.0.clone(), caps);
+        for dir in [s.0.clone(), s.0.join("x")] {
+            let l = crate::lane::vault::read_listing(&dir, caps).unwrap();
+            index.merge(Arc::from(dir), Arc::new(l), 1);
+        }
+        index.walked(1, None);
+        let (order, past_depth) = index.walk_order();
+        assert_eq!(order.len(), 2);
+        assert!(past_depth, "x lists y, which is past the cap");
+        // A folder the tree opened past the cap is in the set, and its own
+        // subfolders still are not.
+        let y = s.0.join("x/y");
+        let l = crate::lane::vault::read_listing(&y, caps).unwrap();
+        index.merge(Arc::from(y), Arc::new(l), 1);
+        let (order, past_depth) = index.walk_order();
+        assert_eq!(order.len(), 3);
+        assert!(!past_depth, "nothing below the cap is left out");
     }
 
     #[test]

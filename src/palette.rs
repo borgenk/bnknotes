@@ -194,6 +194,29 @@ impl Palette {
         self.refilter();
     }
 
+    /// Put row at place at among the rows. In a palette whose rows are the query's
+    /// answer, the lit row stays on its row and the rows drawn stay put when the
+    /// new one lands above them.
+    pub fn insert_row(&mut self, at: usize, row: PaletteRow) {
+        let at = at.min(self.rows.len());
+        let had_rows = !self.rows.is_empty();
+        self.rows.insert(at, row);
+        if self.mode != Rows::AsGiven {
+            self.refilter();
+            return;
+        }
+        self.filtered.push(self.filtered.len());
+        if had_rows && at <= self.selected {
+            self.selected += 1;
+        }
+        // At the top of the list a new first row is shown; scrolled down, a row that
+        // lands at or above the first row drawn is above them all.
+        if self.scroll > 0 && at <= self.scroll {
+            self.scroll += 1;
+        }
+        self.reveal();
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
@@ -832,6 +855,41 @@ mod tests {
         assert!(!p.select(1));
         // Enter takes whatever the pointer last moved to, the same row it lights.
         assert_eq!(p.activate(), Some(PaletteAction::SwitchVault(1)));
+    }
+
+    #[test]
+    fn a_row_inserted_above_keeps_the_lit_row_and_the_rows_drawn() {
+        let row = |l: &str| PaletteRow {
+            label: l.to_string(),
+            action: PaletteAction::AiCustomPrompt,
+        };
+        let mut p = Palette::new("Search", Rows::AsGiven, Vec::new());
+        p.insert_row(0, row("first"));
+        assert_eq!(p.selected(), 0, "the first row lights");
+        for i in 1..20 {
+            p.insert_row(i, row(&format!("r{i}")));
+        }
+        p.move_selection(14);
+        p.move_selection(-5);
+        assert_eq!(shown(&p).first(), Some(&"r3"));
+        let lit = |p: &Palette| shown(p)[p.selected() - p.row_pos(0).unwrap()].to_string();
+        assert_eq!(lit(&p), "r9");
+        // Above the rows drawn: the same rows stay drawn, and the same row lit.
+        p.insert_row(1, row("above"));
+        assert_eq!(shown(&p).first(), Some(&"r3"));
+        assert_eq!(lit(&p), "r9");
+        // Just above the first row drawn: still above them all.
+        let first_drawn = p.row_pos(0).unwrap();
+        p.insert_row(first_drawn, row("just above"));
+        assert_eq!(shown(&p).first(), Some(&"r3"));
+        assert_eq!(lit(&p), "r9");
+        // Inside the rows drawn, above the lit row: it moves down with its row.
+        p.insert_row(6, row("between"));
+        assert_eq!(lit(&p), "r9");
+        // Below the lit row: nothing moves.
+        p.insert_row(21, row("below"));
+        assert_eq!(lit(&p), "r9");
+        assert_eq!(p.visible_count(), MAX_VISIBLE);
     }
 
     #[test]

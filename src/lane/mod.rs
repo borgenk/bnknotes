@@ -17,6 +17,7 @@
 mod disk;
 pub(crate) mod file;
 pub(crate) mod image;
+pub(crate) mod search;
 pub(crate) mod state;
 pub(crate) mod vault;
 
@@ -396,6 +397,9 @@ pub(crate) struct Lanes {
     vault: vault::VaultLane,
     file: Lane<file::Core>,
     image: Lane<image::Core>,
+    search: Lane<search::Core>,
+    /// The query generation the search lane's scans read, stored by its desk.
+    search_current: Arc<AtomicU64>,
 }
 
 /// One answer taken by Lanes::next_answer, by the lane it came from.
@@ -404,6 +408,7 @@ pub(crate) enum Answer {
     Vault(vault::Event),
     File(file::Answer),
     Image(image::Answer),
+    Search(search::Answer),
 }
 
 /// The answers taken in one pass of the frame loop, against the per-pass bounds.
@@ -413,6 +418,7 @@ pub(crate) struct Pass {
     vault: usize,
     file: usize,
     image: usize,
+    search: usize,
     resignaled: bool,
 }
 
@@ -427,13 +433,25 @@ impl Lanes {
         let vault = vault::VaultLane::start(&wake)?;
         let file = Lane::start("file", file::QUEUE, file::ANSWERS, &wake, || file::Core)?;
         let image = Lane::start("image", image::QUEUE, image::ANSWERS, &wake, || image::Core)?;
+        let search_current = Arc::new(AtomicU64::new(0));
+        let shared = search_current.clone();
+        let search = Lane::start("search", search::QUEUE, search::ANSWERS, &wake, move || {
+            search::Core::new(shared.clone())
+        })?;
         Ok(Self {
             wake,
             state,
             vault,
             file,
             image,
+            search,
+            search_current,
         })
+    }
+
+    /// The query generation the search lane reads, for its desk to store.
+    pub fn search_generation(&self) -> Arc<AtomicU64> {
+        self.search_current.clone()
     }
 
     pub fn wake(&self) -> &Wake {
@@ -473,6 +491,23 @@ impl Lanes {
         request: image::Request,
     ) -> std::result::Result<(), image::Request> {
         self.image.send(tag, request)
+    }
+
+    /// Queue request on the search lane, made under vault generation tag. A full
+    /// queue hands it back unanswered.
+    pub fn send_search(
+        &self,
+        tag: u64,
+        request: search::Request,
+    ) -> std::result::Result<(), search::Request> {
+        self.search.send(tag, request)
+    }
+
+    /// Move the search lane to a new thread when a call made under a vault
+    /// generation older than current has held it past the limit. The new thread
+    /// keeps no notes. Returns whether the lane moved.
+    pub fn replace_held_search(&mut self, now: Instant, current: u64) -> bool {
+        self.search.held(now, current) && self.search.replace()
     }
 
     /// Move the image lane to a new thread when a call made under a vault
@@ -528,14 +563,23 @@ impl Lanes {
                 return Some(Answer::Vault(event));
             }
         }
-        bounded(
+        if let Some(answer) = bounded(
             &self.image,
             ANSWERS_PER_PASS,
             wake,
             &mut pass.image,
             resignaled,
+        ) {
+            return Some(Answer::Image(answer));
+        }
+        bounded(
+            &self.search,
+            search::PER_PASS,
+            wake,
+            &mut pass.search,
+            resignaled,
         )
-        .map(Answer::Image)
+        .map(Answer::Search)
     }
 }
 

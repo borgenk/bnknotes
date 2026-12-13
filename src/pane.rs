@@ -1288,6 +1288,9 @@ pub(crate) struct EditorPane {
     body_size: u32,
     /// The buffer version the autosave last looked at, for [`Self::poll_edited`].
     autosave_seen: u64,
+    /// A caret placed before the text arrived is brought into view, the folds over
+    /// it opened, at the first layout once the text is here.
+    reveal_caret: bool,
 }
 
 impl EditorPane {
@@ -1329,6 +1332,7 @@ impl EditorPane {
             scale: Scale::ONE,
             body_size: FONT_SIZE,
             autosave_seen: 0,
+            reveal_caret: false,
         }
     }
 
@@ -1423,13 +1427,18 @@ impl EditorPane {
         }
     }
 
-    /// Put the caret at offset, now or when the text arrives.
+    /// Put the caret at offset, now or when the text arrives. One placed ahead of
+    /// its text is brought into view when the text is laid out, wherever the tab
+    /// was scrolled and folded when it was last open.
     pub(crate) fn place_cursor(&mut self, offset: usize) {
         match &mut self.work.load {
             LoadState::Ready => self.text.set_cursor(offset, false),
             LoadState::Wanted { view }
             | LoadState::Loading { view, .. }
-            | LoadState::Failed { view, .. } => view.cursor = Some(offset),
+            | LoadState::Failed { view, .. } => {
+                view.cursor = Some(offset);
+                self.reveal_caret = true;
+            }
         }
     }
 
@@ -1804,7 +1813,10 @@ impl EditorPane {
         if let Some(cursor) = view.cursor {
             self.text.set_cursor(cursor, false);
         }
-        self.park_past_frontmatter();
+        // A search hit inside the frontmatter stays there, and the block shows.
+        if !self.reveal_caret {
+            self.park_past_frontmatter();
+        }
         self.scroll_y = view.scroll_y.max(0);
         self.folds = Folds::from_lines(view.folds.iter().map(|&l| l as usize));
     }
@@ -2413,6 +2425,11 @@ impl EditorPane {
     /// that paint or hit-test the viewport use this; cursor-only operations use
     /// [`Self::ensure_index`] with [`Self::cursor_window`] instead.
     pub(crate) fn ensure_layout(&mut self, fonts: &Fonts, rect: Rect) {
+        if self.reveal_caret && self.is_ready() {
+            self.reveal_caret = false;
+            self.open_folds_at_cursor(fonts, rect);
+            self.scroll_caret_into_view(fonts, rect);
+        }
         self.ensure_index(fonts, rect);
         self.ensure_window(fonts, rect);
         self.show_pictures(rect);
@@ -5619,6 +5636,57 @@ ran the numbers
             "the hit's line is laid out"
         );
         assert!(pane.cursor_in_window(), "and the caret is drawn on it");
+    }
+
+    #[test]
+    fn a_search_hit_in_a_note_still_loading_is_shown_when_its_text_arrives() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = fold_rect();
+        let text = long_section();
+        let path = tmp_note("hit-shown", &text);
+        // A tab from the last session, its one section folded, not read yet.
+        let saved = store::PaneSession {
+            path: Some(path.clone()),
+            cursor: 0,
+            scroll_y: 0,
+            folds: vec![0],
+            pinned: false,
+        };
+        let mut group = restore_group(&[saved], 0, None, 0);
+        let hit: usize = text.lines().take(150).map(|line| line.len() + 1).sum();
+        group.active_doc_mut().place_cursor(hit);
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(group.scroll_y, 0, "nothing to show before the text is here");
+
+        group.serve_inline();
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(group.text.cursor(), hit);
+        assert!(group.folds.is_empty(), "the section holding the hit opened");
+        assert!(group.scroll_y > 0, "the view went to the hit");
+        assert!(drawn_lines(&group).contains(&150));
+        assert!(group.cursor_in_window(), "and the caret is drawn on it");
+
+        // The place is shown once: a scroll away afterwards stays.
+        group.scroll_y = 0;
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(group.scroll_y, 0);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // A hit inside the frontmatter keeps the caret there, where a saved caret
+        // is parked on the first line past the block.
+        let path = tmp_note("hit-frontmatter", "---\ntitle: lantern\n---\nbody\n");
+        let mut hit = EditorPane::pending(&path, PendingView::default());
+        hit.place_cursor(11);
+        hit.serve_inline();
+        assert_eq!(hit.text.cursor(), 11);
+        let saved = PendingView {
+            cursor: Some(11),
+            ..PendingView::default()
+        };
+        let mut restored = EditorPane::pending(&path, saved);
+        restored.serve_inline();
+        assert_eq!(restored.text.cursor(), 23);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]

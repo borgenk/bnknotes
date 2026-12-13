@@ -14,7 +14,7 @@
 0	save with Ctrl+S
 0	tree filter off (hide folders without notes)
 0	tree filter on
-122106	vault search: Ctrl+Shift+F and type
+0	vault search: Ctrl+Shift+F and type
 0	vault search: close
 0	outside: new note in an open folder
 0	outside: new folder with a note

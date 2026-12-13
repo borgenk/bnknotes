@@ -1,6 +1,6 @@
-//! The window's way out once its close is taken. Note saves in flight are
-//! waited for with no time limit, then the last layout snapshot for
-//! LAYOUT_WAIT.
+//! The window's way out once its close is taken. Note saves in flight are waited
+//! for with no time limit, then the last layout snapshot for LAYOUT_WAIT and the
+//! worker threads for WORKERS_WAIT.
 
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,11 @@ use crate::pane::{EditorPane, PaneGroup};
 /// layout change.
 pub(crate) const LAYOUT_WAIT: Duration = Duration::from_secs(2);
 
+/// How long the worker threads may hold the quit once the layout is done. A
+/// transfer cut off hands its target a truncated selection, and an AI job cut off
+/// leaves its scratch files.
+pub(crate) const WORKERS_WAIT: Duration = Duration::from_secs(2);
+
 /// How long the notice says only "Saving" before it names the notes and says the
 /// storage is not answering.
 pub(crate) const STALLED_AFTER: Duration = Duration::from_secs(10);
@@ -22,7 +27,8 @@ pub(crate) enum Step {
     Nothing,
     /// The notice turns to name the notes.
     Repaint,
-    /// Every note is written: send the last layout snapshot.
+    /// Every note is written: send the last layout snapshot, and stop what the
+    /// workers are doing for the window.
     SaveLayout,
     /// The wait is over: end the loop.
     Exit,
@@ -53,6 +59,10 @@ pub(crate) enum Quit {
     Layout {
         until: Instant,
     },
+    /// The layout is done; the worker threads have until until.
+    Workers {
+        until: Instant,
+    },
     Done,
 }
 
@@ -67,6 +77,16 @@ impl Quit {
             *self = Quit::Saving {
                 since: now,
                 stalled: false,
+            };
+        }
+    }
+
+    /// Quit without waiting for the saves or the layout: the worker threads still
+    /// get WORKERS_WAIT from now, or what is left of a wait for them begun earlier.
+    pub fn exit(&mut self, now: Instant) {
+        if !matches!(self, Quit::Workers { .. } | Quit::Done) {
+            *self = Quit::Workers {
+                until: now + WORKERS_WAIT,
             };
         }
     }
@@ -94,7 +114,7 @@ impl Quit {
                     None => Next::Exit,
                 }
             }
-            Quit::Layout { .. } | Quit::Done => Next::Exit,
+            Quit::Layout { .. } | Quit::Workers { .. } | Quit::Done => Next::Exit,
         }
     }
 
@@ -141,13 +161,14 @@ impl Quit {
     }
 
     /// Take a pass of the wait: saving counts the notes with a save wanted or in
-    /// flight, layout_idle says the last layout snapshot is written, and open is the
-    /// panel up. A panel about text at risk holds the wait.
+    /// flight, layout_idle says the last layout snapshot is written, workers counts
+    /// the threads waited for, and open is the panel up.
     pub fn step(
         &mut self,
         now: Instant,
         saving: usize,
         layout_idle: bool,
+        workers: usize,
         open: Option<&Subject>,
     ) -> Step {
         let asking = open.is_some_and(|subject| *subject != Subject::Saving);
@@ -172,6 +193,21 @@ impl Quit {
                 if !layout_idle {
                     eprintln!("bnknotes: the layout was not saved before quitting");
                 }
+                if workers == 0 {
+                    *self = Quit::Done;
+                    return Step::Exit;
+                }
+                *self = Quit::Workers {
+                    until: now + WORKERS_WAIT,
+                };
+                Step::Nothing
+            }
+            Quit::Workers { until } if workers == 0 || now >= until => {
+                if workers > 0 {
+                    eprintln!(
+                        "bnknotes: quitting with {workers} clipboard transfers or AI jobs unfinished"
+                    );
+                }
                 *self = Quit::Done;
                 Step::Exit
             }
@@ -187,7 +223,7 @@ impl Quit {
                 since,
                 stalled: false,
             } => Some(since + STALLED_AFTER),
-            Quit::Layout { until } => Some(until),
+            Quit::Layout { until } | Quit::Workers { until } => Some(until),
             Quit::Saving { stalled: true, .. } | Quit::Running | Quit::Done => None,
         }
     }
@@ -262,7 +298,7 @@ mod tests {
         });
         assert_eq!(sent.len(), 1);
         assert_eq!(
-            quit.step(t0, desk.saving(&groups), true, None),
+            quit.step(t0, desk.saving(&groups), true, 0, None),
             Step::Nothing
         );
 
@@ -294,11 +330,11 @@ mod tests {
         // wait for it: it asks only whether to stop waiting.
         let mut under_its_panel = quit;
         assert_eq!(
-            under_its_panel.step(t0, 0, true, Some(&Subject::Saving)),
+            under_its_panel.step(t0, 0, true, 0, Some(&Subject::Saving)),
             Step::SaveLayout
         );
         assert_eq!(
-            quit.step(t0, desk.saving(&groups), true, None),
+            quit.step(t0, desk.saving(&groups), true, 0, None),
             Step::SaveLayout
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -335,13 +371,16 @@ mod tests {
         assert!(line.starts_with("Plans: could not be saved"), "{line}");
         // No save is out now, but the wait holds while the panel asks.
         assert_eq!(desk.saving(&groups), 0);
-        assert_eq!(quit.step(t0, 0, true, Some(asked.subject())), Step::Nothing);
         assert_eq!(
-            quit.step(t0 + STALLED_AFTER * 2, 0, true, Some(asked.subject())),
+            quit.step(t0, 0, true, 0, Some(asked.subject())),
+            Step::Nothing
+        );
+        assert_eq!(
+            quit.step(t0 + STALLED_AFTER * 2, 0, true, 0, Some(asked.subject())),
             Step::Repaint
         );
         assert_eq!(
-            quit.step(t0 + STALLED_AFTER * 2, 0, true, Some(asked.subject())),
+            quit.step(t0 + STALLED_AFTER * 2, 0, true, 0, Some(asked.subject())),
             Step::Nothing
         );
         // Discard lets the note go, and the wait ends with nothing written.
@@ -350,7 +389,7 @@ mod tests {
             Next::Wait
         ));
         assert_eq!(
-            quit.step(t0, desk.saving(&groups), true, None),
+            quit.step(t0, desk.saving(&groups), true, 0, None),
             Step::SaveLayout
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
@@ -405,10 +444,13 @@ mod tests {
         assert_eq!((heading.as_str(), detail), ("Saving 2 notes", None));
         assert_eq!(quit.deadline(), Some(t0 + STALLED_AFTER));
         assert_eq!(
-            quit.step(t0 + STALLED_AFTER / 2, 2, true, None),
+            quit.step(t0 + STALLED_AFTER / 2, 2, true, 0, None),
             Step::Nothing
         );
-        assert_eq!(quit.step(t0 + STALLED_AFTER, 2, true, None), Step::Repaint);
+        assert_eq!(
+            quit.step(t0 + STALLED_AFTER, 2, true, 0, None),
+            Step::Repaint
+        );
         let (_, detail) = quit.notice(names.into_iter()).unwrap();
         assert_eq!(
             detail.as_deref(),
@@ -417,7 +459,7 @@ mod tests {
         assert_eq!(quit.deadline(), None, "nothing more to wake for");
         // No time limit ends the wait while a save is out.
         let much_later = t0 + Duration::from_secs(3600);
-        assert_eq!(quit.step(much_later, 2, true, None), Step::Nothing);
+        assert_eq!(quit.step(much_later, 2, true, 0, None), Step::Nothing);
         assert!(matches!(quit, Quit::Saving { .. }));
     }
 
@@ -427,25 +469,88 @@ mod tests {
         let mut quit = Quit::Running;
         quit.begin(t0);
         let mut sessions = SessionDesk::default();
-        assert_eq!(quit.step(t0, 0, sessions.is_idle(), None), Step::SaveLayout);
+        assert_eq!(
+            quit.step(t0, 0, sessions.is_idle(), 0, None),
+            Step::SaveLayout
+        );
         sessions.want(Session::default());
         let Some(Request::SaveSession { seq, .. }) = sessions.next() else {
             panic!("the snapshot goes out");
         };
         // The state lane holds it and never answers: the quit waits, then goes.
         let half = t0 + LAYOUT_WAIT / 2;
-        assert_eq!(quit.step(half, 0, sessions.is_idle(), None), Step::Nothing);
+        assert_eq!(
+            quit.step(half, 0, sessions.is_idle(), 0, None),
+            Step::Nothing
+        );
         assert_eq!(quit.deadline(), Some(t0 + LAYOUT_WAIT));
         assert_eq!(
-            quit.step(t0 + LAYOUT_WAIT, 0, sessions.is_idle(), None),
+            quit.step(t0 + LAYOUT_WAIT, 0, sessions.is_idle(), 0, None),
             Step::Exit
         );
         assert_eq!(quit, Quit::Done);
         // A snapshot that is written ends the wait at once.
         let mut quit = Quit::Running;
         quit.begin(t0);
-        quit.step(t0, 0, true, None);
+        quit.step(t0, 0, true, 0, None);
         sessions.saved(seq);
-        assert_eq!(quit.step(t0, 0, sessions.is_idle(), None), Step::Exit);
+        assert_eq!(quit.step(t0, 0, sessions.is_idle(), 0, None), Step::Exit);
+    }
+
+    #[test]
+    fn the_workers_hold_the_quit_for_two_seconds_at_most() {
+        let t0 = Instant::now();
+        let mut quit = Quit::Running;
+        quit.begin(t0);
+        assert_eq!(quit.step(t0, 0, true, 1, None), Step::SaveLayout);
+        // The layout is written and a transfer is still running.
+        assert_eq!(quit.step(t0, 0, true, 1, None), Step::Nothing);
+        assert_eq!(quit.deadline(), Some(t0 + WORKERS_WAIT));
+        let half = t0 + WORKERS_WAIT / 2;
+        assert_eq!(quit.step(half, 0, true, 1, None), Step::Nothing);
+        assert_eq!(quit.step(t0 + WORKERS_WAIT, 0, true, 1, None), Step::Exit);
+        // A worker that ends lets the quit go at once.
+        let mut quit = Quit::Running;
+        quit.begin(t0);
+        quit.step(t0, 0, true, 1, None);
+        quit.step(t0, 0, true, 1, None);
+        assert_eq!(quit.step(half, 0, true, 0, None), Step::Exit);
+        // With none, the layout's end is the quit's.
+        let mut quit = Quit::Running;
+        quit.begin(t0);
+        quit.step(t0, 0, true, 0, None);
+        assert_eq!(quit.step(t0, 0, true, 0, None), Step::Exit);
+        // A second close while the workers run quits without asking.
+        let mut quit = Quit::Running;
+        quit.begin(t0);
+        quit.step(t0, 0, true, 1, None);
+        quit.step(t0, 0, true, 1, None);
+        assert!(matches!(
+            quit.close(t0, &mut [], std::iter::empty()),
+            Next::Exit
+        ));
+    }
+
+    #[test]
+    fn a_quit_that_leaves_without_waiting_still_waits_for_the_workers() {
+        let t0 = Instant::now();
+        // Quit without saving, chosen while saves are out.
+        let mut quit = Quit::Running;
+        quit.begin(t0);
+        quit.exit(t0);
+        assert_eq!(quit.deadline(), Some(t0 + WORKERS_WAIT));
+        assert_eq!(quit.step(t0, 2, false, 1, None), Step::Nothing);
+        assert_eq!(quit.step(t0 + WORKERS_WAIT, 2, false, 1, None), Step::Exit);
+        // With no worker running, the next pass leaves.
+        let mut quit = Quit::Running;
+        quit.begin(t0);
+        quit.exit(t0);
+        assert_eq!(quit.step(t0, 2, false, 0, None), Step::Exit);
+        // A second close during the wait keeps its deadline.
+        let mut quit = Quit::Running;
+        quit.begin(t0);
+        quit.exit(t0);
+        quit.exit(t0 + WORKERS_WAIT / 2);
+        assert_eq!(quit.deadline(), Some(t0 + WORKERS_WAIT));
     }
 }

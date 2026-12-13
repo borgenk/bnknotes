@@ -647,6 +647,8 @@ struct State {
     ai_enabled: bool,
     /// The command-line backend the AI actions run through (config `ai provider`).
     ai_provider: ai::Provider,
+    /// The AI jobs whose threads have not ended, waited for at quit.
+    ai_jobs: lane::ai::Running,
     /// The open palette, `None` when none is. It floats over the window and takes
     /// every key while it is up (see [`crate::palette`]).
     palette: Option<Palette>,
@@ -1195,6 +1197,7 @@ impl State {
             vault_pass: VaultPass::default(),
             ai_enabled: config.ai.enabled,
             ai_provider: config.ai.provider,
+            ai_jobs: lane::ai::Running::default(),
             palette: None,
             confirm: None,
             search: search::Results::default(),
@@ -1554,7 +1557,6 @@ impl State {
             eprintln!("bnknotes: renderer: gpu ({})", gpu.name());
         }
         self.run_until(|s| s.closed)?;
-        self.finish_serving();
         Ok(())
     }
 
@@ -2178,11 +2180,12 @@ impl State {
         // The document the answer applies back to, pinned now so a tab switch while the
         // tool thinks cannot retarget the edit.
         let source = self.editors[pane].id;
+        let run = self.ai_provider.run(instruction, &original);
         let spawned = self
             .lanes
             .wake()
             .signal_fd()
-            .and_then(|wake| ai::Job::spawn(self.ai_provider, instruction, &original, wake));
+            .and_then(|wake| lane::ai::Job::start(run, wake, &self.ai_jobs));
         self.ai = Some(match spawned {
             Ok(job) => Preview::Thinking {
                 pane,
@@ -2233,7 +2236,7 @@ impl State {
                     job,
                 });
             }
-            Some(ai::Outcome::Revised(revised)) => {
+            Some(lane::ai::Outcome::Revised(revised)) => {
                 // The answer is a side-by-side diff in its own tab. Nothing massages
                 // it: whatever the tool returned is diffed as-is against the selection.
                 let view =
@@ -2243,7 +2246,7 @@ impl State {
                 self.ai = None;
                 self.dirty = true;
             }
-            Some(ai::Outcome::Failed(message)) => {
+            Some(lane::ai::Outcome::Failed(message)) => {
                 self.ai = Some(Preview::Failed { label, message });
                 self.dirty = true;
             }
@@ -3824,7 +3827,15 @@ impl State {
                 self.dirty = true;
             }
             quit::Next::Ask(confirm) => self.open_confirm(confirm),
-            quit::Next::Exit => self.closed = true,
+            // What is left goes unwaited for, but for the worker threads, which get
+            // the same bounded wait; a running AI job is stopped so its thread
+            // removes its files in that time.
+            quit::Next::Exit => {
+                self.close_ai();
+                self.quit.exit(Instant::now());
+                self.end_left_drags(false);
+                self.dirty = true;
+            }
             quit::Next::Stay => {}
         }
     }
@@ -3836,13 +3847,19 @@ impl State {
         }
         let saving = self.files.saving(&self.editors);
         let open = self.confirm.as_ref().map(Confirm::subject);
-        match self.quit.step(now, saving, self.sessions.is_idle(), open) {
+        let workers = self.clipboard.serving() + self.ai_jobs.count();
+        match self
+            .quit
+            .step(now, saving, self.sessions.is_idle(), workers, open)
+        {
             quit::Step::Nothing => {}
             quit::Step::Repaint => self.dirty = true,
             // Remember the layout for next launch: column sizes, tree root and open
-            // folders, and each pane's file with its caret and scroll.
+            // folders, and each pane's file with its caret and scroll. An AI job
+            // still running is stopped, so its thread removes its files in time.
             quit::Step::SaveLayout => {
                 self.save_session();
+                self.close_ai();
                 self.dirty = true;
             }
             quit::Step::Exit => self.closed = true,

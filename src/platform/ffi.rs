@@ -72,6 +72,16 @@ const EINVAL: c_int = 22;
 const ETIME: c_int = 62;
 /// The C library has the call but the kernel does not.
 const ENOSYS: c_int = 38;
+/// No such process.
+const ESRCH: c_int = 3;
+
+const SIGKILL: c_int = 9;
+/// waitid: wait for the one process named by id.
+const P_PID: c_int = 1;
+/// waitid: report a process that has exited.
+const WEXITED: c_int = 4;
+/// waitid: leave the process waitable, so it is not reaped.
+const WNOWAIT: c_int = 0x0100_0000;
 
 /// Resolve a path argument against the working directory, the way rename does.
 const AT_FDCWD: c_int = -100;
@@ -159,6 +169,9 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
     fn gettid() -> c_int;
+    #[link_name = "kill"]
+    fn kill_raw(pid: c_int, sig: c_int) -> c_int;
+    fn waitid(idtype: c_int, id: c_uint, infop: *mut c_void, options: c_int) -> c_int;
     fn renameat2(
         olddirfd: c_int,
         oldpath: *const c_char,
@@ -630,6 +643,55 @@ pub fn eventfd() -> Result<OwnedFd> {
     }
     // SAFETY: the fd is fresh and owned.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Send SIGKILL to every process in group pgid. A group already gone is not an
+/// error. The id names the caller's child's group only while that child, its
+/// leader, is unreaped, which the caller ensures.
+pub fn kill_group(pgid: u32) -> Result<()> {
+    let target = group_target(pgid)?;
+    // SAFETY: kill takes two ints; the target names one process group.
+    if unsafe { kill_raw(target, SIGKILL) } < 0 && errno() != ESRCH {
+        return Err(Error::msg(format!("kill failed: errno {}", errno())));
+    }
+    Ok(())
+}
+
+/// What kill takes to signal process group pgid and nothing else. Ids 0 and 1 are
+/// refused: to kill they mean the caller's own group and every process the user
+/// may signal.
+fn group_target(pgid: u32) -> Result<c_int> {
+    match c_int::try_from(pgid) {
+        Ok(id) if id > 1 => Ok(-id),
+        _ => Err(Error::msg(format!(
+            "{pgid} does not name a child's process group"
+        ))),
+    }
+}
+
+/// Wait until child process pid has exited, without reaping it: it stays a zombie
+/// whose id no other process can take until the caller reaps it.
+pub fn wait_exited(pid: u32) -> Result<()> {
+    // siginfo_t is 128 bytes on Linux; nothing in it is read.
+    let mut info = [0u64; 16];
+    loop {
+        // SAFETY: info is a live, writable buffer the size of siginfo_t.
+        let rc = unsafe {
+            waitid(
+                P_PID,
+                pid,
+                info.as_mut_ptr().cast::<c_void>(),
+                WEXITED | WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        match errno() {
+            EINTR => continue,
+            e => return Err(Error::msg(format!("waitid failed: errno {e}"))),
+        }
+    }
 }
 
 /// Bump an eventfd's counter, waking whoever polls it. Safe from any thread. A full
@@ -1523,5 +1585,20 @@ mod tests {
         assert!(dir.join("a/note.md").exists());
         assert!(dir.join("b").is_dir());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_group_kill_targets_only_a_group_of_its_own() {
+        // Negated, 0 is the caller's own group and 1 is every process the user may
+        // signal, so neither reaches kill.
+        assert!(group_target(0).is_err());
+        assert!(group_target(1).is_err());
+        assert_eq!(group_target(2).unwrap(), -2);
+        assert_eq!(
+            group_target(c_int::MAX.unsigned_abs()).unwrap(),
+            -c_int::MAX
+        );
+        assert!(group_target(c_int::MAX.unsigned_abs() + 1).is_err());
+        assert!(group_target(u32::MAX).is_err());
     }
 }

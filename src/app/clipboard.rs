@@ -50,9 +50,6 @@ const MAX_PASTE_BYTES: usize = 64 * 1024 * 1024;
 const PASTE_IDLE: Duration = Duration::from_secs(3);
 const PASTE_TOTAL: Duration = Duration::from_secs(30);
 
-/// How long quitting waits for transfers of our selection still in flight.
-const SERVE_DRAIN: Duration = Duration::from_secs(2);
-
 /// Transfers of our selection allowed in flight at once. Each is a thread blocked
 /// on a target's pipe, so a target that never reads holds one until it closes.
 const MAX_SERVES: usize = 8;
@@ -92,6 +89,11 @@ impl ClipboardState {
             selection_text_mime: None,
             selection_image_mime: None,
         }
+    }
+
+    /// The transfers of our selection still in flight.
+    pub(super) fn serving(&self) -> usize {
+        self.serving.load(Ordering::Acquire)
     }
 }
 
@@ -566,27 +568,12 @@ impl State {
         }
     }
 
-    /// Give transfers of our selection still in flight a bounded time to finish,
-    /// since exiting would cut them short and hand the target a truncated
-    /// selection.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the quitting state waits for the serve threads on the wake"
-    )]
-    pub(super) fn finish_serving(&self) {
-        let deadline = std::time::Instant::now() + SERVE_DRAIN;
-        while self.clipboard.serving.load(Ordering::Acquire) > 0
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn serve_selection(&mut self, fd: OwnedFd) {
         serve(
             Arc::clone(&self.clipboard.data),
             fd,
             &self.clipboard.serving,
+            self.lanes.wake().signal_fd().ok(),
         );
     }
 
@@ -665,9 +652,9 @@ fn embed_picture(
 /// Write data to a target's pipe on a worker thread, so a target that reads
 /// slowly, or not at all, cannot stall the event loop. Past MAX_SERVES transfers in
 /// flight a request is refused by closing its pipe, which the target reads as an
-/// empty selection.
-fn serve(data: Arc<[u8]>, fd: OwnedFd, serving: &Arc<AtomicUsize>) {
-    let Some(slot) = ServeSlot::take(serving) else {
+/// empty selection. The thread signals wake as it ends, for the quit's wait.
+fn serve(data: Arc<[u8]>, fd: OwnedFd, serving: &Arc<AtomicUsize>, wake: Option<OwnedFd>) {
+    let Some(slot) = ServeSlot::take(serving, wake) else {
         eprintln!("bnknotes: clipboard serve refused: {MAX_SERVES} already in flight");
         return;
     };
@@ -688,23 +675,33 @@ fn serve(data: Arc<[u8]>, fd: OwnedFd, serving: &Arc<AtomicUsize>) {
 }
 
 /// One transfer's place in the in-flight count, given back when it drops: when the
-/// transfer ends, or with the thread's closure if the thread never starts.
-struct ServeSlot(Arc<AtomicUsize>);
+/// transfer ends, or with the thread's closure if the thread never starts. The wake
+/// is signaled after, so a quit waiting on the count sees it fall.
+struct ServeSlot {
+    serving: Arc<AtomicUsize>,
+    wake: Option<OwnedFd>,
+}
 
 impl ServeSlot {
-    fn take(serving: &Arc<AtomicUsize>) -> Option<Self> {
+    fn take(serving: &Arc<AtomicUsize>, wake: Option<OwnedFd>) -> Option<Self> {
         serving
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_SERVES).then_some(n + 1)
             })
             .ok()
-            .map(|_| Self(Arc::clone(serving)))
+            .map(|_| Self {
+                serving: Arc::clone(serving),
+                wake,
+            })
     }
 }
 
 impl Drop for ServeSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.serving.fetch_sub(1, Ordering::AcqRel);
+        if let Some(wake) = &self.wake {
+            ffi::event_signal(wake.as_raw_fd());
+        }
     }
 }
 
@@ -836,8 +833,14 @@ mod tests {
         let data: Arc<[u8]> = (0..1 << 20).map(|i| i as u8).collect();
         let (read_end, write_end) = ffi::pipe().expect("pipe");
         let serving = Arc::default();
+        let wake = crate::lane::Wake::new().expect("wake");
         let started = std::time::Instant::now();
-        serve(Arc::clone(&data), write_end, &serving);
+        serve(
+            Arc::clone(&data),
+            write_end,
+            &serving,
+            Some(wake.signal_fd().expect("a wake")),
+        );
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "serving does not block"
@@ -847,18 +850,27 @@ mod tests {
         let got = ffi::read_to_end(read_end.as_raw_fd(), 2 << 20, idle, total)
             .expect("the whole selection, then end of data");
         assert_eq!(&got[..], &data[..]);
+        // The transfer's end wakes the loop, with the count already down.
+        let mut poll = ffi::PollSet::new();
+        let slot = poll.add(wake.fd());
+        poll.wait(Some(Duration::from_secs(10))).expect("poll");
+        assert!(
+            poll.readable(slot),
+            "the end of the transfer wakes the loop"
+        );
+        assert_eq!(serving.load(Ordering::Acquire), 0);
     }
 
     #[test]
     fn transfers_past_the_cap_are_refused_until_one_ends() {
         let serving = Arc::default();
         let slots: Vec<_> = (0..MAX_SERVES)
-            .map(|_| ServeSlot::take(&serving).expect("a free slot"))
+            .map(|_| ServeSlot::take(&serving, None).expect("a free slot"))
             .collect();
-        assert!(ServeSlot::take(&serving).is_none(), "the cap holds");
+        assert!(ServeSlot::take(&serving, None).is_none(), "the cap holds");
         drop(slots);
         assert!(
-            ServeSlot::take(&serving).is_some(),
+            ServeSlot::take(&serving, None).is_some(),
             "an ended transfer frees its slot"
         );
     }

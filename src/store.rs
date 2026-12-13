@@ -11,23 +11,24 @@
 //! halves and must stay in step.
 //!
 //! A corrupt or wrong-version file is not fatal: losing the last layout must
-//! never stop the editor opening, so [`load`] logs and falls back to
+//! never stop the editor opening, so a load logs and falls back to
 //! [`Session::default`].
 //!
 //! Because several bnknotes can share one state file, a save is a read-merge-write
 //! under an exclusive lock, not a blind overwrite: it re-reads the latest state and
 //! replaces only the window fields and its own active vault, so a sibling instance
-//! editing another vault does not lose its tabs. See [`save_to`] and [`merged_session`].
+//! editing another vault does not lose its tabs. The state lane reads and writes the
+//! file; this module is the format and [`merged_session`].
 
 use std::path::{Path, PathBuf};
 
 use crate::icon::VaultIcon;
 use crate::platform::error::{Error, Result};
 
-const FILENAME: &str = "state.bin";
+pub(crate) const FILENAME: &str = "state.bin";
 /// Sibling of the state file, flock'd for the duration of a save so concurrent
 /// bnknotes instances serialize their read-merge-write instead of racing.
-const LOCK_FILENAME: &str = "state.lock";
+pub(crate) const LOCK_FILENAME: &str = "state.lock";
 const MAGIC: &[u8; 4] = b"BNKN";
 /// The version written. Older versions still readable are listed in
 /// [`MIN_VERSION`]; a decode fills anything they predate with its default, so a
@@ -247,7 +248,7 @@ impl Session {
     /// Clamp externally-sourced fields into sane ranges, so a hand-edited or
     /// truncated file can never yield a zero-width sidebar or an off-screen
     /// split. Applied after every decode.
-    fn sanitized(mut self) -> Self {
+    pub(crate) fn sanitized(mut self) -> Self {
         // A window smaller than this is unusable, and one past 16384 (the app's
         // surface-dimension cap) risks overflowing the buffer-size arithmetic, so
         // clamp a hand-edited or truncated size into a sane range.
@@ -280,75 +281,12 @@ impl Session {
     }
 }
 
-/// Path to the state file, `None` when the config directory does not resolve
-/// (then state simply is not persisted). The state file sits beside the config
-/// file; [`crate::config::config_dir`] is where that directory is decided.
-pub fn session_path() -> Option<PathBuf> {
-    Some(crate::config::config_dir()?.join(FILENAME))
-}
-
-/// Load the saved layout, or the first-run default when there is none or it is
-/// unreadable. Never fails: a missing, corrupt, or wrong-version file logs (once)
-/// and falls back, because a bad layout file must not stop the editor opening.
-pub fn load() -> Session {
-    match session_path() {
-        Some(path) => load_from(&path),
-        None => Session::default(),
-    }
-}
-
-/// Read and decode the state at `path`, falling back to the first-run default on a
-/// missing, unreadable, corrupt, or wrong-version file. A plain absence is silent;
-/// anything else logs once. Reads need no lock: an atomic rename means a concurrent
-/// save is seen as either the whole old file or the whole new one, never a tear.
-#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
-fn load_from(path: &Path) -> Session {
-    match std::fs::read(path) {
-        Ok(bytes) => decode(&bytes).map(Session::sanitized).unwrap_or_else(|e| {
-            eprintln!(
-                "bnknotes: ignoring unreadable state file {}: {e}",
-                path.display()
-            );
-            Session::default()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Session::default(),
-        Err(e) => {
-            eprintln!("bnknotes: cannot read state file {}: {e}", path.display());
-            Session::default()
-        }
-    }
-}
-
-/// Persist the layout, creating the config directory if needed. Best-effort at the
-/// call site: a failure to persist is reported, never fatal.
-#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
-pub fn save(session: &Session) -> Result<()> {
-    let path =
-        session_path().ok_or_else(|| Error::msg("no XDG_CONFIG_HOME or HOME to save state"))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    save_to(&path, session)
-}
-
-/// Persist `session` to `path`, but never by blind overwrite: with a second
-/// bnknotes open on another vault, that vault's tabs live only in the other
-/// process, so writing this instance's whole view would drop them. Instead the
-/// read, merge, and atomic write run as one step under an exclusive lock, and only
-/// the window fields and this instance's own active vault are taken from `session`;
-/// every other vault keeps what is on disk. See [`merged_session`].
-fn save_to(path: &Path, session: &Session) -> Result<()> {
-    let _lock = crate::file::FileLock::acquire(&path.with_file_name(LOCK_FILENAME));
-    let merged = merged_session(&load_from(path), session);
-    crate::file::save_atomic(path, &encode(&merged)?)
-}
-
 /// Fold a saving instance's live state onto the current on-disk state. The window
 /// geometry, focus, and active vault come from the instance (last writer wins,
 /// since they describe its window). Of the vaults, only the instance's active one
 /// is replaced, the single entry it can have changed; every other vault keeps the
 /// tabs and folders it has on disk, so a concurrent instance's vault survives.
-fn merged_session(disk: &Session, incoming: &Session) -> Session {
+pub(crate) fn merged_session(disk: &Session, incoming: &Session) -> Session {
     let mut out = disk.clone();
     out.window = incoming.window;
     out.tree_width = incoming.tree_width;
@@ -371,7 +309,7 @@ fn merged_session(disk: &Session, incoming: &Session) -> Session {
     out
 }
 
-fn encode(s: &Session) -> Result<Vec<u8>> {
+pub(crate) fn encode(s: &Session) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
@@ -468,7 +406,7 @@ fn write_pane_group(out: &mut Vec<u8>, pane: &PaneGroupSession) -> Result<()> {
     Ok(())
 }
 
-fn decode(data: &[u8]) -> Result<Session> {
+pub(crate) fn decode(data: &[u8]) -> Result<Session> {
     let mut r = Reader::new(data);
     if r.take(4)? != MAGIC {
         return Err(Error::msg("not a bnknotes state file (bad magic)"));
@@ -685,7 +623,7 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::store::*;
 
     fn sample() -> Session {
@@ -1081,7 +1019,7 @@ mod tests {
     }
 
     /// A vault rooted at `root` whose active pane holds the single tab `tab`.
-    fn vault_with(root: &str, tab: &str) -> VaultSession {
+    pub(crate) fn vault_with(root: &str, tab: &str) -> VaultSession {
         VaultSession {
             root: PathBuf::from(root),
             show_empty_dirs: true,
@@ -1100,7 +1038,7 @@ mod tests {
     }
 
     /// A session active on `root`, carrying the given vault entries.
-    fn session_on(root: &str, vaults: Vec<VaultSession>) -> Session {
+    pub(crate) fn session_on(root: &str, vaults: Vec<VaultSession>) -> Session {
         Session {
             active_vault: Some(PathBuf::from(root)),
             vaults: VaultPrefs { vaults },
@@ -1109,7 +1047,7 @@ mod tests {
     }
 
     /// The first tab's path of `root`'s vault in `session`, as a string.
-    fn tab_of(session: &Session, root: &str) -> String {
+    pub(crate) fn tab_of(session: &Session, root: &str) -> String {
         session
             .vaults
             .get(Path::new(root))
@@ -1169,7 +1107,7 @@ mod tests {
     }
 
     /// A rail arrangement of `roots`, each chip wearing a color of its own.
-    fn rail_of(roots: &[&str]) -> Vec<RailVault> {
+    pub(crate) fn rail_of(roots: &[&str]) -> Vec<RailVault> {
         roots
             .iter()
             .enumerate()
@@ -1232,99 +1170,5 @@ mod tests {
         incoming.rail = rail_of(&["/z", "/y", "/x"]);
         let merged = merged_session(&disk, &incoming);
         assert_eq!(merged.rail, incoming.rail);
-    }
-
-    #[test]
-    fn a_rail_survives_a_save_from_an_instance_in_another_vault() {
-        // The reason the rail sits on the window and not in the per-vault entries: an
-        // instance parked in /y still writes the whole rail, so dragging a chip in one
-        // window is not undone by a save from another.
-        let dir = tmp_dir("rail-concurrent");
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join(FILENAME);
-
-        let mut dragged = session_on("/x", vec![vault_with("/x", "/x/x1.md")]);
-        dragged.rail = rail_of(&["/y", "/x"]);
-        save_to(&path, &dragged).expect("seed");
-
-        let mut elsewhere = session_on("/y", vec![vault_with("/y", "/y/y1.md")]);
-        elsewhere.rail = rail_of(&["/y", "/x"]);
-        save_to(&path, &elsewhere).expect("save");
-
-        assert_eq!(load_from(&path).rail, rail_of(&["/y", "/x"]));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A scratch directory under the system temp dir, unique per test name so the
-    /// parallel test runner does not collide two file-backed saves.
-    fn tmp_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bnknotes-store-{}-{}", std::process::id(), name))
-    }
-
-    #[test]
-    fn save_to_then_load_from_round_trips() {
-        // A first save writes the active vault; reloading returns it verbatim. (Only
-        // the active vault, since a fresh disk holds no others: an instance can only
-        // be in one vault, so that is the only one it can have.)
-        let dir = tmp_dir("roundtrip");
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join(FILENAME);
-        let s = session_on(
-            "/home/user/notes",
-            vec![vault_with("/home/user/notes", "/home/user/notes/todo.md")],
-        );
-        save_to(&path, &s).expect("save");
-        assert_eq!(load_from(&path), s);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_second_instance_save_keeps_the_first_instances_vault() {
-        // The reported bug: two instances on different vaults, the second save must
-        // not reset the first's vault to stale state. Modeled sequentially on one
-        // file, since each save re-reads the latest before writing.
-        let dir = tmp_dir("concurrent");
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let path = dir.join(FILENAME);
-
-        // Both instances start from this shared state: /x -> x1, /y -> y1.
-        save_to(
-            &path,
-            &session_on(
-                "/x",
-                vec![vault_with("/x", "/x/x1.md"), vault_with("/y", "/y/y1.md")],
-            ),
-        )
-        .expect("seed");
-
-        // Instance A (active on /x) advances /x to x2. Its /y copy is the stale y1.
-        save_to(
-            &path,
-            &session_on(
-                "/x",
-                vec![vault_with("/x", "/x/x2.md"), vault_with("/y", "/y/y1.md")],
-            ),
-        )
-        .expect("save A");
-
-        // Instance B (active on /y) advances /y to y2. It never saw x2, so its /x
-        // copy is the stale x1: a blind overwrite here would roll /x back to x1.
-        save_to(
-            &path,
-            &session_on(
-                "/y",
-                vec![vault_with("/x", "/x/x1.md"), vault_with("/y", "/y/y2.md")],
-            ),
-        )
-        .expect("save B");
-
-        let loaded = load_from(&path);
-        assert_eq!(
-            tab_of(&loaded, "/x"),
-            "/x/x2.md",
-            "A's vault survived B's save"
-        );
-        assert_eq!(tab_of(&loaded, "/y"), "/y/y2.md", "B's vault was written");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

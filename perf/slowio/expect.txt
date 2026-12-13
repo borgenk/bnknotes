@@ -7,25 +7,25 @@
 # their row holds the largest count seen.
 10123	launch: first pass
 8	launch
-16	tree: open Notes (40 folders)
-18	tree: open Area 01 (50 folders)
-19	tree: open Topic 01 (50 notes)
-28	open a note (with a 6 MB photo) from the tree
+2	tree: open Notes (40 folders)
+3	tree: open Area 01 (50 folders)
+4	tree: open Topic 01 (50 notes)
+13	open a note (with a 6 MB photo) from the tree
 0	click into the note
 0	type 12 characters
 17	autosave after typing
 17	save with Ctrl+S
-3176	tree filter off (hide folders without notes)
-19	tree filter on
+3161	tree filter off (hide folders without notes)
+4	tree filter on
 122106	vault search: Ctrl+Shift+F and type
 0	vault search: close
-21	outside: new note in an open folder
+6	outside: new note in an open folder
 5074	outside: new folder with a note
-23	outside: rename the open note
-30	outside: 200 new notes in one folder
-5191	outside: copy a folder of 50 folders and 2500 notes
-15	close the tab with Ctrl+W
-35	switch to the small vault
-10261	switch back to the big vault
+8	outside: rename the open note
+18	outside: 200 new notes in one folder
+5176	outside: copy a folder of 50 folders and 2500 notes
+0	close the tab with Ctrl+W
+5	switch to the small vault
+10231	switch back to the big vault
 10232	relaunch with the saved session: first pass
 8	relaunch with the saved session

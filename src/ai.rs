@@ -12,7 +12,7 @@
 //! seam the renderer uses for the frame itself.
 
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -51,7 +51,7 @@ const MAX_DIFF_CELLS: u64 = 4_000_000;
 /// successful answer does not live here: it opens a diff tab (see
 /// [`crate::pane::DiffView`]), so the modal is only ever "still working" or "it failed".
 pub enum Preview {
-    /// The tool is running. The job feeds the wake pipe; Escape cancels it.
+    /// The tool is running. The job signals the wake; Escape cancels it.
     Thinking {
         pane: usize,
         /// The document the answer applies back to, captured now so a tab switch while
@@ -532,7 +532,7 @@ fn line_lcs(a: &[&str], b: &[&str]) -> Vec<LineOp> {
 
 /// A running provider invocation. The child and its stderr file live on the main
 /// thread; a worker thread writes the selection to the child's stdin and reads its
-/// stdout, then writes one byte to the wake pipe so the event loop notices. The main
+/// stdout, then signals the wake so the event loop notices. The main
 /// thread reaps the child and reads the result out of [`Self::take_outcome`].
 pub struct Job {
     child: Child,
@@ -552,10 +552,10 @@ pub enum Outcome {
 }
 
 impl Job {
-    /// Spawn `provider` running `instruction` over `input`. When the child finishes,
-    /// one byte is written to `wake` (a pipe the event loop polls), after which the app
-    /// calls [`Self::take_outcome`]. Errors only when the process cannot be started.
-    pub fn spawn(provider: Provider, instruction: &str, input: &str, wake: RawFd) -> Result<Job> {
+    /// Spawn provider running instruction over input. When the child finishes, the
+    /// job signals wake, a duplicate of the eventfd the event loop polls. Errors
+    /// only when the process cannot be started.
+    pub fn spawn(provider: Provider, instruction: &str, input: &str, wake: OwnedFd) -> Result<Job> {
         let scratch = Scratch::reserve()?;
         // A file-answer provider needs its output path chosen up front, so it can go
         // both into the command's args and into the job that reads it back.
@@ -579,7 +579,7 @@ impl Job {
         mut cmd: Command,
         program: &str,
         input: &str,
-        wake: RawFd,
+        wake: OwnedFd,
         scratch: Scratch,
         answer_path: Option<PathBuf>,
     ) -> Result<Job> {
@@ -640,7 +640,7 @@ impl Job {
                 Err(e) => Err(Error::msg(format!("sending the selection failed: {e}"))),
             };
             let _ = tx.send(result);
-            let _ = ffi::write_all(wake, &[1]);
+            ffi::event_signal(wake.as_raw_fd());
         });
 
         Ok(Job {
@@ -652,7 +652,7 @@ impl Job {
     }
 
     /// If the worker has posted its result, reap the child and return the outcome;
-    /// `None` while it is still running. Called after the wake pipe reports readable.
+    /// `None` while it is still running. Called after the wake reports readable.
     #[expect(
         clippy::disallowed_methods,
         reason = "the AI job's thread reaps its child"
@@ -813,39 +813,10 @@ fn fail_message(stderr: &str, summary: &str) -> String {
     }
 }
 
-/// A close-on-exec, non-blocking pipe the event loop polls: a finished [`Job`]
-/// writes a byte to the write end, and the loop drains the read end. Held for the
-/// app's lifetime, so one pipe serves every action (only one runs at a time).
-pub struct Wake {
-    read: std::os::fd::OwnedFd,
-    write: std::os::fd::OwnedFd,
-}
-
-impl Wake {
-    pub fn new() -> Result<Wake> {
-        let (read, write) = ffi::wake_pipe()?;
-        Ok(Wake { read, write })
-    }
-
-    /// The read end, for the poll set.
-    pub fn read_fd(&self) -> RawFd {
-        self.read.as_raw_fd()
-    }
-
-    /// The write end, handed to a worker thread to signal completion.
-    pub fn write_fd(&self) -> RawFd {
-        self.write.as_raw_fd()
-    }
-
-    /// Discard the wake byte(s), so the poll does not fire again on the same signal.
-    pub fn drain(&self) {
-        let _ = ffi::drain(self.read.as_raw_fd());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::ai::*;
+    use crate::lane::Wake;
 
     fn reassemble(spans: &[DiffSpan], keep: impl Fn(DiffKind) -> bool) -> String {
         spans
@@ -1081,17 +1052,29 @@ mod tests {
         assert!(cleared, "the child must not inherit ANTHROPIC_API_KEY");
     }
 
-    /// Poll the wake pipe, drain it, and take the job's outcome. Shared by the two
-    /// runtime round-trip tests.
-    fn await_outcome(job: &mut Job, wake: &Wake) -> Outcome {
-        use std::time::Duration;
-        let ready =
-            crate::platform::ffi::poll_readable(&[wake.read_fd()], Some(Duration::from_secs(5)))
-                .expect("poll the wake pipe");
-        assert_ne!(ready, 0, "the process should finish within the timeout");
+    /// Wait for the job's thread to signal the wake, and drain it.
+    fn await_wake(wake: &Wake) {
+        let mut poll = crate::platform::ffi::PollSet::new();
+        let slot = poll.add(wake.fd());
+        poll.wait(Some(std::time::Duration::from_secs(5)))
+            .expect("poll the wake");
+        assert!(
+            poll.readable(slot),
+            "the worker wakes the loop as the job ends"
+        );
         wake.drain();
+    }
+
+    /// Wait for the wake, then take the job's outcome. Shared by the runtime
+    /// round-trip tests.
+    fn await_outcome(job: &mut Job, wake: &Wake) -> Outcome {
+        await_wake(wake);
         job.take_outcome()
             .expect("the outcome is ready after the wake")
+    }
+
+    fn signal(wake: &Wake) -> OwnedFd {
+        wake.signal_fd().expect("a duplicate of the wake")
     }
 
     #[test]
@@ -1099,13 +1082,13 @@ mod tests {
         use std::process::Command;
 
         // `cat` echoes stdin to stdout: a real program that exercises the whole
-        // worker-thread, wake-pipe, and reap path without a network or a mock.
-        let wake = Wake::new().expect("wake pipe");
+        // worker-thread, wake, and reap path without a network or a mock.
+        let wake = Wake::new().expect("wake");
         let mut job = Job::spawn_command(
             Command::new("cat"),
             "cat",
             "round trip\n",
-            wake.write_fd(),
+            signal(&wake),
             Scratch::reserve().expect("a scratch file"),
             None,
         )
@@ -1133,12 +1116,12 @@ mod tests {
             "sh",
             &path.to_string_lossy(),
         ]);
-        let wake = Wake::new().expect("wake pipe");
+        let wake = Wake::new().expect("wake");
         let mut job = Job::spawn_command(
             cmd,
             "sh",
             "file answer\n",
-            wake.write_fd(),
+            signal(&wake),
             Scratch::reserve().expect("a scratch file"),
             Some(path),
         )
@@ -1160,12 +1143,12 @@ mod tests {
         std::fs::write(&path, b"stale answer").expect("plant a stale answer");
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "cat > /dev/null; echo session chatter"]);
-        let wake = Wake::new().expect("wake pipe");
+        let wake = Wake::new().expect("wake");
         let mut job = Job::spawn_command(
             cmd,
             "sh",
             "input\n",
-            wake.write_fd(),
+            signal(&wake),
             Scratch::reserve().expect("a scratch file"),
             Some(path.clone()),
         )
@@ -1180,7 +1163,6 @@ mod tests {
     #[test]
     fn a_dropped_job_removes_its_scratch_files() {
         use std::process::Command;
-        use std::time::Duration;
 
         // Escape on a running action drops the job: it must leave neither its stderr
         // file nor the answer file the tool had already written. Its own directory,
@@ -1191,12 +1173,12 @@ mod tests {
         // stdout after the kill, and the worker would wait out the whole sleep.
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
-        let wake = Wake::new().expect("wake pipe");
+        let wake = Wake::new().expect("wake");
         let job = Job::spawn_command(
             cmd,
             "sleep",
             "",
-            wake.write_fd(),
+            signal(&wake),
             Scratch::reserve_in(&dir).expect("a scratch file"),
             Some(answer.clone()),
         )
@@ -1213,15 +1195,8 @@ mod tests {
         assert!(!stderr.exists(), "a dropped job removes its stderr file");
         assert!(!answer.exists(), "a dropped job removes its answer file");
 
-        // The killed child's worker still writes its wake byte as it unwinds. Wait for
-        // it here, while this pipe is still open: the app holds one wake pipe for its
-        // whole life, but a test that returned first would close this one and let the
-        // fd number be recycled under the thread still holding it.
-        let ready =
-            crate::platform::ffi::poll_readable(&[wake.read_fd()], Some(Duration::from_secs(5)))
-                .expect("poll the wake pipe");
-        assert_ne!(ready, 0, "the worker wakes the loop as the job ends");
-        wake.drain();
+        // The killed child's worker still signals as it unwinds.
+        await_wake(&wake);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1233,7 +1208,7 @@ mod tests {
         dir
     }
 
-    /// A `sleep 30` job on its own wake pipe, for the tests that cancel one; sleep run
+    /// A `sleep 30` job on its own wake, for the tests that cancel one; sleep run
     /// directly for the reason `a_dropped_job_removes_its_scratch_files` gives.
     fn sleeping_job(wake: &Wake, dir: &Path) -> Job {
         let mut cmd = std::process::Command::new("sleep");
@@ -1242,33 +1217,18 @@ mod tests {
             cmd,
             "sleep",
             "",
-            wake.write_fd(),
+            signal(wake),
             Scratch::reserve_in(dir).expect("a scratch file"),
             None,
         )
         .expect("spawn sleep")
     }
 
-    /// Wait for a canceled job's worker to write its wake byte, while the pipe is still
-    /// open, for the reason `a_dropped_job_removes_its_scratch_files` gives.
-    fn await_wake(wake: &Wake) {
-        let ready = crate::platform::ffi::poll_readable(
-            &[wake.read_fd()],
-            Some(std::time::Duration::from_secs(5)),
-        )
-        .expect("poll the wake pipe");
-        assert_ne!(ready, 0, "the worker wakes the loop as the job ends");
-        wake.drain();
-    }
-
     #[test]
     fn overlapping_jobs_keep_their_own_scratch_files() {
         // Two jobs alive at once in one process, as the test harness runs them in
         // parallel: each gets its own files, and one's cleanup leaves the other's alone.
-        let (old_wake, new_wake) = (
-            Wake::new().expect("wake pipe"),
-            Wake::new().expect("wake pipe"),
-        );
+        let (old_wake, new_wake) = (Wake::new().expect("wake"), Wake::new().expect("wake"));
         let dir = private_dir("ai-overlap");
         let old = sleeping_job(&old_wake, &dir);
         let new = sleeping_job(&new_wake, &dir);
@@ -1302,13 +1262,13 @@ mod tests {
 
         // A job deletes its files when it reports and frees its name. Dropping it after
         // that must not delete them again: a newer job may hold the name by then.
-        let wake = Wake::new().expect("wake pipe");
+        let wake = Wake::new().expect("wake");
         let dir = private_dir("ai-late-drop");
         let mut done = Job::spawn_command(
             Command::new("cat"),
             "cat",
             "done\n",
-            wake.write_fd(),
+            signal(&wake),
             Scratch::reserve_in(&dir).expect("a scratch file"),
             None,
         )

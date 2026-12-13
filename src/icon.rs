@@ -17,10 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{config_dir, vault_name};
-use crate::file;
-use crate::platform::error::{Error, Result};
-use crate::render::image::{self, Image, Limits};
+use crate::config::vault_name;
 
 /// A chip's picture: the file it was pasted into, and the square of it the chip
 /// shows. The square is in the picture's own pixels, clamped into it when it is
@@ -33,44 +30,28 @@ pub struct VaultIcon {
     pub side: u32,
 }
 
-/// The folder the pasted icons are kept in, beside the config and the state file.
-/// `None` when the config directory does not resolve, and then an icon cannot be
-/// kept at all.
-fn icons_dir() -> Option<PathBuf> {
-    Some(config_dir()?.join("icons"))
+/// A chip's size in device pixels: the side of its square and the radius of its
+/// corners, which a baked picture is cut to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChipPx {
+    pub side: u32,
+    pub radius: u32,
 }
 
-/// Keep `bytes` as `vault`'s icon and describe the chip it makes.
-///
-/// The bytes are decoded first, so what is kept is a picture the editor can draw
-/// back rather than whatever was on the clipboard, and the dimension limits apply
-/// here as everywhere. One file per vault: the name is the vault's own plus a hash
-/// of its path, so two vaults called `notes` do not fight over it, and the extension
-/// follows what the bytes actually are.
-#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
-pub fn paste(vault: &Path, bytes: &[u8]) -> Result<VaultIcon> {
-    let image = Image::decode(bytes, Limits::default())?;
-    let ext = image::extension(bytes).ok_or_else(|| Error::msg("not a picture this reads"))?;
-    let dir = icons_dir().ok_or_else(|| Error::msg("no XDG_CONFIG_HOME or HOME to keep it in"))?;
-    std::fs::create_dir_all(&dir)?;
-    let source = dir.join(format!("{}.{ext}", icon_name(vault)));
-    file::save_atomic(&source, bytes)?;
-    let (x, y, side) = center_square(image.width, image.height);
-    Ok(VaultIcon { source, x, y, side })
+/// The folder the pasted icons are kept in, inside the config folder dir.
+pub fn folder(dir: &Path) -> PathBuf {
+    dir.join("icons")
 }
 
-/// Delete the file behind `icon`, for an icon being cleared or replaced. Best
-/// effort: a file already gone is the state wanted, and one that will not delete
-/// costs a stray picture in a folder, not a chip.
-#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
-pub fn discard(icon: &VaultIcon) {
-    let _ = std::fs::remove_file(&icon.source);
+/// The file name for vault's icon in a picture format named by ext.
+pub fn file_name(vault: &Path, ext: &str) -> String {
+    format!("{}.{ext}", icon_name(vault))
 }
 
 /// The biggest square in the middle of a `w` by `h` picture. A chip is square and a
 /// snip is whatever shape the pointer drew, so the middle is what it shows: the
 /// thing being snipped is what was being aimed at.
-fn center_square(w: u32, h: u32) -> (u32, u32, u32) {
+pub fn center_square(w: u32, h: u32) -> (u32, u32, u32) {
     let side = w.min(h);
     ((w - side) / 2, (h - side) / 2, side)
 }

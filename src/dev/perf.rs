@@ -349,6 +349,21 @@ fn measure() -> Result<Vec<Sample>> {
         damage.diff(&frame_list, &scrolled, WIDTH, HEIGHT).len()
     }));
 
+    // The frame loop's lane drain on an idle pass, which must not touch the
+    // allocator. One pass is a few nanoseconds, so a call is a hundred of them to
+    // stay above the gate's rounding.
+    let mut lanes = crate::lane::Lanes::start(None)?;
+    out.push(sample("lanes_empty_drain", 1_000, || {
+        let mut taken = 0u32;
+        for _ in 0..100 {
+            let mut pass = crate::lane::Pass::default();
+            while lanes.next_answer(&mut pass).is_some() {
+                taken += 1;
+            }
+        }
+        taken
+    }));
+
     // Image resampling: the area/bilinear pass that scales a source bitmap to a
     // display size. It is cached per (source, size), so it runs off the frame path;
     // this guards the resampler itself (now used for color-emoji glyph strikes).

@@ -144,6 +144,8 @@ unsafe extern "C" {
     fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
     fn recvmsg(sockfd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
     fn pipe2(pipefd: *mut c_int, flags: c_int) -> c_int;
+    #[link_name = "eventfd"]
+    fn eventfd_raw(initval: c_uint, flags: c_int) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
@@ -258,55 +260,81 @@ struct PollFd {
     revents: c_short,
 }
 
-/// poll_io waiting on reading alone.
-#[cfg(test)]
-pub fn poll_readable(fds: &[RawFd], timeout: Option<Duration>) -> Result<u32> {
-    poll_io(fds, 0, timeout).map(|(readable, _)| readable)
+/// A set of descriptors to wait on together. The event loop rebuilds it each pass
+/// (clear keeps the capacity, so an idle wait allocates nothing) and asks afterwards
+/// which slots woke it.
+#[derive(Default)]
+pub struct PollSet {
+    fds: Vec<PollFd>,
 }
 
-/// Block until one of fds is readable (or errored or hung up), one whose bit is
-/// set in writable has room to write, or timeout elapses; None waits
-/// indefinitely. Returns two bitmasks, readable and then writable, whose bit i is
-/// set when fds[i] is, so the caller handles exactly the ready ones. An
-/// interrupting signal returns empty masks, which the event loop treats as a
-/// timeout: it services its timers and polls again.
-pub fn poll_io(fds: &[RawFd], writable: u32, timeout: Option<Duration>) -> Result<(u32, u32)> {
-    assert!(fds.len() <= 32, "poll_io handles at most 32 fds");
-    let mut pollfds = [PollFd {
-        fd: -1,
-        events: 0,
-        revents: 0,
-    }; 32];
-    for (i, (slot, &fd)) in pollfds.iter_mut().zip(fds).enumerate() {
-        slot.fd = fd;
-        slot.events = POLLIN;
-        if writable & (1 << i) != 0 {
-            slot.events |= POLLOUT;
+impl PollSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop every registered descriptor, keeping the capacity.
+    pub fn clear(&mut self) {
+        self.fds.clear();
+    }
+
+    /// Register fd for reading, returning the slot readable answers for.
+    pub fn add(&mut self, fd: RawFd) -> usize {
+        self.push(fd, POLLIN)
+    }
+
+    /// Register fd for reading and for room to write, returning the slot readable
+    /// and writable answer for.
+    pub fn add_writable(&mut self, fd: RawFd) -> usize {
+        self.push(fd, POLLIN | POLLOUT)
+    }
+
+    fn push(&mut self, fd: RawFd, events: c_short) -> usize {
+        self.fds.push(PollFd {
+            fd,
+            events,
+            revents: 0,
+        });
+        self.fds.len() - 1
+    }
+
+    /// Block until a registered descriptor is ready or timeout passes; None, or a
+    /// timeout past what the clock can hold, waits indefinitely. A signal resumes the
+    /// wait for what is left of the timeout.
+    pub fn wait(&mut self, timeout: Option<Duration>) -> Result<()> {
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        for slot in &mut self.fds {
+            slot.revents = 0;
+        }
+        loop {
+            let ms = match deadline {
+                None => -1,
+                Some(deadline) => poll_ms(deadline.saturating_duration_since(Instant::now())),
+            };
+            // SAFETY: fds holds len initialized entries and is exclusively borrowed
+            // for the call, which writes only their revents.
+            let n = unsafe { poll(self.fds.as_mut_ptr(), self.fds.len() as c_ulong, ms) };
+            if n >= 0 {
+                return Ok(());
+            }
+            if errno() != EINTR {
+                return Err(Error::msg(format!("poll failed: errno {}", errno())));
+            }
         }
     }
-    let ms = match timeout {
-        None => -1,
-        Some(d) => poll_ms(d),
-    };
-    // SAFETY: pollfds is a valid array of fds.len() entries; poll reads events
-    // and writes revents on the first nfds of them.
-    let n = unsafe { poll(pollfds.as_mut_ptr(), fds.len() as c_ulong, ms) };
-    if n < 0 {
-        if errno() == EINTR {
-            return Ok((0, 0));
-        }
-        return Err(Error::msg(format!("poll failed: errno {}", errno())));
+
+    /// Whether slot woke the last wait with something to read. Hang-up and error
+    /// count: the read that follows reports them.
+    pub fn readable(&self, slot: usize) -> bool {
+        self.fds
+            .get(slot)
+            .is_some_and(|p| p.revents & (POLLIN | POLLHUP | POLLERR) != 0)
     }
-    let (mut readable, mut room) = (0u32, 0u32);
-    for (i, slot) in pollfds.iter().take(fds.len()).enumerate() {
-        if slot.revents & (POLLIN | POLLERR | POLLHUP) != 0 {
-            readable |= 1 << i;
-        }
-        if slot.revents & POLLOUT != 0 {
-            room |= 1 << i;
-        }
+
+    /// Whether slot, registered with add_writable, woke the last wait with room.
+    pub fn writable(&self, slot: usize) -> bool {
+        self.fds.get(slot).is_some_and(|p| p.revents & POLLOUT != 0)
     }
-    Ok((readable, room))
 }
 
 /// A poll timeout in milliseconds, rounded up so the wait never ends early, and
@@ -582,31 +610,38 @@ pub fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     Ok((read_end, write_end))
 }
 
-/// Create a close-on-exec, non-blocking pipe, returning `(read_end, write_end)`.
-/// A worker thread writes a byte to the write end to wake the event loop, which
-/// polls the read end and drains it; the non-blocking read end lets [`drain`] read
-/// once without risking a block on a spurious wake.
-pub fn wake_pipe() -> Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as c_int; 2];
-    // SAFETY: fds is a live 2-element array the call fills in.
-    let rc = unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) };
-    if rc < 0 {
-        return Err(Error::msg(format!("pipe2 failed: errno {}", errno())));
+/// Create a close-on-exec, non-blocking eventfd: a counter another thread bumps with
+/// event_signal to make a poll on it fire, which is how a worker wakes an event loop
+/// parked in PollSet::wait.
+pub fn eventfd() -> Result<OwnedFd> {
+    // SAFETY: the call takes no pointers; a negative return is checked below.
+    let fd = unsafe { eventfd_raw(0, O_CLOEXEC | O_NONBLOCK) };
+    if fd < 0 {
+        return Err(Error::msg(format!("eventfd failed: errno {}", errno())));
     }
-    // SAFETY: both fds are fresh and owned.
-    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    Ok((read_end, write_end))
+    // SAFETY: the fd is fresh and owned.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Discard whatever is readable on `fd` in one read, for a wake pipe going from an
-/// edge back to empty. The fd is non-blocking, so a read finding it already empty
-/// (EAGAIN) is not an error.
-pub fn drain(fd: RawFd) -> Result<()> {
-    let mut buf = [0u8; 64];
-    // A short read leaves the pipe empty; a full one may have more queued.
-    while read_once(fd, &mut buf)? == Some(buf.len()) {}
-    Ok(())
+/// Bump an eventfd's counter, waking whoever polls it. Safe from any thread. A full
+/// counter (2^64 signals with no reader) is the only failure, and nothing useful
+/// follows from it.
+pub fn event_signal(fd: RawFd) {
+    let one: u64 = 1;
+    // SAFETY: an 8-byte write of a live local, the width an eventfd takes.
+    unsafe {
+        let _ = write(fd, (&one as *const u64).cast::<c_void>(), 8);
+    }
+}
+
+/// Reset an eventfd's counter, so a poll on it does not fire again for signals
+/// already serviced. An already-zero counter answers EAGAIN, which is not an error.
+pub fn event_drain(fd: RawFd) {
+    let mut count = 0u64;
+    // SAFETY: an 8-byte read into a live local, the eventfd's own width.
+    unsafe {
+        let _ = read(fd, (&mut count as *mut u64).cast::<c_void>(), 8);
+    }
 }
 
 /// One read of fd into buf, restarted when a signal interrupts it: the byte count,
@@ -1155,7 +1190,9 @@ fn parse_cmsgs(cbuf: &CmsgBuf, controllen: usize, out: &mut Vec<OwnedFd>) {
 /// exactly then, so a zero-timeout poll reads the state without waiting.
 #[cfg(test)]
 pub(crate) fn fd_is_signaled(fd: RawFd) -> bool {
-    matches!(poll_readable(&[fd], Some(Duration::ZERO)), Ok(1))
+    let mut set = PollSet::new();
+    let slot = set.add(fd);
+    set.wait(Some(Duration::ZERO)).is_ok() && set.readable(slot)
 }
 
 /// The first usable DRM render node, or `None` on a machine without one, so a
@@ -1211,17 +1248,58 @@ mod tests {
         let fd = ours.as_raw_fd();
         let chunk = [0u8; 4096];
         while send_some(fd, &chunk, &[]).expect("send").is_some() {}
-        let quick = Some(Duration::from_millis(10));
-        assert_eq!(
-            poll_io(&[fd], 0b1, quick).expect("poll"),
-            (0, 0),
-            "no room yet"
-        );
+        let mut set = PollSet::new();
+        let slot = set.add_writable(fd);
+        set.wait(Some(Duration::from_millis(10))).expect("poll");
+        assert!(!set.readable(slot) && !set.writable(slot), "no room yet");
         theirs.set_nonblocking(true).expect("non-blocking peer");
         let mut buf = [0u8; 65536];
         while theirs.read(&mut buf).is_ok_and(|n| n > 0) {}
-        let (_, room) = poll_io(&[fd], 0b1, Some(Duration::from_secs(5))).expect("poll");
-        assert_eq!(room, 0b1, "room again once the peer read");
+        set.wait(Some(Duration::from_secs(5))).expect("poll");
+        assert!(set.writable(slot), "room again once the peer read");
+    }
+
+    #[test]
+    fn a_signal_makes_the_poll_return_and_a_drain_quiets_it() {
+        let wake = eventfd().expect("eventfd");
+        let signal = wake.try_clone().expect("a duplicate");
+        let mut poll = PollSet::new();
+        let slot = poll.add(wake.as_raw_fd());
+        event_signal(signal.as_raw_fd());
+        event_signal(signal.as_raw_fd());
+        poll.wait(Some(Duration::from_secs(10))).expect("poll");
+        assert!(poll.readable(slot), "a signal wakes the poll");
+        event_drain(wake.as_raw_fd());
+        poll.wait(Some(Duration::ZERO)).expect("poll");
+        assert!(!poll.readable(slot), "one drain clears every signal");
+        // Draining an empty count is not an error, and leaves it quiet.
+        event_drain(wake.as_raw_fd());
+        poll.wait(Some(Duration::ZERO)).expect("poll");
+        assert!(!poll.readable(slot));
+    }
+
+    #[test]
+    fn poll_set_reports_write_readiness_only_when_asked() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        let mut poll = PollSet::new();
+        let slot = poll.add(ours.as_raw_fd());
+        poll.wait(Some(Duration::ZERO)).expect("poll");
+        assert!(!poll.writable(slot), "room to write is not asked for");
+        assert!(!poll.readable(slot));
+        poll.clear();
+        let slot = poll.add_writable(ours.as_raw_fd());
+        poll.wait(Some(Duration::ZERO)).expect("poll");
+        assert!(poll.writable(slot), "an empty socket has room");
+    }
+
+    #[test]
+    fn a_timeout_past_the_clock_waits_for_the_fd() {
+        let wake = eventfd().expect("eventfd");
+        event_signal(wake.as_raw_fd());
+        let mut poll = PollSet::new();
+        let slot = poll.add(wake.as_raw_fd());
+        poll.wait(Some(Duration::MAX)).expect("poll");
+        assert!(poll.readable(slot));
     }
 
     #[test]
@@ -1230,8 +1308,10 @@ mod tests {
         // Between two whole milliseconds, where a truncating conversion wakes early.
         let timeout = Duration::from_micros(1500);
         let started = Instant::now();
-        let ready = poll_readable(&[read_end.as_raw_fd()], Some(timeout)).expect("poll");
-        assert_eq!(ready, 0, "nothing to read");
+        let mut set = PollSet::new();
+        let slot = set.add(read_end.as_raw_fd());
+        set.wait(Some(timeout)).expect("poll");
+        assert!(!set.readable(slot), "nothing to read");
         assert!(
             started.elapsed() >= timeout,
             "woke after {:?}",

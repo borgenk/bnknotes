@@ -1,6 +1,6 @@
 //! App configuration, gathered in one place. [`Config::default`] holds the
-//! built-in values and [`Config::load`] replaces what the config file names at
-//! startup.
+//! built-in values and [`parse`] lays over them what the config file names, which
+//! the state lane reads at startup.
 //!
 //! The file is `$XDG_CONFIG_HOME/bnknotes/config` (else `~/.config/bnknotes/config`),
 //! in a line-based format: one `field value` per line, `#` comments and blank
@@ -17,9 +17,10 @@
 //! Nothing here is fatal: a missing, oversized, or unreadable file leaves the
 //! defaults standing, because a bad config must never stop the editor opening.
 //!
-//! [`add_vault`] is the one write, for the rail's "Save as vault". It appends a
-//! line to the file as it is on disk rather than re-encoding the config, so the
-//! comments, the ordering, and any field this version does not know all survive.
+//! The one write is the rail's "Save as vault", made on the state lane. It appends
+//! a [`vault_line`] to the file as it is on disk rather than re-encoding the config,
+//! so the comments, the ordering, and any field this version does not know all
+//! survive.
 //!
 //! This module also owns the [`Default`] for the portable [`FontConfig`] type:
 //! the concrete font families are this app's choice, so they live here rather than
@@ -28,24 +29,24 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::icon::VaultIcon;
+use crate::icon::{ChipPx, VaultIcon};
 use crate::platform::error::{Error, Result};
 use crate::platform::freetype::FontConfig;
 use crate::theme::VAULT_COLORS;
 
-const FILENAME: &str = "config";
-/// Sibling of the config file, flock'd for the duration of an [`add_vault`] so two
-/// bnknotes saving a vault at once serialize their read-append-write.
-const LOCK_FILENAME: &str = "config.lock";
+pub(crate) const FILENAME: &str = "config";
+/// Sibling of the config file, flock'd while a vault is appended so two bnknotes
+/// saving a vault at once serialize their read-append-write.
+pub(crate) const LOCK_FILENAME: &str = "config.lock";
 
 /// Largest config file read or appended to. The config is a handful of short
 /// lines; anything this size is not one, and refusing to load it beats reading a
 /// pasted note into memory line by line.
-const CONFIG_MAX_BYTES: u64 = 64 * 1024;
+pub(crate) const CONFIG_MAX_BYTES: u64 = 64 * 1024;
 
 /// Most vaults the config can name. The rail draws them in one column, and the
 /// list is input-fed, so it is bounded on the way in rather than truncated after.
-const MAX_VAULTS: usize = 64;
+pub(crate) const MAX_VAULTS: usize = 64;
 
 /// A notes vault: a root directory the editor roots its file tree and every note
 /// reference (images, wikilink embeds) against. Its name is the last component of
@@ -71,6 +72,14 @@ pub struct Vault {
     /// baked (see the app's icon syncing). Derived, like the initials, rather than
     /// worked out per frame: a chip is drawn far more often than its icon changes.
     pub icon_keys: Option<IconKeys>,
+    /// Counts the pictures this chip has worn, so a bake asked for one it has since
+    /// put down is known when it lands.
+    pub icon_epoch: u64,
+    /// The bake in flight: the picture's epoch and the chip size it was asked at.
+    pub baking: Option<(u64, ChipPx)>,
+    /// The last paste or clear asked for this chip. An answer to an earlier one is
+    /// dropped, since the later one decides the picture.
+    pub icon_op: u64,
 }
 
 /// What a chip's picture is drawn from: the bitmap it wears, and the one it wears
@@ -109,6 +118,9 @@ impl Vault {
             kind,
             icon: None,
             icon_keys: None,
+            icon_epoch: 0,
+            baking: None,
+            icon_op: 0,
         }
     }
 
@@ -117,6 +129,30 @@ impl Vault {
     pub fn set_icon(&mut self, icon: Option<VaultIcon>) {
         self.icon = icon;
         self.icon_keys = None;
+        self.icon_epoch += 1;
+        self.baking = None;
+    }
+
+    /// The picture to bake at px and its epoch, when the chip wears one with no
+    /// bitmaps and no bake of it at px is in flight.
+    pub fn bake_wanted(&self, px: ChipPx) -> Option<(&VaultIcon, u64)> {
+        let icon = self.icon.as_ref()?;
+        let wanted = self.icon_keys.is_none() && self.baking != Some((self.icon_epoch, px));
+        wanted.then_some((icon, self.icon_epoch))
+    }
+
+    pub fn bake_sent(&mut self, epoch: u64, px: ChipPx) {
+        self.baking = Some((epoch, px));
+    }
+
+    /// A bake answered for the picture of epoch at px, with the chips now at now.
+    /// True when it is the picture the chip wears at the size it is drawn and the
+    /// chip has no bitmaps yet.
+    pub fn bake_landed(&mut self, epoch: u64, px: ChipPx, now: ChipPx) -> bool {
+        if self.baking == Some((epoch, px)) {
+            self.baking = None;
+        }
+        self.icon.is_some() && self.icon_keys.is_none() && epoch == self.icon_epoch && px == now
     }
 }
 
@@ -185,11 +221,6 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config").join("bnknotes"))
 }
 
-/// Path to the config file, `None` when the config directory does not resolve.
-pub fn config_path() -> Option<PathBuf> {
-    Some(config_dir()?.join(FILENAME))
-}
-
 /// Resolve a path from the config file or the command line to the absolute one the
 /// vault list compares against, so a vault named two ways (a relative ".", a
 /// symlink, a trailing slash) is one entry and not two. A path that does not
@@ -203,56 +234,10 @@ pub fn resolve_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-impl Config {
-    /// The configuration for this run: the built-in defaults with whatever the
-    /// config file names laid over them. Never fails, and says why when it falls
-    /// back, since the editor has to open either way.
-    pub fn load() -> Self {
-        match config_path() {
-            Some(path) => load_from(&path),
-            None => Config::default(),
-        }
-    }
-}
-
-/// Read and parse the config at `path`. A file that is not there is the common
-/// case and stays silent; one that cannot be read, or is too big to be a config,
-/// logs and leaves the defaults standing.
-fn load_from(path: &Path) -> Config {
-    match read_config(path) {
-        Ok(Some(text)) => parse(&text),
-        Ok(None) => Config::default(),
-        Err(e) => {
-            eprintln!("bnknotes: ignoring config {}: {e}", path.display());
-            Config::default()
-        }
-    }
-}
-
-/// The config file's text, `None` when there is no file yet. The size is checked
-/// against [`CONFIG_MAX_BYTES`] before the read allocates, so a huge file (a note
-/// saved over the config by accident) is refused rather than read in.
-#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
-fn read_config(path: &Path) -> Result<Option<String>> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > CONFIG_MAX_BYTES => {
-            return Err(Error::msg("config file is too large to be a config"));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// Parse config text over the built-in defaults: a field the file does not name
 /// keeps the value [`Config::default`] gave it, so a config naming one thing does
 /// not blank the rest.
-fn parse(text: &str) -> Config {
+pub(crate) fn parse(text: &str) -> Config {
     Config {
         vaults: vaults(vault_paths(text)),
         ai: ai_config(text),
@@ -285,9 +270,9 @@ fn ai_config(text: &str) -> AiConfig {
 }
 
 /// The vault paths a config's text names, in file order: resolved, deduplicated,
-/// and capped at [`MAX_VAULTS`]. Shared by [`parse`] and [`add_vault_to`], which
-/// has to know whether a vault is already named before it appends one.
-fn vault_paths(text: &str) -> Vec<PathBuf> {
+/// and capped at [`MAX_VAULTS`]. Shared by [`parse`] and the append, which has to
+/// know whether a vault is already named before it adds one.
+pub(crate) fn vault_paths(text: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -316,48 +301,11 @@ fn vault_paths(text: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// Name `vault` in the config file, the rail's "Save as vault", creating the file
-/// and its directory when this is the first one. `vault` is a resolved path (see
-/// [`resolve_path`]), which is what makes "the config already names it" answerable;
-/// a vault it does name is left alone rather than repeated.
-///
-/// The line is appended to the file as it is on disk, so the user's comments,
-/// ordering, and any field this version does not read survive untouched; a save
-/// that re-encoded the config would quietly eat all three.
-#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
-pub fn add_vault(vault: &Path) -> Result<()> {
-    let path =
-        config_path().ok_or_else(|| Error::msg("no XDG_CONFIG_HOME or HOME to save into"))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    add_vault_to(&path, vault)
-}
-
-/// The core of [`add_vault`], taking the config path so it can be tested against a
-/// temp file. The read, append, and atomic write run under the lock, so a second
-/// bnknotes saving a vault at the same moment does not lose one of the two.
-fn add_vault_to(path: &Path, vault: &Path) -> Result<()> {
-    let line = vault_line(vault)?;
-    let _lock = crate::file::FileLock::acquire(&path.with_file_name(LOCK_FILENAME));
-    let mut text = read_config(path)?.unwrap_or_default();
-    if vault_paths(&text).iter().any(|p| p == vault) {
-        return Ok(());
-    }
-    // A config whose last line has no break of its own would otherwise swallow the
-    // new field onto the end of it.
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&line);
-    crate::file::save_atomic(path, text.as_bytes())
-}
-
 /// The `vault <path>` line for `vault`, or an error when the path cannot survive a
 /// round trip through the line format: the format has no escaping, so a path that
 /// is not UTF-8, or that a newline or edge whitespace would break or trim, has no
 /// line that reads back as the same path.
-fn vault_line(vault: &Path) -> Result<String> {
+pub(crate) fn vault_line(vault: &Path) -> Result<String> {
     let path = vault
         .to_str()
         .ok_or_else(|| Error::msg("cannot save a vault whose path is not valid UTF-8"))?;
@@ -394,7 +342,7 @@ fn expand_tilde_in(path: &str, home: Option<&OsStr>) -> PathBuf {
 }
 
 /// The editor's configurable settings: the built-in defaults, with what the config
-/// file names laid over them by [`Config::load`].
+/// file names laid over them by [`parse`].
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Which fonts the editor opens for prose and code.
@@ -810,110 +758,55 @@ mod tests {
         assert_eq!(resolve_path(p), p);
     }
 
-    /// A scratch directory under the system temp dir, unique per test name so the
-    /// parallel test runner does not collide two file-backed configs.
-    fn tmp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-config-{}-{}", std::process::id(), name));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
+    fn icon(source: &str) -> VaultIcon {
+        VaultIcon {
+            source: PathBuf::from(source),
+            x: 0,
+            y: 0,
+            side: 10,
+        }
     }
 
-    /// Write `text` as the config in a scratch dir, returning its path.
-    fn config_with(name: &str, text: &str) -> PathBuf {
-        let path = tmp_dir(name).join(FILENAME);
-        std::fs::write(&path, text).expect("write config");
-        path
-    }
+    const PX: ChipPx = ChipPx {
+        side: 34,
+        radius: 8,
+    };
 
     #[test]
-    fn add_vault_writes_the_first_one_into_a_config_that_is_not_there_yet() {
-        let path = tmp_dir("first").join(FILENAME);
-        let _ = std::fs::remove_file(&path);
-        add_vault_to(&path, Path::new("/home/user/notes")).expect("add");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            "vault /home/user/notes\n"
+    fn a_bake_for_a_replaced_icon_is_dropped() {
+        let mut v = Vault::new(PathBuf::from("/v"), 0, VaultKind::Saved);
+        v.set_icon(Some(icon("/a.png")));
+        let (_, first) = v.bake_wanted(PX).expect("a picture without bitmaps");
+        v.bake_sent(first, PX);
+        assert!(v.bake_wanted(PX).is_none(), "one bake of it in flight");
+        v.set_icon(Some(icon("/b.png")));
+        let (_, second) = v.bake_wanted(PX).expect("the new picture asks for its own");
+        v.bake_sent(second, PX);
+        assert!(
+            !v.bake_landed(first, PX, PX),
+            "the old picture's bake is dropped"
         );
+        assert!(v.bake_landed(second, PX, PX));
     }
 
     #[test]
-    fn add_vault_appends_and_leaves_the_rest_of_the_file_alone() {
-        // The whole point of appending: a user's comments, their ordering, and a
-        // field this version does not read all survive being written to.
-        let before = "# my vaults\nvault /home/user/notes\n\nfuture_option whatever\n";
-        let path = config_with("append", before);
-        add_vault_to(&path, Path::new("/home/user/work")).expect("add");
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            format!("{before}vault /home/user/work\n")
+    fn a_bake_for_a_size_the_chips_left_is_dropped_and_asked_again() {
+        let bigger = ChipPx {
+            side: 51,
+            radius: 12,
+        };
+        let mut v = Vault::new(PathBuf::from("/v"), 0, VaultKind::Saved);
+        v.set_icon(Some(icon("/a.png")));
+        let (_, epoch) = v.bake_wanted(PX).expect("a picture without bitmaps");
+        v.bake_sent(epoch, PX);
+        assert!(v.bake_wanted(bigger).is_some(), "a new size asks again");
+        v.bake_sent(epoch, bigger);
+        assert!(!v.bake_landed(epoch, PX, bigger), "the old size is dropped");
+        assert!(
+            v.bake_wanted(bigger).is_none(),
+            "the new size is still in flight"
         );
-    }
-
-    #[test]
-    fn add_vault_does_not_run_onto_a_last_line_without_a_break() {
-        let path = config_with("nobreak", "vault /home/user/notes");
-        add_vault_to(&path, Path::new("/home/user/work")).expect("add");
-        assert_eq!(
-            parsed(&std::fs::read_to_string(&path).expect("read")),
-            [
-                PathBuf::from("/home/user/notes"),
-                PathBuf::from("/home/user/work")
-            ]
-        );
-    }
-
-    #[test]
-    fn add_vault_leaves_a_vault_the_config_already_names() {
-        let before = "vault /home/user/notes\n";
-        let path = config_with("dup", before);
-        add_vault_to(&path, Path::new("/home/user/notes")).expect("add");
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
-    }
-
-    #[test]
-    fn add_vault_then_load_reads_it_back() {
-        let path = tmp_dir("roundtrip").join(FILENAME);
-        let _ = std::fs::remove_file(&path);
-        add_vault_to(&path, Path::new("/home/user/notes")).expect("add");
-        add_vault_to(&path, Path::new("/home/user/work")).expect("add");
-        let vaults = load_from(&path).vaults;
-        assert_eq!(
-            vaults.iter().map(|v| v.path.clone()).collect::<Vec<_>>(),
-            [
-                PathBuf::from("/home/user/notes"),
-                PathBuf::from("/home/user/work")
-            ]
-        );
-        // Read back from the config, both are saved vaults, not temporary ones.
-        assert!(vaults.iter().all(|v| v.kind == VaultKind::Saved));
-    }
-
-    #[test]
-    fn add_vault_refuses_a_path_the_line_format_cannot_hold() {
-        // No escaping in the format, so a path a parse could not read back is an
-        // error rather than a line that silently names another directory.
-        let path = tmp_dir("unwritable").join(FILENAME);
-        let _ = std::fs::remove_file(&path);
-        assert!(add_vault_to(&path, Path::new("/home/user/two\nlines")).is_err());
-        assert!(add_vault_to(&path, Path::new("/home/user/padded ")).is_err());
-        assert!(add_vault_to(&path, Path::new("")).is_err());
-        // None of them left a config behind.
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn load_from_a_missing_config_is_the_defaults() {
-        let path = tmp_dir("missing").join("not-written");
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(load_from(&path).vaults, Config::default().vaults);
-    }
-
-    #[test]
-    fn load_from_an_oversized_config_is_the_defaults() {
-        // A note saved over the config by accident is refused, not read in.
-        let path = config_with("huge", &"# padding\n".repeat(CONFIG_MAX_BYTES as usize));
-        assert_eq!(load_from(&path).vaults, Config::default().vaults);
+        assert!(v.bake_landed(epoch, bigger, bigger));
     }
 
     #[test]

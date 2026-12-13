@@ -38,6 +38,7 @@ mod fold;
 mod frontmatter;
 mod icon;
 mod keymap;
+mod lane;
 mod layout;
 mod markdown;
 mod menu;

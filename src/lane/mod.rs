@@ -1,0 +1,622 @@
+//! Worker lanes: the threads that make the editor's storage calls, so the frame
+//! thread never waits on storage or another process. A lane is a thread, a bounded
+//! request queue, an answer queue and a core that serves one request at a time.
+//!
+//!   frame thread                         lane thread
+//!   ------------                         -----------
+//!   send(tag, request) --[requests]-->   recv, Call::begin(tag)
+//!                                        core.serve(request)
+//!   next_answer(pass)  <--[answers]---   send(answer), signal the wake
+//!   poll wakes on the eventfd            Call::end, recv the next
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the lanes are where storage calls and blocking waits run"
+)]
+
+pub(crate) mod state;
+
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::platform::error::{Error, Result};
+use crate::platform::ffi;
+
+/// How long one call for a vault the user has left may run before its lane is
+/// replaced. Replacing is safe at any moment, so this only decides how long a
+/// switch waits behind storage that stopped answering.
+const HELD_AFTER: Duration = Duration::from_secs(2);
+
+/// Most retired threads one lane may have running. Each stands for a vault left
+/// on storage that stopped answering; past this a switch waits for the lane.
+const MAX_RETIRED: usize = 4;
+
+/// Most answers taken from one lane in one pass of the frame loop, so a lane with a
+/// long backlog cannot hold off input and painting.
+const ANSWERS_PER_PASS: usize = 64;
+
+/// The eventfd the lanes signal after each answer. The frame thread owns it and
+/// polls it; each lane thread and AI job holds a duplicate to signal through.
+pub(crate) struct Wake {
+    fd: OwnedFd,
+    /// Answers the lanes have queued and the frame thread has not taken. A lane
+    /// counts an answer before it queues it, so the count is never below what is
+    /// queued, and a pass that reads zero has nothing to take from any lane.
+    queued: Arc<AtomicUsize>,
+}
+
+impl Wake {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            fd: ffi::eventfd()?,
+            queued: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// The descriptor to poll.
+    pub fn fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// A duplicate for another thread to signal through. It stays valid however
+    /// long that thread outlives this Wake.
+    pub fn signal_fd(&self) -> Result<OwnedFd> {
+        Ok(self.fd.try_clone()?)
+    }
+
+    pub fn signal(&self) {
+        ffi::event_signal(self.fd.as_raw_fd());
+    }
+
+    /// Reset the count, so the poll stops reporting signals already acted on.
+    pub fn drain(&self) {
+        ffi::event_drain(self.fd.as_raw_fd());
+    }
+}
+
+/// What a lane's thread runs: one request in, its answers out through answer, in
+/// order. A core answers every request it is given at least once, ending with its
+/// terminal answer.
+pub(crate) trait Core: Send + 'static {
+    type Request: Send + 'static;
+    type Answer: Send + 'static;
+
+    fn serve(&mut self, request: Self::Request, answer: &mut dyn FnMut(Self::Answer));
+}
+
+/// A request and the vault generation it was made under.
+struct Tagged<R> {
+    tag: u64,
+    request: R,
+}
+
+/// The call a lane thread is in, published for the frame thread's held check: the
+/// tag of its request, and when the call began as nanoseconds after the lane's
+/// epoch plus one. Zero is an idle thread.
+#[derive(Default)]
+struct Call {
+    tag: AtomicU64,
+    began: AtomicU64,
+}
+
+impl Call {
+    fn begin(&self, tag: u64, epoch: Instant) {
+        let nanos = u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
+        self.tag.store(tag, Ordering::SeqCst);
+        self.began.store(nanos + 1, Ordering::SeqCst);
+    }
+
+    fn end(&self) {
+        self.began.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether the call in progress was made under a generation older than current
+    /// and has run HELD_AFTER. The start is read on both sides of the tag, so two
+    /// calls are not mistaken for one long one.
+    fn held(&self, epoch: Instant, now: Instant, current: u64) -> bool {
+        let began = self.began.load(Ordering::SeqCst);
+        let tag = self.tag.load(Ordering::SeqCst);
+        if began == 0 || self.began.load(Ordering::SeqCst) != began || tag >= current {
+            return false;
+        }
+        let start = epoch + Duration::from_nanos(began - 1);
+        now.saturating_duration_since(start) >= HELD_AFTER
+    }
+}
+
+/// Counts a lane's running threads, and lowers the count as the thread ends.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One lane as the frame thread holds it: the sending end of its thread's request
+/// queue, the receiving end of the answer queue every thread of the lane shares,
+/// and what it takes to start a thread again.
+pub(crate) struct Lane<C: Core> {
+    name: &'static str,
+    capacity: usize,
+    make: Box<dyn Fn() -> C>,
+    requests: SyncSender<Tagged<C::Request>>,
+    answer_tx: SyncSender<C::Answer>,
+    answers: Receiver<C::Answer>,
+    /// A duplicate of the wake, cloned again for each thread started.
+    wake: OwnedFd,
+    queued: Arc<AtomicUsize>,
+    call: Arc<Call>,
+    /// The lane's running threads: the current one plus the retired ones still
+    /// working through their backlog.
+    threads: Arc<AtomicUsize>,
+    epoch: Instant,
+}
+
+impl<C: Core> Lane<C> {
+    /// Start the lane's thread, named name, with a request queue of capacity and an
+    /// answer queue of answers. make builds the core, here and again for every
+    /// thread a replacement starts, so a new thread starts with fresh state.
+    pub fn start(
+        name: &'static str,
+        capacity: usize,
+        answers: usize,
+        wake: &Wake,
+        make: impl Fn() -> C + 'static,
+    ) -> Result<Self> {
+        let (requests, queue) = mpsc::sync_channel(capacity);
+        let (answer_tx, answers) = mpsc::sync_channel(answers);
+        let lane = Self {
+            name,
+            capacity,
+            make: Box::new(make),
+            requests,
+            answer_tx,
+            answers,
+            wake: wake.signal_fd()?,
+            queued: wake.queued.clone(),
+            call: Arc::new(Call::default()),
+            threads: Arc::new(AtomicUsize::new(0)),
+            epoch: Instant::now(),
+        };
+        lane.spawn(queue, lane.call.clone())
+            .map_err(|e| Error::msg(format!("could not start the {name} lane: {e}")))?;
+        Ok(lane)
+    }
+
+    /// Start one thread serving queue. The handle is dropped: a lane thread is never
+    /// joined, and it ends when its queue is closed and empty.
+    fn spawn(&self, queue: Receiver<Tagged<C::Request>>, call: Arc<Call>) -> Result<()> {
+        let mut core = (self.make)();
+        let answers = self.answer_tx.clone();
+        let queued = self.queued.clone();
+        let wake = self.wake.try_clone()?;
+        let threads = self.threads.clone();
+        let epoch = self.epoch;
+        threads.fetch_add(1, Ordering::SeqCst);
+        let live = Live(threads);
+        thread::Builder::new()
+            .name(self.name.to_string())
+            .spawn(move || {
+                let _live = live;
+                while let Ok(Tagged { tag, request }) = queue.recv() {
+                    call.begin(tag, epoch);
+                    core.serve(request, &mut |answer| {
+                        queued.fetch_add(1, Ordering::SeqCst);
+                        // The answer queue closes only when the editor is exiting.
+                        if answers.send(answer).is_ok() {
+                            ffi::event_signal(wake.as_raw_fd());
+                        } else {
+                            queued.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    });
+                    call.end();
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Queue request, made under vault generation tag. A full queue hands it back:
+    /// it was not accepted, and nothing will answer it.
+    pub fn send(&self, tag: u64, request: C::Request) -> std::result::Result<(), C::Request> {
+        self.requests
+            .try_send(Tagged { tag, request })
+            .map_err(|e| match e {
+                TrySendError::Full(t) | TrySendError::Disconnected(t) => t.request,
+            })
+    }
+
+    /// The next answer waiting, if any.
+    pub fn try_answer(&self) -> Option<C::Answer> {
+        self.answers.try_recv().ok()
+    }
+
+    /// Whether the current thread is inside a call made under a generation older
+    /// than current that has run past the held limit by now.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the vault-tagged lanes are replaced")
+    )]
+    pub fn held(&self, now: Instant, current: u64) -> bool {
+        self.call.held(self.epoch, now, current)
+    }
+
+    /// Move the lane onto a new thread and request queue. The old thread's queue is
+    /// closed: it finishes what it was given, in order, and ends. False at the
+    /// retired limit, or when no thread can be started.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the vault-tagged lanes are replaced")
+    )]
+    pub fn replace(&mut self) -> bool {
+        if self.retired() >= MAX_RETIRED {
+            return false;
+        }
+        let (requests, queue) = mpsc::sync_channel(self.capacity);
+        let call = Arc::new(Call::default());
+        if let Err(e) = self.spawn(queue, call.clone()) {
+            eprintln!("bnknotes: could not start a new {} thread: {e}", self.name);
+            return false;
+        }
+        self.requests = requests;
+        self.call = call;
+        true
+    }
+
+    /// How many retired threads are still working through their backlog.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the vault-tagged lanes are replaced")
+    )]
+    pub fn retired(&self) -> usize {
+        self.threads.load(Ordering::SeqCst).saturating_sub(1)
+    }
+}
+
+/// Every lane, and the wake they share. Owned by the frame thread.
+pub(crate) struct Lanes {
+    wake: Wake,
+    state: Lane<state::Core>,
+}
+
+/// One answer taken by Lanes::next_answer, by the lane it came from.
+pub(crate) enum Answer {
+    State(state::Answer),
+}
+
+/// The answers taken in one pass of the frame loop, against the per-pass bounds.
+#[derive(Default)]
+pub(crate) struct Pass {
+    state: usize,
+    resignaled: bool,
+}
+
+impl Lanes {
+    /// Start every lane. config_dir is where the state lane keeps the session, the
+    /// config and the chip pictures; None keeps nothing.
+    pub fn start(config_dir: Option<PathBuf>) -> Result<Self> {
+        let wake = Wake::new()?;
+        let state = Lane::start("state", state::QUEUE, ANSWERS_PER_PASS, &wake, move || {
+            state::Core::new(config_dir.clone())
+        })?;
+        Ok(Self { wake, state })
+    }
+
+    pub fn wake(&self) -> &Wake {
+        &self.wake
+    }
+
+    /// Queue request on the state lane. A full queue hands it back unanswered.
+    pub fn send_state(&self, request: state::Request) -> std::result::Result<(), state::Request> {
+        self.state.send(state::TAG, request)
+    }
+
+    /// The next answer to apply this pass, taking the lanes in a fixed order. None
+    /// when every lane is empty or at its bound for the pass; a lane stopped by its
+    /// bound signals the wake once, to bring the loop back.
+    pub fn next_answer(&mut self, pass: &mut Pass) -> Option<Answer> {
+        if self.wake.queued.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let resignaled = &mut pass.resignaled;
+        if let Some(answer) = bounded(&self.state, &self.wake, &mut pass.state, resignaled) {
+            return Some(Answer::State(answer));
+        }
+        None
+    }
+}
+
+/// One answer from lane while taken is under the per-pass bound. At the bound the
+/// wake is signaled, once per pass, since the lane may still hold answers.
+fn bounded<C: Core>(
+    lane: &Lane<C>,
+    wake: &Wake,
+    taken: &mut usize,
+    resignaled: &mut bool,
+) -> Option<C::Answer> {
+    if *taken >= ANSWERS_PER_PASS {
+        if !*resignaled {
+            *resignaled = true;
+            wake.signal();
+        }
+        return None;
+    }
+    let answer = lane.try_answer()?;
+    wake.queued.fetch_sub(1, Ordering::SeqCst);
+    *taken += 1;
+    Some(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use crate::lane::*;
+    use crate::platform::ffi::PollSet;
+
+    /// A core that answers each request with its id, after taking the request's gate
+    /// if it carries one. A test that holds the gate holds the lane inside a call.
+    struct Gated;
+
+    struct Req {
+        id: u32,
+        gate: Option<Arc<Mutex<()>>>,
+    }
+
+    impl Core for Gated {
+        type Request = Req;
+        type Answer = u32;
+
+        fn serve(&mut self, request: Req, answer: &mut dyn FnMut(u32)) {
+            let _held = request.gate.as_ref().map(|g| g.lock());
+            answer(request.id);
+        }
+    }
+
+    fn lane(wake: &Wake) -> Lane<Gated> {
+        Lane::start("test", 8, 64, wake, || Gated).expect("start the lane")
+    }
+
+    fn gated(id: u32, gate: &Arc<Mutex<()>>) -> Req {
+        Req {
+            id,
+            gate: Some(gate.clone()),
+        }
+    }
+
+    fn free(id: u32) -> Req {
+        Req { id, gate: None }
+    }
+
+    /// Wait until cond holds, failing after 10 s. The deadline bounds a failure; it
+    /// does not pace the test.
+    fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// The next answer, parked on the wake as the frame loop parks.
+    fn next(lane: &Lane<Gated>, wake: &Wake) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut poll = PollSet::new();
+        loop {
+            if let Some(answer) = lane.try_answer() {
+                return answer;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "no answer within 10 s");
+            poll.clear();
+            poll.add(wake.fd());
+            poll.wait(Some(left)).expect("poll the wake");
+            wake.drain();
+        }
+    }
+
+    /// Send request and wait until the current thread is inside its call.
+    fn hold(lane: &Lane<Gated>, tag: u64, request: Req) {
+        assert!(lane.send(tag, request).is_ok(), "queued");
+        let far = Instant::now() + Duration::from_secs(3600);
+        until("the call to begin", || lane.held(far, tag + 1));
+    }
+
+    #[test]
+    fn a_replaced_lane_serves_new_requests_while_the_old_thread_is_held() {
+        let wake = Wake::new().expect("wake");
+        let mut lane = lane(&wake);
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        hold(&lane, 1, gated(1, &gate));
+        assert!(lane.replace(), "a held lane under the limit is replaced");
+        assert!(lane.send(2, free(2)).is_ok());
+        assert_eq!(
+            next(&lane, &wake),
+            2,
+            "the new thread answers past the held call"
+        );
+        drop(held);
+        assert_eq!(next(&lane, &wake), 1);
+    }
+
+    #[test]
+    fn a_held_calls_answer_arrives_once_after_release() {
+        let wake = Wake::new().expect("wake");
+        let mut lane = lane(&wake);
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        hold(&lane, 1, gated(1, &gate));
+        assert!(lane.replace());
+        assert_eq!(
+            lane.try_answer(),
+            None,
+            "nothing answers while the call is held"
+        );
+        drop(held);
+        assert_eq!(next(&lane, &wake), 1);
+        until("the retired thread to end", || lane.retired() == 0);
+        assert_eq!(lane.try_answer(), None, "the held call answers once");
+    }
+
+    #[test]
+    fn a_retired_thread_finishes_its_backlog_in_order_and_ends() {
+        let wake = Wake::new().expect("wake");
+        let mut lane = lane(&wake);
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        hold(&lane, 1, gated(1, &gate));
+        for id in 2..=5 {
+            assert!(lane.send(1, free(id)).is_ok());
+        }
+        assert!(lane.replace());
+        assert_eq!(lane.retired(), 1);
+        drop(held);
+        let answers: Vec<u32> = (0..5).map(|_| next(&lane, &wake)).collect();
+        assert_eq!(answers, [1, 2, 3, 4, 5]);
+        until("the retired thread to end", || lane.retired() == 0);
+    }
+
+    #[test]
+    fn a_busy_lane_under_the_limit_is_not_replaced() {
+        let wake = Wake::new().expect("wake");
+        let lane = lane(&wake);
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        hold(&lane, 1, gated(1, &gate));
+        assert!(
+            !lane.held(Instant::now(), 2),
+            "a call just begun is busy, not held"
+        );
+        assert!(
+            lane.held(Instant::now() + HELD_AFTER, 2),
+            "held once it has run 2 s"
+        );
+        drop(held);
+        assert_eq!(next(&lane, &wake), 1);
+        until("the call to end", || {
+            !lane.held(Instant::now() + HELD_AFTER, 2)
+        });
+    }
+
+    #[test]
+    fn a_call_for_the_open_vault_is_never_replaced() {
+        let wake = Wake::new().expect("wake");
+        let lane = lane(&wake);
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        hold(&lane, 3, gated(1, &gate));
+        let hour = Instant::now() + Duration::from_secs(3600);
+        assert!(
+            !lane.held(hour, 3),
+            "a call for the vault in use is never held"
+        );
+        drop(held);
+        assert_eq!(next(&lane, &wake), 1);
+    }
+
+    #[test]
+    fn no_more_than_four_threads_are_retired() {
+        let wake = Wake::new().expect("wake");
+        let mut lane = lane(&wake);
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        for tag in 1..=4 {
+            hold(&lane, tag, gated(tag as u32, &gate));
+            assert!(lane.replace(), "retired thread {tag} is under the limit");
+        }
+        hold(&lane, 5, gated(5, &gate));
+        assert!(!lane.replace(), "a fifth retired thread is refused");
+        assert_eq!(lane.retired(), 4);
+        drop(held);
+        let mut answers: Vec<u32> = (0..5).map(|_| next(&lane, &wake)).collect();
+        answers.sort_unstable();
+        assert_eq!(answers, [1, 2, 3, 4, 5]);
+        until("the retired threads to end", || lane.retired() == 0);
+    }
+
+    #[test]
+    fn a_full_queue_hands_the_request_back() {
+        let wake = Wake::new().expect("wake");
+        let lane = Lane::start("test", 1, 64, &wake, || Gated).expect("start");
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        hold(&lane, 1, gated(1, &gate));
+        assert!(lane.send(1, free(2)).is_ok(), "one waits in the queue");
+        let refused = lane.send(1, free(3)).expect_err("the queue is full");
+        assert_eq!(refused.id, 3);
+        drop(held);
+        assert_eq!(next(&lane, &wake), 1);
+        assert_eq!(next(&lane, &wake), 2);
+    }
+
+    #[test]
+    fn every_queued_answer_is_taken_and_the_count_returns_to_zero() {
+        let mut lanes = Lanes::start(None).expect("start the lanes");
+        assert!(lanes.next_answer(&mut Pass::default()).is_none());
+        for _ in 0..3 {
+            let clear = state::Request::ClearIcon {
+                vault: PathBuf::from("/home/user/notes"),
+                source: PathBuf::from("/home/user/icon.png"),
+            };
+            assert!(lanes.send_state(clear).is_ok());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut poll = PollSet::new();
+        let mut taken = 0;
+        loop {
+            let mut pass = Pass::default();
+            while lanes.next_answer(&mut pass).is_some() {
+                taken += 1;
+            }
+            if taken == 3 {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "{taken} of 3 answers taken");
+            poll.clear();
+            poll.add(lanes.wake().fd());
+            poll.wait(Some(left)).expect("poll the wake");
+            lanes.wake().drain();
+        }
+        assert_eq!(lanes.wake.queued.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_pass_stops_at_its_bound_and_signals_the_wake() {
+        let wake = Wake::new().expect("wake");
+        let lane = Lane::start("test", 8, 2 * ANSWERS_PER_PASS, &wake, || Gated).expect("start");
+        // Tagged past the held check, so only the gated call below reads as held.
+        for id in 0..ANSWERS_PER_PASS as u32 {
+            until("room in the queue", || {
+                lane.send(u64::MAX, free(id)).is_ok()
+            });
+        }
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().expect("hold the gate");
+        // Inside the gated call, every answer before it is queued.
+        hold(&lane, 1, gated(u32::MAX, &gate));
+        wake.drain();
+        let (mut taken, mut resignaled) = (0, false);
+        let mut answers = 0;
+        while bounded(&lane, &wake, &mut taken, &mut resignaled).is_some() {
+            answers += 1;
+        }
+        assert_eq!(answers, ANSWERS_PER_PASS);
+        let mut poll = PollSet::new();
+        let slot = poll.add(wake.fd());
+        poll.wait(Some(Duration::ZERO)).expect("poll");
+        assert!(
+            poll.readable(slot),
+            "the loop comes straight back for the rest"
+        );
+        drop(held);
+        assert_eq!(next(&lane, &wake), u32::MAX);
+    }
+}

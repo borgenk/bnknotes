@@ -18,8 +18,10 @@ use self::input::KeyRepeat;
 use self::present::GpuPresentation;
 use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
-use crate::config::{self, CaretConfig, Config, IconKeys, Vault, VaultKind, vault_name};
-use crate::icon;
+use crate::config::{self, CaretConfig, IconKeys, Vault, VaultKind, vault_name};
+use crate::icon::ChipPx;
+use crate::lane::state::{Baked, Request as StateRequest, SessionDesk};
+use crate::lane::{self, Lanes, Pass};
 use crate::menu::{Menu, MenuAction, MenuItem};
 use crate::paint::{
     BarCtx, CaretPaint, PaintParams, RailDragView, RailView, TabStrip, TreeDrop, TreeMarks,
@@ -35,7 +37,7 @@ use crate::pane::{
 };
 use crate::platform::conn::{self, Connection, Fill};
 use crate::platform::error::{Error, Result};
-use crate::platform::ffi;
+use crate::platform::ffi::PollSet;
 use crate::platform::freetype::{FontConfig, Fonts};
 use crate::platform::geom::Rect;
 use crate::platform::protocol::{
@@ -47,12 +49,12 @@ use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{self, Arg, Message, Reader};
 use crate::platform::xkb::Xkb;
 use crate::render::display::{DisplayList, DrawCmd};
-use crate::render::image::{Image, ImageStore, Limits};
+use crate::render::image::ImageStore;
 use crate::scale::Scale;
 use crate::search;
 use crate::store;
 use crate::text::TextBuffer;
-use crate::theme::{BACKGROUND, CARET_WIDTH, FONT_SIZE, ICON_HOVER_ZOOM, RAIL_RADIUS};
+use crate::theme::{BACKGROUND, CARET_WIDTH, FONT_SIZE, RAIL_RADIUS};
 use crate::tree;
 use crate::watch::FileWatcher;
 
@@ -71,6 +73,9 @@ const SERVER_ID_BASE: u32 = 0xff00_0000;
 /// Short enough that "did that save?" never comes up, and long enough that a fast
 /// typist's pauses do not each cost a write.
 const AUTOSAVE_IDLE: Duration = Duration::from_secs(2);
+
+/// Longest the window's exit waits for its last session snapshot to be written.
+const SESSION_SAVE_AT_QUIT: Duration = Duration::from_secs(2);
 
 /// A compositor scale of 1.0, in the fractional-scale protocol's 120ths unit. The
 /// scale is unknown until the compositor reports it, so the window opens at unity.
@@ -595,9 +600,9 @@ struct State {
     /// picture, resampled to the chip, tinted and rounded, ready for the renderer to
     /// blit like any other image. Baked by [`Self::sync_icons`].
     icons: ImageStore,
-    /// The chip side the icons in `icons` were baked for, so a display-scale change
+    /// The chip size the icons in `icons` were baked for, so a display-scale change
     /// bakes them again rather than letting the GPU stretch a small one.
-    icon_size: i32,
+    icon_px: ChipPx,
     /// The next baked icon's key. A counter, so a newly pasted icon is a key nothing
     /// has drawn: the damage diff sees a command that changed, and the renderer
     /// uploads a texture it has not got, both of which a stable key would hide.
@@ -609,9 +614,20 @@ struct State {
     /// the keyboard (Enter accepts the diff, Escape discards it) and no editing
     /// reaches the buffer, so the captured selection stays valid until it resolves.
     ai: Option<Preview>,
-    /// The pipe a finished AI job writes a byte to, polled by the event loop so a
-    /// several-second call never blocks a frame (see [`crate::ai::Wake`]).
-    ai_wake: ai::Wake,
+    /// The worker lanes the storage calls run on, and the wake they and the AI job
+    /// signal.
+    lanes: Lanes,
+    /// The session save in flight and the snapshots waiting behind it.
+    sessions: SessionDesk,
+    /// What the loop waits on, rebuilt in place each pass.
+    poll: PollSet,
+    /// Numbers the chip picture requests, so an answer to one the user has since
+    /// overtaken is known.
+    state_op: u64,
+    /// A chip bake the state lane had no room for, asked again once it answers.
+    bake_refused: bool,
+    /// Chip bakes sent and not yet answered, at most MAX_BAKES.
+    bakes: usize,
     /// Whether the context menu offers AI transforms over a selection (config `ai`).
     ai_enabled: bool,
     /// The command-line backend the AI actions run through (config `ai provider`).
@@ -1002,45 +1018,6 @@ fn rail_vaults(
     arranged
 }
 
-/// Bake `icon` into the two bitmaps a chip of `side` device pixels wears: its square
-/// of the picture at rest, and the same square taken [`ICON_HOVER_ZOOM`] closer in
-/// for under the pointer. Both are resampled to the chip and rounded by `radius` to
-/// the chip's own corners.
-///
-/// The picture is left as it is. A chip wearing one shows no color and no letters
-/// (see the rail's painter), so there is nothing on it for a wash to keep legible,
-/// and a picture worth choosing is worth seeing. The rounding is baked in because an
-/// image is drawn as a plain quad: the alpha carries the corners the renderer would
-/// otherwise square off. That is also why the pointer gets a bitmap of its own
-/// rather than a closer look at this one: sampling inside a bitmap whose corners are
-/// already rounded would cut each of them flat where the zoom crossed it.
-///
-/// One decode, two crops. `None` when the picture cannot be read or decoded, which
-/// is a file that has moved or been deleted since it was pasted.
-#[expect(clippy::disallowed_methods, reason = "moves to the state lane")]
-fn bake_icon(icon: &icon::VaultIcon, side: i32, radius: i32) -> Option<(Image, Image)> {
-    let size = u32::try_from(side).ok()?;
-    let bytes = std::fs::read(&icon.source).ok()?;
-    let source = Image::decode(&bytes, Limits::default()).ok()?;
-    let radius = u32::try_from(radius).unwrap_or(0);
-    let mut rest = source.crop_scaled(icon.x, icon.y, icon.side, size)?;
-    rest.round_corners(radius);
-    let (hx, hy, hside) = zoomed_square(icon.x, icon.y, icon.side);
-    let mut hover = source.crop_scaled(hx, hy, hside, size)?;
-    hover.round_corners(radius);
-    Some((rest, hover))
-}
-
-/// The square `(x, y, side)` taken [`ICON_HOVER_ZOOM`] closer in, about the same
-/// middle: what a chip shows under the pointer, so the picture pushes toward the
-/// pointer while the chip itself stays exactly where it was and the rail's rhythm
-/// never wobbles.
-fn zoomed_square(x: u32, y: u32, side: u32) -> (u32, u32, u32) {
-    let zoomed = ((side as f32 / ICON_HOVER_ZOOM) as u32).max(1).min(side);
-    let inset = (side - zoomed) / 2;
-    (x + inset, y + inset, zoomed)
-}
-
 /// The rail's arrangement to remember: its saved chips, in order, each with the
 /// color it wears. A temporary vault is left out, since it is gone by the next
 /// launch and a rail full of the directories someone once opened is not an
@@ -1091,11 +1068,12 @@ fn initial_focus(
 impl State {
     fn new(path: Option<PathBuf>) -> Result<Self> {
         let conn = Connection::connect()?;
-        // The user's config (the vault list; the rest is still defaults in the
-        // source), or the built-in defaults when there is no file. Font selection
-        // lives here too: open every size the styles use so headings render larger
-        // than body text without re-opening mid-frame.
-        let config = Config::load();
+        // The config and the saved layout are the only user storage the frame
+        // thread reads, both before the first frame, and a bad file falls back to
+        // the defaults. Every font size the styles use is opened here.
+        let config_dir = config::config_dir();
+        let (config, session) = lane::state::startup(config_dir.as_deref());
+        let lanes = Lanes::start(config_dir)?;
         // The window opens at scale 1.0 (the compositor reports the real scale
         // after the first configure), so the body size starts at the logical
         // FONT_SIZE unless BNKNOTES_FONT_SIZE pins it.
@@ -1105,10 +1083,6 @@ impl State {
             &font_sizes(body_size),
             config.line_height_scale,
         )?;
-        // The saved layout: window/column sizes, tree root and open folders, and
-        // each pane's last file with its caret and scroll. Missing or corrupt
-        // falls back to the first-run default without failing.
-        let session = store::load();
 
         // A CLI path is resolved up front, so `bnknotes .` roots at the real current
         // directory (named after its folder) instead of the literal ".", and matches
@@ -1206,11 +1180,16 @@ impl State {
             vaults,
             hovered_vault: None,
             icons: ImageStore::new(None),
-            icon_size: 0,
+            icon_px: ChipPx::default(),
             icon_seq: 0,
             menu: None,
             ai: None,
-            ai_wake: ai::Wake::new()?,
+            lanes,
+            sessions: SessionDesk::default(),
+            poll: PollSet::new(),
+            state_op: 0,
+            bake_refused: false,
+            bakes: 0,
             ai_enabled: config.ai.enabled,
             ai_provider: config.ai.provider,
             palette: None,
@@ -1579,8 +1558,31 @@ impl State {
         // Remember the layout for next launch: column sizes, tree root and open
         // folders, and each pane's file with its caret and scroll.
         self.save_session();
+        self.await_session_saves();
         self.finish_serving();
         Ok(())
+    }
+
+    /// Hold the exit until the last session snapshot is written, applying answers
+    /// as they come, for at most SESSION_SAVE_AT_QUIT. Storage that does not
+    /// answer in that time costs the last layout change.
+    fn await_session_saves(&mut self) {
+        let deadline = Instant::now() + SESSION_SAVE_AT_QUIT;
+        while !self.sessions.is_idle() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                eprintln!("bnknotes: the layout was not saved before quitting");
+                return;
+            }
+            self.poll.clear();
+            let wake = self.poll.add(self.lanes.wake().fd());
+            if self.poll.wait(Some(left)).is_err() {
+                return;
+            }
+            if self.poll.readable(wake) {
+                self.drain_lanes();
+            }
+        }
     }
 
     /// The current layout as a persistable session (see [`crate::store`]). The
@@ -1607,13 +1609,13 @@ impl State {
         }
     }
 
-    /// Persist the layout, reporting (not failing) if the state file cannot be
-    /// written; a lost layout must never take the editor down. The active vault's
-    /// live tabs and expanded folders are folded back into its entry first, leaving
-    /// every other vault's alone.
+    /// Ask the state lane to persist the layout. A write that fails is reported when
+    /// its answer comes; a lost layout must never take the editor down. The active
+    /// vault's live tabs and expanded folders are folded back into its entry first,
+    /// leaving every other vault's alone.
     ///
     /// Only the active vault's entry reaches the file: a save merges into what is
-    /// already there (crate::store::save), which is what keeps an instance
+    /// already there (store::merged_session), which is what keeps an instance
     /// on one vault from writing its stale idea of another vault over an instance
     /// live on that one. So a vault's state has to be saved while it is still the
     /// active one, which is why switch_vault saves on the way out. With no
@@ -1626,8 +1628,17 @@ impl State {
                 [self.editors[0].to_session(), self.editors[1].to_session()],
             );
         }
-        if let Err(e) = store::save(&self.current_session()) {
-            eprintln!("bnknotes: could not save layout: {e}");
+        self.sessions.want(self.current_session());
+        self.send_session();
+    }
+
+    /// Send the next waiting session snapshot when none is in flight. A lane with no
+    /// room leaves it waiting for the next drain.
+    fn send_session(&mut self) {
+        if let Some(request) = self.sessions.next()
+            && let Err(request) = self.lanes.send_state(request)
+        {
+            self.sessions.refused(request);
         }
     }
 
@@ -2134,36 +2145,33 @@ impl State {
         // The document the answer applies back to, pinned now so a tab switch while the
         // tool thinks cannot retarget the edit.
         let source = self.editors[pane].id;
-        self.ai = Some(
-            match ai::Job::spawn(
-                self.ai_provider,
-                instruction,
-                &original,
-                self.ai_wake.write_fd(),
-            ) {
-                Ok(job) => Preview::Thinking {
-                    pane,
-                    source,
-                    span,
-                    version,
-                    original,
-                    label,
-                    job,
-                },
-                Err(e) => Preview::Failed {
-                    label,
-                    message: e.to_string(),
-                },
+        let spawned = self
+            .lanes
+            .wake()
+            .signal_fd()
+            .and_then(|wake| ai::Job::spawn(self.ai_provider, instruction, &original, wake));
+        self.ai = Some(match spawned {
+            Ok(job) => Preview::Thinking {
+                pane,
+                source,
+                span,
+                version,
+                original,
+                label,
+                job,
             },
-        );
+            Err(e) => Preview::Failed {
+                label,
+                message: e.to_string(),
+            },
+        });
         self.dirty = true;
     }
 
-    /// A finished (or failed) AI job woke the loop: drain the wake pipe and, when the
+    /// The shared wake fired, perhaps for a finished (or failed) AI job: when the
     /// running job has its answer, open a diff tab to review it or show the failure. A
-    /// spurious wake (no result yet) leaves the modal untouched.
+    /// wake for anything else leaves the modal untouched.
     fn poll_ai(&mut self) {
-        self.ai_wake.drain();
         if !matches!(self.ai, Some(Preview::Thinking { .. })) {
             return;
         }
@@ -2281,7 +2289,8 @@ impl State {
     /// The clipboard is the whole interface: any tool that snips a region of the
     /// screen chooses the picture and frames it, which is a better judge of what a
     /// 34px square should show than anything here could be. The chip shows the middle
-    /// square of what was pasted, since that is what the snip was aimed at.
+    /// square of what was pasted, since that is what the snip was aimed at. The state
+    /// lane keeps the picture and bakes it; the chip wears its old look until then.
     pub(super) fn paste_icon(&mut self, i: usize) {
         let bytes = match self.clipboard_image() {
             Ok(Some(bytes)) => bytes,
@@ -2294,74 +2303,71 @@ impl State {
                 return;
             }
         };
-        let Some(vault) = self.vaults.get(i) else {
+        let Some(chip) = self.vaults.get(i) else {
             return;
         };
-        let pasted = match icon::paste(&vault.path.clone(), &bytes) {
-            Ok(icon) => icon,
-            Err(e) => {
-                eprintln!("bnknotes: could not set the icon: {e}");
-                return;
-            }
+        self.state_op += 1;
+        let op = self.state_op;
+        let request = StateRequest::PasteIcon {
+            op,
+            vault: chip.path.clone(),
+            bytes,
+            px: self.icon_px,
+            stale: chip.icon.as_ref().map(|icon| icon.source.clone()),
         };
-        // The picture being replaced is nobody's now: its file goes with it, so the
-        // icons folder holds the icons in use and nothing else.
-        let stale = self.vaults.get(i).and_then(|v| v.icon.clone());
+        if self.lanes.send_state(request).is_err() {
+            eprintln!("bnknotes: could not set the icon: the config folder is busy");
+            return;
+        }
         if let Some(vault) = self.vaults.get_mut(i) {
-            vault.set_icon(Some(pasted));
-        }
-        if let Some(stale) = stale {
-            self.drop_icon_file(i, &stale);
-        }
-        self.save_session();
-        self.dirty = true;
-    }
-
-    /// Delete `stale`'s file, unless vault `i` still points at it (a picture pasted
-    /// over itself writes the same file, and deleting it would leave a chip pointing
-    /// at nothing).
-    fn drop_icon_file(&self, i: usize, stale: &icon::VaultIcon) {
-        let live = self
-            .vaults
-            .get(i)
-            .and_then(|v| v.icon.as_ref())
-            .is_some_and(|icon| icon.source == stale.source);
-        if !live {
-            icon::discard(stale);
+            vault.icon_op = op;
         }
     }
 
     /// Take vault `i`'s picture away, the menu's "Clear icon": the chip goes back to
-    /// the color and letters it had before, and the picture's file goes with it.
+    /// the color and letters it had before at once, and the state lane deletes the
+    /// picture's file.
     pub(super) fn clear_icon(&mut self, i: usize) {
         let Some(vault) = self.vaults.get_mut(i) else {
             return;
         };
-        let Some(stale) = vault.icon.clone() else {
+        let Some(source) = vault.icon.as_ref().map(|icon| icon.source.clone()) else {
             return;
         };
-        let keys = vault.icon_keys.clone();
+        self.state_op += 1;
+        // Set whether or not the request is sent: a paste still in flight must not
+        // put back a picture the user has cleared since.
+        vault.icon_op = self.state_op;
+        let keys = vault.icon_keys.take();
         vault.set_icon(None);
+        let request = StateRequest::ClearIcon {
+            vault: vault.path.clone(),
+            source,
+        };
         self.drop_icon_bitmaps(keys);
-        self.drop_icon_file(i, &stale);
+        if self.lanes.send_state(request).is_err() {
+            eprintln!("bnknotes: could not delete the icon's picture: the config folder is busy");
+        }
         self.save_session();
         self.dirty = true;
     }
 
-    /// Bake whatever chip icons are missing, and re-bake all of them when the chip
-    /// size has changed under them (a display-scale change).
-    ///
-    /// Called once per frame build. In the steady state it is a walk of the chips
-    /// comparing two fields, and allocates nothing: only an icon that was just rolled
-    /// (or a scale that just moved) reaches the decoder.
+    /// Ask for whatever chip icons are missing, and for all of them again when the
+    /// chip size changed. Runs once per frame build and allocates nothing in the
+    /// steady state.
     fn sync_icons(&mut self, side: i32) {
-        if side <= 0 {
+        let Ok(side) = u32::try_from(side) else {
+            return;
+        };
+        if side == 0 {
             return;
         }
-        if self.icon_size != side {
+        let radius = u32::try_from(self.scale().px(RAIL_RADIUS)).unwrap_or(0);
+        let px = ChipPx { side, radius };
+        if self.icon_px != px {
             // The chips changed size, so every baked picture is the wrong one: drop
-            // the keys and let the loop below bake them again at the new size.
-            self.icon_size = side;
+            // the keys and let the loop below ask for them again at the new size.
+            self.icon_px = px;
             let stale: Vec<Option<IconKeys>> =
                 self.vaults.iter_mut().map(|v| v.icon_keys.take()).collect();
             for keys in stale {
@@ -2369,34 +2375,48 @@ impl State {
             }
         }
         for i in 0..self.vaults.len() {
+            // The rest are asked for as the bakes in flight answer.
+            if self.bake_refused || self.bakes >= lane::state::MAX_BAKES {
+                return;
+            }
             let Some(vault) = self.vaults.get(i) else {
                 continue;
             };
-            if vault.icon.is_none() || vault.icon_keys.is_some() {
+            let Some((icon, epoch)) = vault.bake_wanted(px) else {
                 continue;
+            };
+            let request = StateRequest::BakeIcon {
+                vault: vault.path.clone(),
+                icon: icon.clone(),
+                px,
+                epoch,
+            };
+            if self.lanes.send_state(request).is_err() {
+                self.bake_refused = true;
+                return;
             }
-            let Some(icon) = vault.icon.clone() else {
-                continue;
-            };
-            let radius = self.scale().px(RAIL_RADIUS);
-            let Some((rest, hover)) = bake_icon(&icon, side, radius) else {
-                // The picture is gone or no longer decodes: the chip keeps its color,
-                // and the icon goes rather than being retried every frame.
-                if let Some(vault) = self.vaults.get_mut(i) {
-                    vault.set_icon(None);
-                }
-                continue;
-            };
-            let keys = IconKeys {
-                rest: self.next_icon_key(),
-                hover: self.next_icon_key(),
-            };
-            self.icons.insert(keys.rest.clone(), rest);
-            self.icons.insert(keys.hover.clone(), hover);
+            self.bakes += 1;
             if let Some(vault) = self.vaults.get_mut(i) {
-                vault.icon_keys = Some(keys);
+                vault.bake_sent(epoch, px);
             }
         }
+    }
+
+    /// Put baked on chip `i`, under keys nothing has drawn.
+    fn wear_icon(&mut self, i: usize, baked: Baked) {
+        let keys = IconKeys {
+            rest: self.next_icon_key(),
+            hover: self.next_icon_key(),
+        };
+        self.icons.insert(keys.rest.clone(), baked.rest);
+        self.icons.insert(keys.hover.clone(), baked.hover);
+        if let Some(vault) = self.vaults.get_mut(i) {
+            vault.icon_keys = Some(keys);
+        }
+    }
+
+    fn vault_index(&self, root: &Path) -> Option<usize> {
+        self.vaults.iter().position(|v| v.path == root)
     }
 
     /// A key nothing has drawn under, for a bitmap about to be baked. A counter, so a
@@ -2420,24 +2440,135 @@ impl State {
     /// chip stops being an outline and it is in the rail at every launch from here.
     ///
     /// The chip keeps its place and its color, since a temporary vault already sits
-    /// where the config will name it, last. A config that cannot be written leaves
-    /// the vault temporary and says so, rather than showing a saved chip the next
-    /// launch would not have.
+    /// where the config will name it, last. It stays a ring until the state lane
+    /// confirms the write: a config that cannot be written leaves the vault temporary
+    /// and says so, rather than showing a saved chip the next launch would not have.
     pub(super) fn save_vault(&mut self, i: usize) {
         if !self.is_temporary_vault(i) {
             return;
         }
-        let Some(vault) = self.vaults.get_mut(i) else {
+        let Some(vault) = self.vaults.get(i).map(|v| v.path.clone()) else {
             return;
         };
-        if let Err(e) = config::add_vault(&vault.path) {
-            eprintln!("bnknotes: could not save vault: {e}");
-            return;
+        if self
+            .lanes
+            .send_state(StateRequest::AddVault { vault })
+            .is_err()
+        {
+            eprintln!("bnknotes: could not save vault: the config folder is busy");
         }
-        vault.kind = VaultKind::Saved;
-        // Now that it is a chip the rail keeps, where it sits is worth remembering.
-        self.save_session();
-        self.dirty = true;
+    }
+
+    /// Apply the answers the lanes have ready, within the pass's bounds, then send
+    /// a session snapshot the state lane had no room for.
+    fn drain_lanes(&mut self) {
+        self.lanes.wake().drain();
+        let mut pass = Pass::default();
+        while let Some(answer) = self.lanes.next_answer(&mut pass) {
+            match answer {
+                lane::Answer::State(answer) => self.apply_state(answer),
+            }
+        }
+        if self.bake_refused {
+            self.bake_refused = false;
+            self.dirty = true;
+        }
+        self.send_session();
+    }
+
+    fn apply_state(&mut self, answer: lane::state::Answer) {
+        use lane::state::Answer;
+        match answer {
+            Answer::SessionSaved { seq, result } => {
+                self.sessions.saved(seq);
+                if let Err(e) = result {
+                    eprintln!("bnknotes: could not save layout: {e}");
+                }
+            }
+            Answer::VaultAdded { vault, result, .. } => match result {
+                Ok(()) => {
+                    if let Some(i) = self.vault_index(&vault)
+                        && let Some(chip) = self.vaults.get_mut(i)
+                    {
+                        chip.kind = VaultKind::Saved;
+                        // Now that it is a chip the rail keeps, where it sits is
+                        // worth remembering.
+                        self.save_session();
+                        self.dirty = true;
+                    }
+                }
+                Err(e) => eprintln!("bnknotes: could not save vault: {e}"),
+            },
+            Answer::IconPasted {
+                op,
+                vault,
+                px,
+                result,
+            } => {
+                // A later paste or clear decides the picture.
+                let Some(i) = self.vault_index(&vault) else {
+                    return;
+                };
+                if self.vaults.get(i).is_none_or(|v| v.icon_op != op) {
+                    return;
+                }
+                match result {
+                    Ok((icon, baked)) => {
+                        let stale = self.vaults.get_mut(i).and_then(|v| {
+                            let keys = v.icon_keys.take();
+                            v.set_icon(Some(icon));
+                            keys
+                        });
+                        self.drop_icon_bitmaps(stale);
+                        if px == self.icon_px {
+                            self.wear_icon(i, baked);
+                        }
+                        self.save_session();
+                        self.dirty = true;
+                    }
+                    Err(e) => eprintln!("bnknotes: could not set the icon: {e}"),
+                }
+            }
+            Answer::IconCleared { vault, result } => {
+                if let Err(e) = result {
+                    eprintln!(
+                        "bnknotes: could not delete the picture for {}: {e}",
+                        vault.display()
+                    );
+                }
+            }
+            Answer::IconBaked {
+                vault,
+                px,
+                epoch,
+                result,
+            } => {
+                self.bakes = self.bakes.saturating_sub(1);
+                // Whatever this answer was, a chip still without bitmaps asks again.
+                self.dirty = true;
+                let now = self.icon_px;
+                let Some(i) = self.vault_index(&vault) else {
+                    return;
+                };
+                if !self
+                    .vaults
+                    .get_mut(i)
+                    .is_some_and(|v| v.bake_landed(epoch, px, now))
+                {
+                    return;
+                }
+                match result {
+                    Ok(baked) => self.wear_icon(i, baked),
+                    // The picture is gone or no longer decodes: the chip keeps its
+                    // color, and the icon goes rather than being asked for again.
+                    Err(_) => {
+                        if let Some(chip) = self.vaults.get_mut(i) {
+                            chip.set_icon(None);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn roundtrip(&mut self) -> Result<()> {
@@ -2507,33 +2638,28 @@ impl State {
     /// returns so the caller can service its timers.
     fn wait_for_events(&mut self, timeout: Option<Duration>) -> Result<()> {
         let conn_fd = self.conn.fd();
-        let ai_fd = self.ai_wake.read_fd();
-        // Bit 0 is the socket, bit 1 the AI wake pipe, bit 2 the watcher (present
-        // only when the watcher opened its fd); a fixed array so an idle poll does
-        // not allocate.
-        let mut fds = [conn_fd, ai_fd, -1];
-        let n = match self.watcher.fd() {
-            Some(watch_fd) => {
-                fds[2] = watch_fd;
-                3
-            }
-            None => 2,
-        };
+        self.poll.clear();
         // While requests wait for room, the socket having room wakes the loop too,
-        // and its next pass flushes them.
-        let write = if self.conn.has_pending_output() {
-            0b001
+        // and they go out as it does.
+        let socket = if self.conn.has_pending_output() {
+            self.poll.add_writable(conn_fd)
         } else {
-            0
+            self.poll.add(conn_fd)
         };
-        let (ready, _) = ffi::poll_io(&fds[..n], write, timeout)?;
-        if ready & 0b001 != 0 {
+        let wake = self.poll.add(self.lanes.wake().fd());
+        let watch = self.watcher.fd().map(|fd| self.poll.add(fd));
+        self.poll.wait(timeout)?;
+        if self.poll.writable(socket) {
+            self.conn.flush()?;
+        }
+        if self.poll.readable(socket) {
             self.pull_socket()?;
         }
-        if ready & 0b010 != 0 {
+        if self.poll.readable(wake) {
+            self.drain_lanes();
             self.poll_ai();
         }
-        if n == 3 && ready & 0b100 != 0 {
+        if watch.is_some_and(|slot| self.poll.readable(slot)) {
             self.handle_watch_events();
         }
         Ok(())
@@ -3973,29 +4099,6 @@ mod tests {
             resolve_vault(Some(&dir), None, &vs, Path::new("/launch")).expect("a vault");
         assert_eq!(root, dir);
         assert_eq!(file, None);
-    }
-
-    #[test]
-    fn the_hover_square_is_the_same_square_closer_in() {
-        // Smaller, so the picture fills the chip more; centered on the same middle, so
-        // it pushes toward the pointer rather than drifting to a corner.
-        let (x, y, side) = zoomed_square(100, 200, 400);
-        assert!(side < 400, "closer in");
-        assert!(side > 300, "not so close the picture is lost");
-        assert_eq!(x + side / 2, 100 + 400 / 2, "the same middle across");
-        assert_eq!(y + side / 2, 200 + 400 / 2, "the same middle down");
-    }
-
-    #[test]
-    fn the_hover_square_stays_inside_the_square_it_zooms() {
-        // It is a crop of the picture, so it cannot reach past what was cropped.
-        for side in [1u32, 2, 3, 34, 400, 4000] {
-            let (x, y, zoomed) = zoomed_square(10, 20, side);
-            assert!(zoomed >= 1, "side {side} keeps a pixel");
-            assert!(zoomed <= side, "side {side} does not grow");
-            assert!(x + zoomed <= 10 + side, "side {side} fits across");
-            assert!(y + zoomed <= 20 + side, "side {side} fits down");
-        }
     }
 
     #[test]

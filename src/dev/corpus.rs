@@ -402,7 +402,7 @@ pub fn write_small_vault(root: &Path) -> std::io::Result<()> {
 /// An 8-bit RGB PNG of width by height whose pixels pixel(x, y) gives. The image
 /// data is stored uncompressed, so a picture of noise is as large on disk as it is
 /// in memory.
-fn png(width: u32, height: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 3]) -> Vec<u8> {
+pub(crate) fn png(width: u32, height: u32, mut pixel: impl FnMut(u32, u32) -> [u8; 3]) -> Vec<u8> {
     let mut raw = Vec::with_capacity((height * (1 + width * 3)) as usize);
     for y in 0..height {
         raw.push(0);

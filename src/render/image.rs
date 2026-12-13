@@ -172,6 +172,8 @@ impl Format {
     /// The most leading bytes sniff needs to see: the longer signature.
     const SNIFF_LEN: usize = Self::PNG.len();
 
+    const ALL: [Format; 2] = [Format::Png, Format::Jpeg];
+
     fn sniff(bytes: &[u8]) -> Option<Format> {
         if bytes.starts_with(Self::PNG) {
             Some(Format::Png)
@@ -189,6 +191,12 @@ impl Format {
             Format::Jpeg => "jpg",
         }
     }
+}
+
+/// Every extension [`extension`] can answer, for finding a file kept under any of
+/// them.
+pub fn extensions() -> impl Iterator<Item = &'static str> {
+    Format::ALL.iter().map(Format::extension)
 }
 
 /// The extension to file `bytes` under, from what the bytes are rather than what

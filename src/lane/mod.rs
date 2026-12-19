@@ -694,6 +694,7 @@ pub(crate) fn test_outbox<A>(capacity: usize) -> (Outbox<A>, Receiver<A>, Wake) 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -707,6 +708,8 @@ mod tests {
     struct Req {
         id: u32,
         gate: Option<Arc<Mutex<()>>>,
+        /// Set as the call begins, before the gate is taken.
+        began: Arc<AtomicBool>,
     }
 
     impl Core for Gated {
@@ -714,6 +717,7 @@ mod tests {
         type Answer = u32;
 
         fn serve(&mut self, request: Req, out: &Outbox<u32>) {
+            request.began.store(true, Ordering::SeqCst);
             let _held = request.gate.as_ref().map(|g| g.lock());
             out.send(request.id);
         }
@@ -727,11 +731,16 @@ mod tests {
         Req {
             id,
             gate: Some(gate.clone()),
+            began: Arc::default(),
         }
     }
 
     fn free(id: u32) -> Req {
-        Req { id, gate: None }
+        Req {
+            id,
+            gate: None,
+            began: Arc::default(),
+        }
     }
 
     /// Wait until cond holds, failing after 10 s. The deadline bounds a failure; it
@@ -856,7 +865,9 @@ mod tests {
         let held_first = first.lock().expect("hold the first gate");
         let held_second = second.lock().expect("hold the second gate");
         hold(&lane, 1, gated(1, &first));
-        assert!(lane.send(1, gated(2, &second)).is_ok());
+        let queued = gated(2, &second);
+        let second_began = queued.began.clone();
+        assert!(lane.send(1, queued).is_ok());
         assert_eq!(lane.look(Instant::now(), 2), Look::Busy);
         drop(held_first);
         assert_eq!(next(&lane, &wake), 1);
@@ -865,8 +876,10 @@ mod tests {
             Look::Busy,
             "the queued call is still to be served"
         );
+        // The first call answers before it ends, so a held check can still see the
+        // first call.
         until("the second call to begin", || {
-            lane.held(Instant::now() + HELD_AFTER, 2)
+            second_began.load(Ordering::SeqCst)
         });
         assert_eq!(lane.look(Instant::now() + HELD_AFTER, 2), Look::Replaced);
         assert_eq!(
@@ -982,13 +995,18 @@ mod tests {
     #[test]
     fn a_pass_stops_at_its_bound_and_signals_the_wake() {
         let wake = Wake::new().expect("wake");
-        let lane = Lane::start("test", 8, 2 * ANSWERS_PER_PASS, &wake, || Gated).expect("start");
+        let mut lane =
+            Lane::start("test", 8, 2 * ANSWERS_PER_PASS, &wake, || Gated).expect("start");
         // Tagged past the held check, so only the gated call below reads as held.
         for id in 0..ANSWERS_PER_PASS as u32 {
             until("room in the queue", || {
                 lane.send(u64::MAX, free(id)).is_ok()
             });
         }
+        // The last sends can leave the queue full, and hold needs room for the gated call.
+        until("the queue to empty", || {
+            lane.look(Instant::now(), 2) == Look::Idle
+        });
         let gate = Arc::new(Mutex::new(()));
         let held = gate.lock().expect("hold the gate");
         // Inside the gated call, every answer before it is queued.

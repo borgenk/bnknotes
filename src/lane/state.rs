@@ -613,12 +613,14 @@ mod tests {
     #[test]
     fn add_vault_writes_the_first_one_into_a_config_that_is_not_there_yet() {
         // The folder is made too, as a first "Save as vault" on a fresh account needs.
-        let path = tmp_dir("first").join("bnknotes").join(config::FILENAME);
+        let dir = tmp_dir("first");
+        let path = dir.join("bnknotes").join(config::FILENAME);
         add_vault(&path, Path::new("/home/user/notes")).expect("add");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             "vault /home/user/notes\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -632,6 +634,7 @@ mod tests {
             std::fs::read_to_string(&path).expect("read"),
             format!("{before}vault /home/user/work\n")
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -645,6 +648,7 @@ mod tests {
                 PathBuf::from("/home/user/work")
             ]
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -653,6 +657,7 @@ mod tests {
         let path = config_with("dup", before);
         add_vault(&path, Path::new("/home/user/notes")).expect("add");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -670,6 +675,7 @@ mod tests {
         );
         // Read back from the config, both are saved vaults, not temporary ones.
         assert!(vaults.iter().all(|v| v.kind == VaultKind::Saved));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -682,12 +688,14 @@ mod tests {
         assert!(add_vault(&path, Path::new("")).is_err());
         // None of them left a config behind.
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn a_missing_config_is_the_defaults() {
         let path = tmp_dir("missing").join("not-written");
         assert_eq!(load_config(&path).vaults, Config::default().vaults);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -696,6 +704,7 @@ mod tests {
         let huge = "# padding\n".repeat(config::CONFIG_MAX_BYTES as usize);
         let path = config_with("huge", &huge);
         assert_eq!(load_config(&path).vaults, Config::default().vaults);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     unsafe extern "C" {
@@ -743,6 +752,7 @@ mod tests {
         let (config, session) = startup(None);
         assert!(config.vaults.is_empty());
         assert_eq!(session, Session::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const PX: ChipPx = ChipPx {

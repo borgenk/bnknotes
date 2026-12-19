@@ -5941,6 +5941,7 @@ ran the numbers
             drawn_lines(reopened.active_doc_mut()),
             vec![0, 1, 2, 6, 7, 8]
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A pane holding `text`, with the cursor parked at the very start so no line
@@ -7502,6 +7503,7 @@ ran the numbers
         let session = group.to_session();
         assert_eq!(session.tabs.len(), 1);
         assert_eq!(session.active, 0);
+        std::fs::remove_dir_all(a.parent().unwrap()).ok();
     }
 
     #[test]
@@ -7515,6 +7517,7 @@ ran the numbers
         assert!(group.detach(1).is_none());
         assert_eq!(group.tab_count(), 1);
         assert!(!group.active_is_diff());
+        std::fs::remove_dir_all(a.parent().unwrap()).ok();
     }
 
     #[test]
@@ -8931,6 +8934,7 @@ ran the numbers
         assert_eq!(written, "unsaved a.md\n");
         group.activate(1);
         assert_eq!(group.text.text(), "d.md\n");
+        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]
@@ -8967,6 +8971,7 @@ ran the numbers
         );
         assert!(picture_box(doc).is_some_and(|b| !b.pending));
         assert_eq!(doc.content_height, height);
+        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]
@@ -8984,6 +8989,7 @@ ran the numbers
         group.carry(old, &link, &real);
         let texts: Vec<String> = group.docs().map(|d| d.text.text()).collect();
         assert_eq!(texts, ["one a.md\n", "two a.md\n"]);
+        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]
@@ -9004,6 +9010,7 @@ ran the numbers
         group.carry(old, &link, &real);
         assert_eq!((group.tab_count(), group.active_index()), (3, 2));
         assert_eq!(group.text.text(), "a thought");
+        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]

@@ -359,11 +359,11 @@ pub(crate) fn check(path: &Path, known: Option<DiskSnapshot>, clean: bool) -> Se
 }
 
 /// Whether a move from from to to carried the file known: nothing is left at from,
-/// and the file at to is the same device and inode. With no file known, any file
-/// at to is the one to read.
+/// and the file at to has its device, inode, size and mtime, since a deleted file's
+/// inode number can pass to a new one. With no file known, any file at to is read.
 pub(crate) fn follow(from: &Path, to: &Path, known: Option<&DiskSnapshot>) -> bool {
     std::fs::symlink_metadata(from).is_err()
-        && DiskSnapshot::of(to).is_some_and(|s| known.is_none_or(|k| s.same_file(k)))
+        && DiskSnapshot::of(to).is_some_and(|s| known.is_none_or(|k| s == *k))
 }
 
 /// Carry out a tree edit, returning the path it made or renamed to. Nothing on
@@ -1490,6 +1490,9 @@ mod tests {
         assert!(!follow(&a, &b, known));
         assert!(!follow(&a, &b, None));
         std::fs::remove_file(&a).unwrap();
+        // A file written since the tab read it is not followed, even in place.
+        std::fs::write(&b, "changed\n").unwrap();
+        assert!(!follow(&a, &b, known));
         // Another file at the end is not this one. A document that never read its
         // text tracks none, and reads whichever is there.
         std::fs::remove_file(&b).unwrap();

@@ -307,7 +307,7 @@ struct dirent *readdir(DIR *d) { REAL(struct dirent *, "readdir", DIR *); count_
 struct dirent64 *readdir64(DIR *d) { REAL(struct dirent64 *, "readdir64", DIR *); count_entry(d); return real(d); }
 int closedir(DIR *d) {
     REAL(int, "closedir", DIR *);
-    if (d && !guard) { int fd = dirfd(d); if (fd >= 0 && fd < MAXFD) fdlabel[fd] = 0; }
+    if (!guard) { int fd = dirfd(d); if (fd >= 0 && fd < MAXFD) fdlabel[fd] = 0; }
     return real(d);
 }
 

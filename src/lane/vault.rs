@@ -3019,7 +3019,13 @@ mod tests {
         d.events();
         fs::remove_dir_all(s.0.join("a")).unwrap();
         let c = d.settled();
-        assert_eq!(c.gone, [s.0.join("a"), s.0.join("a/x")]);
+        // The kernel reports a/x's own removal only once nothing holds it open. While
+        // another process reads it, the re-read of a lets a/x go without naming it.
+        let a = s.0.join("a");
+        assert!(
+            c.gone == [a.clone()] || c.gone == [a.clone(), a.join("x")],
+            "{c:?}"
+        );
         assert_eq!(c.listed, std::slice::from_ref(&s.0));
         assert_eq!(d.watched(), std::slice::from_ref(&s.0));
     }

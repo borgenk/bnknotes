@@ -3,8 +3,8 @@
 //! FreeType turns a TrueType/OpenType outline into an anti-aliased coverage
 //! bitmap, handling hinting, scan conversion, and per-size metrics. This is the
 //! thin FFI layer over it: a small extern block, one struct owning the C-side
-//! handles, a Drop impl, and methods returning owned data. The font file is read
-//! into a Vec the Face borrows, and coverage comes back as a byte vector.
+//! handles, a Drop impl, and methods returning owned data. FreeType maps the font
+//! file itself, and coverage comes back as a byte vector.
 //!
 //! FreeType exposes glyph data as struct fields reached from the Face pointer
 //! (face->glyph->bitmap, face->size->metrics), not accessors. The repr(C)
@@ -16,7 +16,7 @@
 
 use core::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_ushort, c_void};
 use core::ptr::{self, NonNull};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -496,19 +496,29 @@ const MAX_SYSTEM_CHARS: usize = 1 << 16;
 /// that order, so measuring and drawing pick the same face, and so does every
 /// thread's own Fonts.
 pub(crate) struct SystemFallback {
-    fonts: fontconfig::FallbackFonts,
+    family: String,
+    /// Sorted for the first character that needs it, so text the configured faces
+    /// cover never pays for the sort. None inside when fontconfig cannot sort.
+    fonts: OnceCell<Option<fontconfig::FallbackFonts>>,
     /// By character, the position in fonts of the one that draws it, or None.
     by_char: RefCell<HashMap<char, Option<usize>>>,
     faces: RefCell<SystemFaces>,
 }
 
 impl SystemFallback {
-    fn new(fonts: fontconfig::FallbackFonts) -> Self {
+    fn new(family: String) -> Self {
         Self {
-            fonts,
+            family,
+            fonts: OnceCell::new(),
             by_char: RefCell::new(HashMap::new()),
             faces: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn fonts(&self) -> Option<&fontconfig::FallbackFonts> {
+        self.fonts
+            .get_or_init(|| fontconfig::FallbackFonts::for_family(&self.family))
+            .as_ref()
     }
 
     /// The face that draws ch at size, or None when no installed font does.
@@ -517,7 +527,7 @@ impl SystemFallback {
         let at = match found {
             Some(at) => at,
             None => {
-                let at = self.fonts.covering(ch);
+                let at = self.fonts().and_then(|fonts| fonts.covering(ch));
                 let mut by_char = self.by_char.borrow_mut();
                 if by_char.len() >= MAX_SYSTEM_CHARS {
                     by_char.clear();
@@ -529,7 +539,7 @@ impl SystemFallback {
         if let Some(face) = self.faces.borrow().get(&(at, size)) {
             return face.clone();
         }
-        let face = (self.fonts.file(at))
+        let face = (self.fonts().and_then(|fonts| fonts.file(at)))
             .and_then(|file| open_variant(&file, size, None, &[], None))
             .map(Rc::new);
         self.faces.borrow_mut().insert((at, size), face.clone());
@@ -857,10 +867,9 @@ struct SizedFaces {
 
 /// A set of [`Face`]s at different pixel sizes and styles, so a document can mix
 /// body text, larger headings, and inline emphasis. Each distinct size opens the
-/// family's regular face plus whatever variant files exist (the same files,
-/// re-read per size); the first size opened is the fallback for any size that was
-/// not requested, and a missing variant falls back to the regular face, so a
-/// lookup can never fail and never panics.
+/// family's regular face plus whatever variant files exist; the first size opened is
+/// the fallback for any size that was not requested, and a missing variant falls back
+/// to the regular face, so a lookup can never fail and never panics.
 pub struct Fonts {
     sized: Vec<SizedFaces>,
     selection: FontSelection,
@@ -944,8 +953,7 @@ impl Fonts {
             line_height_scale,
         } = &selection;
         let emoji = EmojiFont::open().map(Rc::new);
-        let system = fontconfig::FallbackFonts::for_family(family)
-            .map(|fonts| Rc::new(SystemFallback::new(fonts)));
+        let system = Rc::new(SystemFallback::new(family.clone()));
         let mut sized: Vec<SizedFaces> = Vec::new();
         for &size in sizes {
             if size == 0 || sized.iter().any(|s| s.size == size) {
@@ -964,16 +972,10 @@ impl Fonts {
                     size,
                     emoji.as_ref(),
                     &fallback,
-                    system.as_ref(),
+                    Some(&system),
                 )
             };
-            let regular = open_face(
-                regular_file,
-                size,
-                emoji.as_ref(),
-                &fallback,
-                system.as_ref(),
-            )?;
+            let regular = open_face(regular_file, size, emoji.as_ref(), &fallback, Some(&system))?;
             let mut metrics = regular.metrics();
             // Grow the line box to the requested multiple of the size, keeping
             // the font's own line height as the floor so lines never overlap.
@@ -1066,9 +1068,8 @@ impl Fonts {
     }
 }
 
-/// Open `file` at `size` with the shared `emoji` font attached: the three-step
-/// face open (read the file, fix the pixel size, share the emoji font) that
-/// both the required regular face and the optional variants go through.
+/// Open file at size and attach what the faces of one Fonts share: the emoji font,
+/// the size's fallback chain and the system fallback.
 fn open_face(
     file: &FontFile,
     size: u32,
@@ -1686,6 +1687,21 @@ mod tests {
         let primary = fonts.face_for(key);
         assert!(std::ptr::eq(&*fonts.glyph_face(key, 'a'), primary));
         assert_eq!(primary.advance('a'), primary.load_advance('a'));
+    }
+
+    /// The sort walks every installed font, and each layout worker opens its own Fonts.
+    #[test]
+    fn the_system_fallback_sorts_only_for_a_character_no_configured_face_has() {
+        let fonts = Fonts::new(&[16]).expect("a default font");
+        let face = fonts.face(16, FontStyle::Regular);
+        let system = face.system.as_ref().expect("a system fallback");
+        for ch in ' '..='~' {
+            face.advance(ch);
+        }
+        assert!(system.fonts.get().is_none(), "ASCII needs no sort");
+        // An unassigned code point, which no font has.
+        face.advance('\u{0378}');
+        assert!(system.fonts.get().is_some());
     }
 
     #[test]

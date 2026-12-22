@@ -30,7 +30,7 @@ impl Unsettled {
 }
 
 /// The selected range of text, in the text as it is now.
-fn selected(text: &TextBuffer) -> Option<(Rope, Range<usize>)> {
+pub(super) fn selected(text: &TextBuffer) -> Option<(Rope, Range<usize>)> {
     text.selection()
         .map(|(start, end)| (text.rope().clone(), start..end))
 }
@@ -45,12 +45,10 @@ impl State {
         }
     }
 
-    /// Offer what a drag or a multi-click in pane i selected, now that it ended.
-    pub(super) fn offer_dragged(&mut self, i: usize) {
-        if let Some(text) = selected(&self.editors[i].text) {
-            self.unsettled = Unsettled::default();
-            self.offer_primary(text);
-        }
+    /// Offer what a drag or a multi-click selected, now that it ended.
+    pub(super) fn offer_dragged(&mut self, text: (Rope, Range<usize>)) {
+        self.unsettled = Unsettled::default();
+        self.offer_primary(text);
     }
 
     fn offer_primary(&mut self, (rope, range): (Rope, Range<usize>)) {

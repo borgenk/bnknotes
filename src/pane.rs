@@ -3082,7 +3082,7 @@ impl EditorPane {
     /// A sweep by character that starts in a block marker takes the whole marker
     /// with it (see TextBuffer::include_block_marker). A double or triple click has
     /// asked for a word or a line, so it keeps the marker out.
-    pub(crate) fn release_drag(&mut self) -> bool {
+    fn release_drag(&mut self) -> bool {
         let Some(drag) = self.drag.take() else {
             return false;
         };
@@ -4444,6 +4444,21 @@ impl PaneGroup {
     /// (a search wanting the buffer's text, which is what is on screen).
     pub(crate) fn docs(&self) -> impl Iterator<Item = &EditorPane> {
         self.tabs.iter().filter_map(Tab::as_doc)
+    }
+
+    /// Let go of a drag-selection in any open note, shown or not, because the button
+    /// came up. Returns the note that had one. A press in an empty pane drags in the
+    /// placeholder.
+    pub(crate) fn release_drags(&mut self) -> Option<&EditorPane> {
+        let mut dragged = None;
+        let docs = self.tabs.iter_mut().filter_map(Tab::as_doc_mut);
+        for doc in docs.chain([&mut self.placeholder]) {
+            doc.disarm_autoscroll();
+            if doc.release_drag() {
+                dragged = Some(&*doc);
+            }
+        }
+        dragged
     }
 
     /// Ask for every document the renames and moves made outside the editor would
@@ -5899,6 +5914,32 @@ mod tests {
     fn releasing_without_a_drag_reports_nothing_happened() {
         let mut pane = pane_of("## Some heading\nbody\n");
         assert!(!pane.release_drag(), "no drag was in flight");
+    }
+
+    #[test]
+    fn a_release_ends_a_drag_in_a_note_behind_another_tab() {
+        let mut group = PaneGroup::empty();
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.text = TextBuffer::from_text("one two".to_string());
+        let word = group.text.select_word_at(0);
+        group.drag = Some(DragSelect::text(word, DragGrain::Word));
+        group.autoscroll = AUTOSCROLL_STEP;
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        let note = group.release_drags().expect("the first tab had a drag");
+        assert_eq!(note.text.selection(), Some((0, 3)));
+        assert_eq!((note.dragging(), note.autoscroll), (false, 0));
+        assert!(group.release_drags().is_none(), "let go already");
+    }
+
+    #[test]
+    fn a_release_ends_a_drag_that_began_in_an_empty_pane() {
+        let mut group = PaneGroup::empty();
+        group.drag = Some(DragSelect::text((0, 0), DragGrain::Char));
+        assert!(group.dragging());
+        // A key typed meanwhile opens a note over it.
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        assert!(group.release_drags().is_some());
+        assert!(!group.placeholder.dragging());
     }
 
     /// The document the fold tests drive, with a section deep enough to nest.

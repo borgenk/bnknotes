@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::app::clipboard::{PasteMode, PasteTarget};
+use crate::app::primary::selected;
 use crate::app::{State, TabDrag, TabHover, TreeDrag, VaultDrag};
 use crate::confirm::Confirm;
 use crate::find;
@@ -1378,14 +1379,19 @@ impl State {
         if let Some(vault) = end.switch_vault {
             self.switch_vault(vault);
         }
-        let i = self.active_editor();
-        if self.editors[i].release_drag() {
+        // A shortcut can have moved the focus or shown another note since the press.
+        for i in 0..self.editors.len() {
+            let Some(note) = self.editors[i].release_drags() else {
+                continue;
+            };
+            let dragged = selected(&note.text);
             // Image sources under the selection ends were held collapsed while
             // dragging and can now expand.
             self.dirty = true;
-            self.offer_dragged(i);
+            if let Some(text) = dragged {
+                self.offer_dragged(text);
+            }
         }
-        self.editors[i].disarm_autoscroll();
     }
 
     /// Move the open palette's selection to the row the pointer is over, repainting if

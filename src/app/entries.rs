@@ -592,6 +592,7 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
@@ -666,10 +667,7 @@ mod tests {
 
     #[test]
     fn a_refusal_from_the_lane_reopens_the_field_with_its_reason() {
-        let root =
-            std::env::temp_dir().join(format!("bnknotes_lane_refusal_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("mkdir");
+        let root = TestDir::new("lane-refusal");
         std::fs::write(root.join("a.md"), b"a").expect("write a");
         let tree = Tree::new(crate::index::read(&root), BTreeSet::new(), true);
         let edit = EntryEdit::Rename {
@@ -705,7 +703,6 @@ mod tests {
         // Escape pressed while it waited closes it whatever the answer.
         naming.dropped = true;
         assert!(naming.answered(refusal));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A sidebar over root with alpha open, as a rename of alpha/a.md is typed.
@@ -733,9 +730,8 @@ mod tests {
         (pane, edit)
     }
 
-    fn naming_vault(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("bnknotes_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    fn naming_vault(tag: &str) -> TestDir {
+        let root = TestDir::new(tag);
         std::fs::create_dir_all(root.join("alpha")).expect("mkdir alpha");
         std::fs::write(root.join("alpha/a.md"), b"a").expect("write a");
         root
@@ -788,7 +784,7 @@ mod tests {
             crate::lane::vault::read_listing(&root, crate::index::Caps::VAULT).expect("list root");
         let tree = pane.tree.as_mut().expect("a tree");
         tree.index_mut().merge(
-            std::sync::Arc::from(root.as_path()),
+            std::sync::Arc::from(&*root),
             std::sync::Arc::new(listing),
             1,
         );
@@ -812,7 +808,6 @@ mod tests {
         };
         assert!(desk.entry_done(op, &result, &mut []).is_some());
         assert!(!desk.entry_pending());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -846,13 +841,11 @@ mod tests {
         pane.set_pending(None);
         pane.naming = Some(Naming::new(edit, None));
         assert!(!pane.show_naming());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn the_tree_menu_makes_entries_where_the_click_landed() {
-        let root = std::env::temp_dir().join(format!("bnknotes_tree_menu_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestDir::new("tree-menu");
         std::fs::create_dir_all(root.join("alpha")).expect("mkdir alpha");
         std::fs::write(root.join("alpha/a.md"), b"a").expect("write a");
         let expanded: BTreeSet<PathBuf> = [root.join("alpha")].into_iter().collect();
@@ -882,8 +875,6 @@ mod tests {
         assert_eq!(rows(tree_menu(Some(note), &root)), want);
 
         // Below the rows: at the top of the vault, with nothing to rename.
-        assert_eq!(rows(tree_menu(None, &root)), new_items(root.clone()));
-
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(rows(tree_menu(None, &root)), new_items(root.to_path_buf()));
     }
 }

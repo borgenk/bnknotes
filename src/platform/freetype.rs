@@ -1118,6 +1118,7 @@ fn copy_coverage(bitmap: &FtBitmap) -> (usize, usize, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use crate::platform::freetype::*;
+    use crate::platform::test_dir::TestDir;
 
     /// Every FreeType struct the faces read, measured from the FreeType headers for
     /// x86-64 Linux. FreeType allocates them, so a mirror may stop after the last field
@@ -1270,12 +1271,10 @@ mod tests {
 
     #[test]
     fn a_bitmap_strike_does_not_change_the_measured_advance() {
-        let path =
-            std::env::temp_dir().join(format!("bnknotes-strike-font-{}.ttf", std::process::id()));
+        let dir = TestDir::new("strike-font");
+        let path = dir.join("strike.ttf");
         std::fs::write(&path, font_with_a_bitmap_strike()).unwrap();
-        let face = Face::from_path_index(&path, 0);
-        std::fs::remove_file(&path).unwrap();
-        let face = face.expect("the font opens");
+        let face = Face::from_path_index(&path, 0).expect("the font opens");
         face.set_pixel_size(16).unwrap();
         assert!(face.rasterize('A').rows > 0, "'A' draws from its outline");
         assert_eq!(

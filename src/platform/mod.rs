@@ -38,6 +38,8 @@ pub(crate) mod pixel;
 pub(crate) mod protocol;
 pub(crate) mod scroll;
 pub(crate) mod shape;
+#[cfg(test)]
+pub(crate) mod test_dir;
 pub(crate) mod wire;
 pub(crate) mod xkb;
 

@@ -611,6 +611,7 @@ fn note_name(name: &str) -> Result<&str, EntryError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use crate::tree::*;
 
     /// Carry an edit out under a name through the file lane's own work. A rename
@@ -634,13 +635,11 @@ mod tests {
     }
 
     /// A throwaway directory tree under the temp dir, removed on drop.
-    struct Fixture(PathBuf);
+    struct Fixture(TestDir);
 
     impl Fixture {
         fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("bnknotes_tree_{}_{tag}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = TestDir::new(tag);
             std::fs::create_dir_all(dir.join("zeta")).expect("mkdir zeta");
             std::fs::create_dir_all(dir.join("alpha/nested")).expect("mkdir alpha/nested");
             std::fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
@@ -650,12 +649,6 @@ mod tests {
             std::fs::write(dir.join("alpha/a.md"), b"a").expect("write a");
             std::fs::write(dir.join("alpha/nested/deep.md"), b"d").expect("write deep");
             Self(dir)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -841,7 +834,9 @@ mod tests {
     #[test]
     fn a_new_note_is_made_empty_with_the_md_suffix() {
         let fx = Fixture::new("new_note");
-        let new = EntryEdit::NewNote { dir: fx.0.clone() };
+        let new = EntryEdit::NewNote {
+            dir: fx.0.to_path_buf(),
+        };
         let path = new.apply("Ideas").expect("make Ideas");
         assert_eq!(path, fx.0.join("Ideas.md"));
         assert_eq!(std::fs::read(&path).expect("read Ideas"), b"");
@@ -859,7 +854,10 @@ mod tests {
     #[test]
     fn a_new_note_never_replaces_one_already_there() {
         let fx = Fixture::new("new_note_taken");
-        let err = EntryEdit::NewNote { dir: fx.0.clone() }.apply("readme");
+        let err = EntryEdit::NewNote {
+            dir: fx.0.to_path_buf(),
+        }
+        .apply("readme");
         assert!(matches!(err, Err(EntryError::Exists)));
         assert_eq!(
             std::fs::read(fx.0.join("readme.md")).expect("read readme"),
@@ -885,8 +883,12 @@ mod tests {
         let fx = Fixture::new("bad_names");
         let before = on_disk(&fx.0);
         let edits = [
-            EntryEdit::NewNote { dir: fx.0.clone() },
-            EntryEdit::NewFolder { dir: fx.0.clone() },
+            EntryEdit::NewNote {
+                dir: fx.0.to_path_buf(),
+            },
+            EntryEdit::NewFolder {
+                dir: fx.0.to_path_buf(),
+            },
         ];
         for edit in &edits {
             assert!(matches!(edit.apply(""), Err(EntryError::Empty)));
@@ -904,8 +906,12 @@ mod tests {
     #[test]
     fn a_name_past_the_filesystem_limit_is_refused_and_nothing_is_made() {
         let fx = Fixture::new("long_names");
-        let note = EntryEdit::NewNote { dir: fx.0.clone() };
-        let folder = EntryEdit::NewFolder { dir: fx.0.clone() };
+        let note = EntryEdit::NewNote {
+            dir: fx.0.to_path_buf(),
+        };
+        let folder = EntryEdit::NewFolder {
+            dir: fx.0.to_path_buf(),
+        };
         // A note's file carries the suffix, so its name has three bytes less room,
         // and a typed suffix is counted once.
         let fits = "n".repeat(MAX_NAME_BYTES - 3);
@@ -996,7 +1002,10 @@ mod tests {
         assert_eq!(same.apply("readme").expect("rename to itself"), path);
         assert_eq!(std::fs::read(&path).expect("read readme"), b"r");
         assert_eq!(
-            EntryEdit::NewNote { dir: fx.0.clone() }.current_name(),
+            EntryEdit::NewNote {
+                dir: fx.0.to_path_buf()
+            }
+            .current_name(),
             None
         );
     }
@@ -1066,7 +1075,7 @@ mod tests {
         );
         // Below the rows: the top level, which for a nested note is a move.
         let a = alpha.join("a.md");
-        assert_eq!(drop_dir(&a, None, &fx.0), Some(fx.0.clone()));
+        assert_eq!(drop_dir(&a, None, &fx.0), Some(fx.0.to_path_buf()));
         // Where it already is: onto its own row, a sibling, its own folder, or the
         // top level for a top-level entry.
         assert_eq!(drop_dir(&readme, Some(row_at(&tree, &readme)), &fx.0), None);
@@ -1176,7 +1185,7 @@ mod tests {
         let fx = Fixture::new("pending_top");
         let mut tree = tree_at(&fx.0);
         tree.set_pending(Some(Pending {
-            dir: fx.0.clone(),
+            dir: fx.0.to_path_buf(),
             is_dir: true,
         }));
         assert_eq!(tree.pending_index(), Some(0));
@@ -1192,9 +1201,11 @@ mod tests {
     fn a_folder_made_under_the_filter_stays_listed_until_the_filter_changes() {
         let fx = Fixture::new("made_filtered");
         let mut tree = Tree::new(crate::index::read(&fx.0), BTreeSet::new(), false);
-        let path = EntryEdit::NewFolder { dir: fx.0.clone() }
-            .apply("drafts")
-            .expect("make drafts");
+        let path = EntryEdit::NewFolder {
+            dir: fx.0.to_path_buf(),
+        }
+        .apply("drafts")
+        .expect("make drafts");
         tree.made(&path, true);
         tree.reveal(&path, true);
         // Empty, yet listed, so it has a row to put a note in.
@@ -1243,13 +1254,20 @@ mod tests {
         // The index lists a note the disk does not hold yet, as it does for one the
         // editor has just made.
         tree.made(&fx.0.join("plan.md"), false);
-        let new = EntryEdit::NewNote { dir: fx.0.clone() };
+        let new = EntryEdit::NewNote {
+            dir: fx.0.to_path_buf(),
+        };
         assert!(tree.taken(&new, "plan"));
         assert!(
             !tree.taken(&new, "Plan"),
             "a name differing in case is another file"
         );
-        assert!(tree.taken(&EntryEdit::NewFolder { dir: fx.0.clone() }, "alpha"));
+        assert!(tree.taken(
+            &EntryEdit::NewFolder {
+                dir: fx.0.to_path_buf()
+            },
+            "alpha"
+        ));
         assert!(!tree.taken(&new, "other"));
         let rename = EntryEdit::Rename {
             path: fx.0.join("readme.md"),

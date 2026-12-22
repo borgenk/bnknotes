@@ -684,23 +684,17 @@ pub(crate) fn read(root: &Path) -> Index {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::fs;
 
     use crate::index::*;
 
     /// A fresh scratch directory per test, removed when the test ends.
-    struct Scratch(PathBuf);
+    struct Scratch(TestDir);
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "bnknotes-index-{}-{}",
-                std::process::id(),
-                name
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(TestDir::new(name))
         }
 
         fn files(&self, paths: &[&str]) {
@@ -713,12 +707,6 @@ mod tests {
                     fs::create_dir_all(path).unwrap();
                 }
             }
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -807,8 +795,8 @@ mod tests {
             depth: 1,
             ..Caps::VAULT
         };
-        let mut index = Index::new(s.0.clone(), caps);
-        for dir in [s.0.clone(), s.0.join("x")] {
+        let mut index = Index::new(s.0.to_path_buf(), caps);
+        for dir in [s.0.to_path_buf(), s.0.join("x")] {
             let l = crate::lane::vault::read_listing(&dir, caps).unwrap();
             index.merge(Arc::from(dir), Arc::new(l), 1);
         }

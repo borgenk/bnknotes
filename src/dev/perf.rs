@@ -1628,6 +1628,7 @@ fn report_mem(label: &str, bytes: u64, note: &str) {
 #[cfg(test)]
 mod tests {
     use crate::dev::perf::*;
+    use crate::platform::test_dir::TestDir;
 
     #[test]
     fn a_baseline_line_holds_exactly_its_numbers() {
@@ -1691,14 +1692,12 @@ mod tests {
 
     /// The paths of a baseline and an instruction baseline in a fresh folder, the
     /// first already written.
-    fn baseline_files(test: &str) -> (String, String) {
-        let dir = std::env::temp_dir().join(format!("bnknotes-gate-{test}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+    fn baseline_files(test: &str) -> (TestDir, String, String) {
+        let dir = TestDir::new(test);
         let path = |file: &str| dir.join(file).to_str().unwrap().to_string();
-        let paths = (path("baseline.txt"), path("instructions.txt"));
-        std::fs::write(&paths.0, "scenario\t100\t0\n").unwrap();
-        paths
+        let (baseline, instructions) = (path("baseline.txt"), path("instructions.txt"));
+        std::fs::write(&baseline, "scenario\t100\t0\n").unwrap();
+        (dir, baseline, instructions)
     }
 
     fn scenario(instructions: Option<u64>) -> [Sample; 1] {
@@ -1712,7 +1711,7 @@ mod tests {
 
     #[test]
     fn a_run_that_cannot_count_leaves_the_instruction_baseline_alone() {
-        let (baseline, instructions) = baseline_files("uncounted");
+        let (_dir, baseline, instructions) = baseline_files("uncounted");
         gate(&scenario(None), false, &baseline, &instructions).unwrap();
         assert!(!Path::new(&instructions).exists());
 
@@ -1728,7 +1727,7 @@ mod tests {
 
     #[test]
     fn a_counting_run_starts_the_instruction_baseline_and_later_runs_compare_with_it() {
-        let (baseline, instructions) = baseline_files("counted");
+        let (_dir, baseline, instructions) = baseline_files("counted");
         let saved = || {
             let text = std::fs::read_to_string(&instructions).unwrap();
             parse_instructions(&text).unwrap()["scenario"]

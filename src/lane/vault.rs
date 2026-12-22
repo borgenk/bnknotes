@@ -1849,6 +1849,7 @@ impl VaultLane {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::fs;
     use std::sync::mpsc::Receiver;
 
@@ -1858,30 +1859,17 @@ mod tests {
     use crate::lane::vault::*;
 
     /// A fresh scratch directory per test, removed when the test ends.
-    struct Scratch(PathBuf);
+    struct Scratch(TestDir);
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "bnknotes-vault-{}-{}",
-                std::process::id(),
-                name
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(TestDir::new(name))
         }
 
         fn dirs(&self, names: &[&str]) {
             for name in names {
                 fs::create_dir_all(self.0.join(name)).unwrap();
             }
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -2100,7 +2088,7 @@ mod tests {
         fs::write(&file, b"changed").unwrap();
         assert_eq!(
             d.settled().touched,
-            std::slice::from_ref(&s.0),
+            [s.0.to_path_buf()],
             "a change to a watched file has its folder's open files check the disk"
         );
     }
@@ -2245,7 +2233,7 @@ mod tests {
         let mut open = OpenFiles::default();
         assert_eq!(
             open.replace(arm(&[a.as_path(), b.as_path()])),
-            [(s.0.clone(), FileWatch::Arm)],
+            [(s.0.to_path_buf(), FileWatch::Arm)],
             "two files in a folder name it once"
         );
         let mut d = Driven::new();
@@ -2308,7 +2296,10 @@ mod tests {
         // The folder is watched before the answer that reports it, so a note made
         // in it afterwards is seen.
         fs::create_dir_all(s.0.join("projects")).unwrap();
-        assert_eq!(d.settled().listed, [s.0.clone(), s.0.join("projects")]);
+        assert_eq!(
+            d.settled().listed,
+            [s.0.to_path_buf(), s.0.join("projects")]
+        );
         fs::write(s.0.join("projects/plan.md"), b"x").unwrap();
         assert_eq!(
             d.settled().listed,
@@ -2338,7 +2329,7 @@ mod tests {
         );
         assert_eq!(
             d.watched(),
-            [s.0.clone(), s.0.join("posts")],
+            [s.0.to_path_buf(), s.0.join("posts")],
             "the renamed folder keeps its watch under its new path"
         );
         // A later drain still names entries by the new path.
@@ -2472,7 +2463,7 @@ mod tests {
         d.core.serve(
             Request::Open {
                 generation: 1,
-                root: s.0.clone(),
+                root: s.0.to_path_buf(),
                 open: Vec::new(),
             },
             &d.out,
@@ -2506,7 +2497,7 @@ mod tests {
         let reads = d.take_reads();
         assert_eq!(
             reads[..3],
-            [s.0.clone(), s.0.join("c"), s.0.join("b/y")],
+            [s.0.to_path_buf(), s.0.join("c"), s.0.join("b/y")],
             "the root, then the open folders: {reads:?}"
         );
         assert_eq!(reads.len(), 6, "each folder is read once: {reads:?}");
@@ -2525,11 +2516,11 @@ mod tests {
         fs::create_dir_all(s.0.join("new/sub")).unwrap();
         assert_eq!(
             d.settled().listed,
-            [s.0.clone(), s.0.join("new"), s.0.join("new/sub")]
+            [s.0.to_path_buf(), s.0.join("new"), s.0.join("new/sub")]
         );
         assert_eq!(
             d.take_reads(),
-            [s.0.clone(), s.0.join("new"), s.0.join("new/sub")],
+            [s.0.to_path_buf(), s.0.join("new"), s.0.join("new/sub")],
             "the folder the event named, and the new subtree"
         );
         assert!(d.watched().contains(&s.0.join("new/sub")));
@@ -2592,7 +2583,7 @@ mod tests {
         fs::write(s.0.join("a/x/one.md"), b"1").unwrap();
         fs::write(s.0.join("b/y/z/two.md"), b"2").unwrap();
         let mut d = Driven::new();
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.open(&s.0, &[]);
         fold(d.events(), &mut index);
         assert_eq!(index.dump(), crate::index::read(&s.0).dump());
@@ -2693,7 +2684,7 @@ mod tests {
         d.current.store(1, Ordering::SeqCst);
         let open = Request::Open {
             generation: 1,
-            root: s.0.clone(),
+            root: s.0.to_path_buf(),
             open: Vec::new(),
         };
         d.core.serve(open, &d.out);
@@ -2731,7 +2722,7 @@ mod tests {
         fs::write(s.0.join("new.md"), b"x").unwrap();
         assert_eq!(
             d.settled().listed,
-            std::slice::from_ref(&s.0),
+            [s.0.to_path_buf()],
             "a change in the root goes out"
         );
         fs::write(&note, b"changed").unwrap();
@@ -2758,7 +2749,7 @@ mod tests {
         d.current.store(1, Ordering::SeqCst);
         let open = Request::Open {
             generation: 1,
-            root: s.0.clone(),
+            root: s.0.to_path_buf(),
             open: Vec::new(),
         };
         d.core.serve(open, &d.out);
@@ -2791,7 +2782,7 @@ mod tests {
         d.walk();
         assert_eq!(
             Summary::of(d.events()).listed,
-            [s.0.clone(), s.0.join("new")],
+            [s.0.to_path_buf(), s.0.join("new")],
             "the root and the new folder are read once the window closes"
         );
     }
@@ -2806,7 +2797,10 @@ mod tests {
         fs::create_dir(s.0.join("a/new")).unwrap();
         fs::rename(s.0.join("a"), s.0.join("b")).unwrap();
         d.settled();
-        assert_eq!(d.watched(), [s.0.clone(), s.0.join("b"), s.0.join("b/new")]);
+        assert_eq!(
+            d.watched(),
+            [s.0.to_path_buf(), s.0.join("b"), s.0.join("b/new")]
+        );
     }
 
     #[test]
@@ -2948,7 +2942,7 @@ mod tests {
         d.current.store(1, Ordering::SeqCst);
         let open = Request::Open {
             generation: 1,
-            root: s.0.clone(),
+            root: s.0.to_path_buf(),
             open: Vec::new(),
         };
         d.core.serve(open, &d.out);
@@ -2960,7 +2954,7 @@ mod tests {
         };
         d.core.serve(early, &d.out);
         d.step(1);
-        assert_eq!(d.take_reads(), [s.0.clone(), s.0.join("z/deep")]);
+        assert_eq!(d.take_reads(), [s.0.to_path_buf(), s.0.join("z/deep")]);
         d.walk();
         assert_eq!(d.take_reads().len(), 4, "the rest of the walk: a, b, c, z");
 
@@ -2976,7 +2970,7 @@ mod tests {
             notes: 100,
         };
         d.open(&s.0, &[]);
-        assert_eq!(d.take_reads(), [s.0.clone(), s.0.join("a")]);
+        assert_eq!(d.take_reads(), [s.0.to_path_buf(), s.0.join("a")]);
         d.events();
         let generation = d.current.load(Ordering::SeqCst);
         let deep = Request::Prioritize {
@@ -3002,12 +2996,17 @@ mod tests {
         assert_eq!(c.moves, [moved(&s.0.join("a"), &s.0.join("b"))]);
         assert_eq!(
             d.take_reads(),
-            std::slice::from_ref(&s.0),
+            [s.0.to_path_buf()],
             "only the root is read again"
         );
         assert_eq!(
             d.watched(),
-            [s.0.clone(), s.0.join("b"), s.0.join("b/x"), s.0.join("b/y")]
+            [
+                s.0.to_path_buf(),
+                s.0.join("b"),
+                s.0.join("b/x"),
+                s.0.join("b/y")
+            ]
         );
     }
 
@@ -3050,8 +3049,8 @@ mod tests {
             c.gone == [a.clone()] || c.gone == [a.clone(), a.join("x")],
             "{c:?}"
         );
-        assert_eq!(c.listed, std::slice::from_ref(&s.0));
-        assert_eq!(d.watched(), std::slice::from_ref(&s.0));
+        assert_eq!(c.listed, [s.0.to_path_buf()]);
+        assert_eq!(d.watched(), [s.0.to_path_buf()]);
     }
 
     #[test]
@@ -3061,7 +3060,7 @@ mod tests {
         fs::write(s.0.join("c/n.md"), b"x").unwrap();
         let mut d = Driven::new();
         d.core.watcher.watch_limit = Some(2);
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.open(&s.0, &[]);
         let c = fold(d.events(), &mut index);
         assert_eq!(c.walked, 1);
@@ -3100,7 +3099,7 @@ mod tests {
         fs::write(s.0.join("a/x/one.md"), b"1").unwrap();
         let a = s.0.join("a");
         let mut d = Driven::new();
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.open(&s.0, &[]);
         fold(d.events(), &mut index);
         // Storage fails the read an event asks for.
@@ -3109,7 +3108,7 @@ mod tests {
         d.await_events();
         let c = fold(d.quiet_events(), &mut index);
         assert!(c.listed.is_empty() && c.gone.is_empty(), "{c:?}");
-        assert_eq!(d.watched(), [s.0.clone(), a.clone(), a.join("x")]);
+        assert_eq!(d.watched(), [s.0.to_path_buf(), a.clone(), a.join("x")]);
         assert_eq!(
             index.below(&a),
             Below::Notes,
@@ -3140,7 +3139,7 @@ mod tests {
         fs::write(s.0.join("a/x/one.md"), b"1").unwrap();
         let a = s.0.join("a");
         let mut d = Driven::new();
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.open(&s.0, &[]);
         fold(d.events(), &mut index);
         let before = index.dump();
@@ -3151,7 +3150,7 @@ mod tests {
         assert_eq!(index.dump(), before, "nothing the walk missed is dropped");
         assert_eq!(
             d.watched(),
-            [s.0.clone(), a.clone(), a.join("x"), s.0.join("b")]
+            [s.0.to_path_buf(), a.clone(), a.join("x"), s.0.join("b")]
         );
         // Storage answers again, and a folder gone meanwhile is dropped then.
         fs::remove_dir_all(a.join("x")).unwrap();
@@ -3167,7 +3166,7 @@ mod tests {
         s.dirs(&["a"]);
         let a = s.0.join("a");
         let mut d = Driven::new();
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.open(&s.0, &[]);
         fold(d.events(), &mut index);
         d.core.watcher.failing = vec![a.clone()];
@@ -3198,18 +3197,18 @@ mod tests {
         let a = s.0.join("a");
         let mut d = Driven::new();
         d.core.watcher.failing = vec![a.clone()];
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.open(&s.0, &[]);
         let c = fold(d.events(), &mut index);
         assert_eq!(c.walked, 1);
-        assert_eq!(c.listed, [s.0.clone(), s.0.join("b")]);
+        assert_eq!(c.listed, [s.0.to_path_buf(), s.0.join("b")]);
         assert!(index.listing(&a).is_none(), "not listed as an empty folder");
         d.core.watcher.failing.clear();
         fold(d.reread_events(), &mut index);
         assert_eq!(index.dump(), crate::index::read(&s.0).dump());
         assert_eq!(
             d.watched(),
-            [s.0.clone(), a.clone(), a.join("x"), s.0.join("b")]
+            [s.0.to_path_buf(), a.clone(), a.join("x"), s.0.join("b")]
         );
     }
 
@@ -3220,7 +3219,7 @@ mod tests {
         fs::write(s.0.join("a/n.md"), b"x").unwrap();
         let a = s.0.join("a");
         let mut d = Driven::new();
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.core.watcher.failing = vec![a.clone()];
         d.open(&s.0, &[]);
         fold(d.events(), &mut index);
@@ -3277,12 +3276,12 @@ mod tests {
         d.events();
         let mut reads = d.take_reads();
         reads.sort();
-        assert_eq!(reads, [s.0.clone(), a.clone(), a.join("x"), b]);
+        assert_eq!(reads, [s.0.to_path_buf(), a.clone(), a.join("x"), b]);
         // A change in the root reads the root again, and none of the folders
         // beneath it that hold no watch: they are not new.
         fs::write(s.0.join("n.md"), b"x").unwrap();
-        assert_eq!(d.settled().listed, std::slice::from_ref(&s.0));
-        assert_eq!(d.take_reads(), std::slice::from_ref(&s.0));
+        assert_eq!(d.settled().listed, [s.0.to_path_buf()]);
+        assert_eq!(d.take_reads(), [s.0.to_path_buf()]);
     }
 
     #[test]
@@ -3308,8 +3307,8 @@ mod tests {
         crate::lane::disk::save_atomic(&note, b"saved").unwrap();
         let saved = d.settled();
         assert_eq!(saved.moves, []);
-        assert_eq!(saved.touched, std::slice::from_ref(&s.0));
-        assert_eq!(saved.listed, std::slice::from_ref(&s.0));
+        assert_eq!(saved.touched, [s.0.to_path_buf()]);
+        assert_eq!(saved.listed, [s.0.to_path_buf()]);
         // A hidden file given a shown name is a rename all the same, a note or
         // not: a tab open on it follows.
         fs::rename(s.0.join(".draft.md"), s.0.join("draft.md")).unwrap();
@@ -3332,16 +3331,16 @@ mod tests {
         s.dirs(&["a/x"]);
         let a = s.0.join("a");
         let mut d = Driven::new();
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         // Room for the root's watch and a's: a/x is read and kept with none.
         d.core.watcher.watch_limit = Some(2);
         d.open(&s.0, &[]);
         fold(d.events(), &mut index);
-        assert_eq!(d.watched(), [s.0.clone(), a.clone(), a.join("x")]);
+        assert_eq!(d.watched(), [s.0.to_path_buf(), a.clone(), a.join("x")]);
         fs::remove_dir_all(&a).unwrap();
         d.await_events();
         fold(d.quiet_events(), &mut index);
-        assert_eq!(d.watched(), std::slice::from_ref(&s.0));
+        assert_eq!(d.watched(), [s.0.to_path_buf()]);
         // Made again, the folder and what is in it are read as new.
         s.dirs(&["a/x"]);
         fs::write(a.join("x/n.md"), b"x").unwrap();
@@ -3366,7 +3365,7 @@ mod tests {
         // Both halves of the rename are seen, the new name through b's watch.
         fs::rename(s.0.join("a"), b.join(".a")).unwrap();
         d.settled();
-        assert_eq!(d.watched(), [s.0.clone(), b]);
+        assert_eq!(d.watched(), [s.0.to_path_buf(), b]);
         assert_eq!(d.watch_count(), 2);
     }
 
@@ -3388,7 +3387,7 @@ mod tests {
         }
         assert_eq!(d.take_reads().len(), usize::from(REREADS));
         assert_eq!(d.core.unread.deadline(), None, "no read is left waiting");
-        assert_eq!(d.watched(), [s.0.clone(), a.clone(), a.join("x")]);
+        assert_eq!(d.watched(), [s.0.to_path_buf(), a.clone(), a.join("x")]);
     }
 
     #[test]
@@ -3400,7 +3399,7 @@ mod tests {
         let a = s.0.join("a");
         fs::set_permissions(&a, fs::Permissions::from_mode(0o000)).unwrap();
         let mut d = Driven::new();
-        let mut index = Index::new(s.0.clone(), Caps::VAULT);
+        let mut index = Index::new(s.0.to_path_buf(), Caps::VAULT);
         d.open(&s.0, &[]);
         fold(d.events(), &mut index);
         fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();

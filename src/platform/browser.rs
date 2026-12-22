@@ -479,6 +479,7 @@ fn has_allowed_scheme(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::platform::browser::*;
+    use crate::platform::test_dir::TestDir;
 
     #[test]
     fn a_target_that_is_not_what_it_reads_as_is_refused() {
@@ -611,17 +612,9 @@ mod tests {
         );
     }
 
-    /// A directory of the test's own under the temp dir, emptied first.
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("bnknotes-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        dir.canonicalize().expect("canonical scratch dir")
-    }
-
     #[test]
     fn a_file_target_that_would_run_something_is_refused_at_the_click() {
-        let dir = scratch("browser-files");
+        let dir = TestDir::new("browser-files");
         let write = |name: &str, mode: u32| {
             let path = dir.join(name);
             std::fs::write(&path, "x").expect("write");
@@ -694,7 +687,6 @@ mod tests {
         );
         // A directory opens in the file manager, exec bit and all.
         assert!(judge_file(&format!("file://{}", dir.display())).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

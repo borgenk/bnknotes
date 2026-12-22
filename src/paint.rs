@@ -4705,6 +4705,7 @@ pub(crate) fn push_confirm(
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::time::{Duration, Instant};
 
     use crate::paint::*;
@@ -6816,22 +6817,14 @@ mod tests {
     }
 
     /// A throwaway directory removed on drop, for driving the real [`push_tree`].
-    struct TreeDir(std::path::PathBuf);
+    struct TreeDir(TestDir);
 
     impl TreeDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("bnknotes_paint_tree_{}_{tag}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = TestDir::new(tag);
             std::fs::create_dir_all(dir.join("folder")).expect("mkdir folder");
             std::fs::write(dir.join("note.md"), b"n").expect("write note");
             Self(dir)
-        }
-    }
-
-    impl Drop for TreeDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

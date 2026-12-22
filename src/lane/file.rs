@@ -981,6 +981,7 @@ impl FileDesk {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::os::unix::net::UnixListener;
 
     use crate::confirm::{Subject, save_and_ask, save_the_rest};
@@ -988,17 +989,9 @@ mod tests {
     use crate::pane::{AtRisk, Closing, DiskConflict, Opening, PendingView, restore_group};
     use crate::store::PaneSession;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-file-lane-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn something_that_is_not_a_file_is_refused() {
-        let dir = temp_dir("not-a-file");
+        let dir = TestDir::new("not-a-file");
         let socket = dir.join("x.md");
         let _listener = UnixListener::bind(&socket).unwrap();
         assert!(load(&socket).is_err(), "a socket named like a note");
@@ -1014,7 +1007,6 @@ mod tests {
             load(&dir.join("z.md")).is_err(),
             "a folder named like a note"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     unsafe extern "C" {
@@ -1023,11 +1015,13 @@ mod tests {
 
     #[test]
     fn a_name_free_in_the_index_and_taken_on_disk_is_refused_by_the_lane() {
-        let vault = temp_dir("taken-on-disk");
+        let vault = TestDir::new("taken-on-disk");
         let tree = crate::tree::Tree::new(crate::index::read(&vault), Default::default(), true);
         // The index read the vault before another program made the note.
         std::fs::write(vault.join("Plan.md"), "theirs\n").unwrap();
-        let edit = crate::tree::EntryEdit::NewNote { dir: vault.clone() };
+        let edit = crate::tree::EntryEdit::NewNote {
+            dir: vault.to_path_buf(),
+        };
         assert!(!tree.taken(&edit, "Plan"));
         let op = edit.op("Plan").unwrap().unwrap();
         assert!(matches!(entry(&op), Err(EntryError::Exists)));
@@ -1051,12 +1045,11 @@ mod tests {
             std::fs::read_to_string(vault.join("draft.md")).unwrap(),
             "mine\n"
         );
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn one_entry_edit_at_a_time() {
-        let vault = temp_dir("one-edit");
+        let vault = TestDir::new("one-edit");
         let mut desk = FileDesk::default();
         let edit = EntryOp::NewNote(vault.join("a.md"));
         let first = desk.start_entry(edit.clone()).unwrap();
@@ -1098,12 +1091,11 @@ mod tests {
         assert!(!desk.entry_pending());
         assert!(pump(&mut desk, &mut []).is_empty());
         assert!(!vault.join("b").exists());
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn a_tree_edit_waits_for_a_save_in_flight_inside_it() {
-        let vault = temp_dir("rename-waits");
+        let vault = TestDir::new("rename-waits");
         let notes = vault.join("notes");
         std::fs::create_dir_all(&notes).unwrap();
         std::fs::write(notes.join("a.md"), "a\n").unwrap();
@@ -1154,14 +1146,13 @@ mod tests {
             groups[0].path.as_deref(),
             Some(journal.join("a.md").as_path())
         );
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn a_tree_edit_waits_while_a_call_for_a_vault_left_behind_is_in_flight() {
-        let old = temp_dir("left-call");
+        let old = TestDir::new("left-call");
         std::fs::write(old.join("a.md"), "a\n").unwrap();
-        let new = temp_dir("left-call-new");
+        let new = TestDir::new("left-call-new");
         let mut groups = open(&old.join("a.md"));
         groups[0].active_doc_mut().text.insert_str("edited ");
         groups[0].want_saves();
@@ -1190,13 +1181,11 @@ mod tests {
             "{} sent",
             sent.len()
         );
-        std::fs::remove_dir_all(&old).ok();
-        std::fs::remove_dir_all(&new).ok();
     }
 
     #[test]
     fn tabs_under_a_renamed_folder_repoint_on_the_answer_and_their_saves_wait() {
-        let vault = temp_dir("rename-holds");
+        let vault = TestDir::new("rename-holds");
         let notes = vault.join("notes");
         std::fs::create_dir_all(&notes).unwrap();
         for (name, text) in [("a.md", "a\n"), ("b.md", "b\n"), ("c.md", "c\n")] {
@@ -1256,13 +1245,12 @@ mod tests {
         assert_eq!(groups[1].text.text(), "b\n");
         assert!(!notes.exists(), "nothing is made at the old path");
         assert!(desk.departing().next().is_none());
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn a_file_link_is_judged_on_the_lane() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("link");
+        let dir = TestDir::new("link");
         let write = |name: &str, content: &[u8], mode: u32| {
             let path = dir.join(name);
             std::fs::write(&path, content).unwrap();
@@ -1295,12 +1283,11 @@ mod tests {
             target.starts_with("file://") && target.ends_with("/report.pdf"),
             "{target}"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_pasted_picture_takes_a_free_name_in_the_vaults_own_folder() {
-        let vault = temp_dir("picture");
+        let vault = TestDir::new("picture");
         std::fs::create_dir_all(vault.join("assets")).unwrap();
         std::fs::write(
             vault.join("assets/Pasted image 20260717041530.png"),
@@ -1311,7 +1298,7 @@ mod tests {
             op: 0,
             doc: DocId::from_raw(1),
             replaces: None,
-            vault: vault.clone(),
+            vault: vault.to_path_buf(),
             bytes: b"second".to_vec(),
             ext: "png",
             stamp: "20260717041530".to_string(),
@@ -1334,9 +1321,9 @@ mod tests {
             b"first"
         );
         // A vault with no attachment folder gets the first one made.
-        let fresh = temp_dir("picture-fresh");
+        let fresh = TestDir::new("picture-fresh");
         let job = PictureJob {
-            vault: fresh.clone(),
+            vault: fresh.to_path_buf(),
             ..job
         };
         let (name, _) = write_picture(&job).unwrap();
@@ -1344,82 +1331,73 @@ mod tests {
             std::fs::read(fresh.join(ATTACHMENT_DIRS[0]).join(&name)).unwrap(),
             b"second"
         );
-        std::fs::remove_dir_all(&vault).ok();
-        std::fs::remove_dir_all(&fresh).ok();
     }
 
     #[test]
     fn an_attachment_goes_where_the_vault_already_files_them() {
         // A vault keeps its own convention: whichever folder it has is the one the
         // next paste joins, so no second attachment folder appears beside it.
-        let vault = temp_dir("attach-existing");
+        let vault = TestDir::new("attach-existing");
         std::fs::create_dir_all(vault.join("@attachment")).unwrap();
         assert_eq!(attachment_dir(&vault), vault.join("@attachment"));
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn a_vault_with_no_attachment_folder_gets_the_default() {
-        let vault = temp_dir("attach-fresh");
+        let vault = TestDir::new("attach-fresh");
         assert_eq!(attachment_dir(&vault), vault.join(ATTACHMENT_DIRS[0]));
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn the_search_order_decides_between_two_attachment_folders() {
         // A vault with more than one only decides which the next paste joins; the read
         // side still finds an embed in either.
-        let vault = temp_dir("attach-both");
+        let vault = TestDir::new("attach-both");
         std::fs::create_dir_all(vault.join("@attachment")).unwrap();
         std::fs::create_dir_all(vault.join("assets")).unwrap();
         assert_eq!(attachment_dir(&vault), vault.join("assets"));
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn a_file_named_like_an_attachment_folder_is_not_one() {
         // A note called attachments must not become the place pictures are written.
-        let vault = temp_dir("attach-file-not-dir");
+        let vault = TestDir::new("attach-file-not-dir");
         std::fs::write(vault.join(ATTACHMENT_DIRS[0]), b"not a folder").unwrap();
         std::fs::create_dir_all(vault.join("@attachment")).unwrap();
         assert_eq!(attachment_dir(&vault), vault.join("@attachment"));
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn an_attachment_is_named_pasted_image_and_a_stamp() {
-        let dir = temp_dir("attach-name");
+        let dir = TestDir::new("attach-name");
         let (name, path) = free_attachment_name(&dir, "20260717041530", "png").unwrap();
         assert_eq!(name, "Pasted image 20260717041530.png");
         assert_eq!(path, dir.join(&name));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_second_paste_in_the_same_second_takes_a_counter() {
         // The stamp only counts to the second, so two quick pastes would otherwise
         // write the same name twice and the first picture would be gone.
-        let dir = temp_dir("attach-counter");
+        let dir = TestDir::new("attach-counter");
         std::fs::write(dir.join("Pasted image 20260717041530.png"), b"first").unwrap();
         let (name, _) = free_attachment_name(&dir, "20260717041530", "png").unwrap();
         assert_eq!(name, "Pasted image 20260717041530 1.png");
         std::fs::write(dir.join(&name), b"second").unwrap();
         let (name, _) = free_attachment_name(&dir, "20260717041530", "png").unwrap();
         assert_eq!(name, "Pasted image 20260717041530 2.png");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_name_carries_the_images_own_extension() {
-        let dir = temp_dir("attach-ext");
+        let dir = TestDir::new("attach-ext");
         let (name, _) = free_attachment_name(&dir, "20260717041530", "jpg").unwrap();
         assert!(name.ends_with(".jpg"));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_missing_note_loads_empty_and_a_large_one_is_refused() {
-        let dir = temp_dir("load");
+        let dir = TestDir::new("load");
         let missing = load(&dir.join("new.md")).unwrap();
         assert_eq!((missing.text.as_str(), missing.disk), ("", None));
         let big = dir.join("big.md");
@@ -1430,12 +1408,11 @@ mod tests {
         let crlf = load(&dir.join("crlf.md")).unwrap();
         assert_eq!(crlf.text, "a\nb\n");
         assert_eq!(crlf.disk, DiskSnapshot::of(&dir.join("crlf.md")));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn the_guard_runs_right_before_the_write() {
-        let dir = temp_dir("guard");
+        let dir = TestDir::new("guard");
         let path = dir.join("n.md");
         std::fs::write(&path, "v1\n").unwrap();
         let job = SaveJob {
@@ -1463,12 +1440,11 @@ mod tests {
         };
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
         assert_eq!(Some(after), DiskSnapshot::of(&path));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_save_makes_a_deleted_note_again_only_when_asked_to() {
-        let dir = temp_dir("remake");
+        let dir = TestDir::new("remake");
         let path = dir.join("work/plans/n.md");
         std::fs::create_dir_all(dir.join("work/plans")).unwrap();
         std::fs::write(&path, "v1\n").unwrap();
@@ -1491,13 +1467,12 @@ mod tests {
         };
         assert!(matches!(save(&job), SaveOutcome::Written(_)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_note_that_cannot_be_looked_at_is_not_taken_for_deleted() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("unknown");
+        let dir = TestDir::new("unknown");
         let (folder, path) = (dir.join("work"), dir.join("work/n.md"));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(&path, "v1\n").unwrap();
@@ -1518,12 +1493,11 @@ mod tests {
         groups[0].want_saves();
         groups[0].serve_inline();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_check_reads_the_text_only_for_a_clean_buffer() {
-        let dir = temp_dir("check");
+        let dir = TestDir::new("check");
         let path = dir.join("n.md");
         std::fs::write(&path, "v1\n").unwrap();
         let known = DiskSnapshot::of(&path);
@@ -1543,12 +1517,11 @@ mod tests {
         ));
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(check(&path, known, true), Seen::Deleted));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_follow_needs_the_same_file_at_the_end_and_nothing_at_the_start() {
-        let dir = temp_dir("follow");
+        let dir = TestDir::new("follow");
         let (a, b) = (dir.join("a.md"), dir.join("b.md"));
         std::fs::write(&a, "x\n").unwrap();
         let known = DiskSnapshot::of(&a).unwrap();
@@ -1573,7 +1546,6 @@ mod tests {
         assert!(follow(&a, &b, None));
         std::fs::remove_file(&b).unwrap();
         assert!(!follow(&a, &b, None), "nothing is at the end");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Pump once and hand back what went out, unanswered.
@@ -1599,7 +1571,7 @@ mod tests {
         // Ctrl+S on an unedited deleted note, the last copy of its text, then a
         // close before the answer: the folder is locked, or another file landed.
         for locked in [true, false] {
-            let dir = temp_dir(&format!("requested-close-{locked}"));
+            let dir = TestDir::new(&format!("requested-close-{locked}"));
             let path = dir.join("n.md");
             std::fs::write(&path, "last copy\n").unwrap();
             let mut groups = open(&path);
@@ -1622,13 +1594,12 @@ mod tests {
             assert_eq!(groups[0].text.text(), "last copy\n");
             // The window's close asks about it too.
             assert!(save_and_ask(Subject::Quit, &mut groups).is_some());
-            std::fs::remove_dir_all(&dir).ok();
         }
     }
 
     #[test]
     fn a_save_requested_while_an_autosave_finds_the_file_gone_makes_it_again() {
-        let dir = temp_dir("requested-during");
+        let dir = TestDir::new("requested-during");
         let path = dir.join("n.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = open(&path);
@@ -1658,13 +1629,12 @@ mod tests {
         desk.serve_inline(&mut groups, 0);
         assert!(groups[0].file_gone());
         assert!(!path.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_saves_own_event_raises_no_conflict_in_either_order() {
         for check_answers_first in [true, false] {
-            let dir = temp_dir(&format!("own-event-{check_answers_first}"));
+            let dir = TestDir::new(&format!("own-event-{check_answers_first}"));
             let path = dir.join("n.md");
             std::fs::write(&path, "v1\n").unwrap();
             let mut groups = open(&path);
@@ -1698,13 +1668,12 @@ mod tests {
             assert!(!doc.text.is_modified());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
             assert!(desk.idle());
-            std::fs::remove_dir_all(&dir).ok();
         }
     }
 
     #[test]
     fn a_save_wanted_during_a_move_goes_to_the_new_path() {
-        let dir = temp_dir("save-during-move");
+        let dir = TestDir::new("save-during-move");
         let (a, b) = (dir.join("a.md"), dir.join("b.md"));
         std::fs::write(&a, "x\n").unwrap();
         let mut groups = open(&a);
@@ -1728,12 +1697,11 @@ mod tests {
         assert!(!a.exists(), "no second note at the old name");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "y x\n");
         assert_eq!(groups[0].path.as_deref(), Some(b.as_path()));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_tab_follows_an_outside_move_only_after_the_identity_check() {
-        let dir = temp_dir("follow-after-check");
+        let dir = TestDir::new("follow-after-check");
         let (a, b, c) = (dir.join("a.md"), dir.join("b.md"), dir.join("c.md"));
         std::fs::write(&a, "mine\n").unwrap();
         let mut groups = open(&a);
@@ -1767,13 +1735,12 @@ mod tests {
         groups[0].want_checks();
         desk.serve_inline(&mut groups, 0);
         assert_eq!(groups[0].conflict, Some(DiskConflict::Deleted));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_document_a_vault_switch_left_behind_is_watched_only_as_kept() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("watched");
+        let dir = TestDir::new("watched");
         let locked = dir.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
         let (a, b, c, d) = (
@@ -1836,12 +1803,11 @@ mod tests {
             ]
         );
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_closed_tabs_follow_goes_again_when_the_lane_moves_to_a_new_thread() {
-        let dir = temp_dir("held-follow");
+        let dir = TestDir::new("held-follow");
         let (left, opened) = (dir.join("left"), dir.join("opened"));
         std::fs::create_dir_all(&left).unwrap();
         std::fs::create_dir_all(&opened).unwrap();
@@ -1926,13 +1892,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&c).unwrap(), "kept x\n");
         assert!(!b.exists(), "nothing is made at the old path");
         assert_eq!(desk.saving(&groups), 2, "the two left behind");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_vault_switch_keeps_its_saves_and_surfaces_a_failure() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("switch");
+        let dir = TestDir::new("switch");
         let (open_dir, locked) = (dir.join("open"), dir.join("locked"));
         std::fs::create_dir_all(&open_dir).unwrap();
         std::fs::create_dir_all(&locked).unwrap();
@@ -1968,13 +1933,12 @@ mod tests {
         assert!(matches!(new[1].at_risk(), Some(AtRisk::SaveFailed(_))));
         assert_eq!(new[1].text.text(), "edited b\n");
         assert!(desk.departing().next().is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_switch_without_saving_leaves_behind_the_note_it_asked_about() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("switch-let-go");
+        let dir = TestDir::new("switch-let-go");
         let (open_dir, locked) = (dir.join("open"), dir.join("locked"));
         std::fs::create_dir_all(&open_dir).unwrap();
         std::fs::create_dir_all(&locked).unwrap();
@@ -2028,12 +1992,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "edited a\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "b\n");
         assert!(desk.departing().next().is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn undoing_during_a_save_then_closing_writes_the_undone_text() {
-        let dir = temp_dir("undo-during-save");
+        let dir = TestDir::new("undo-during-save");
         let path = dir.join("n.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = open(&path);
@@ -2055,12 +2018,11 @@ mod tests {
         desk.serve_inline(&mut groups, 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
         assert!(desk.departing().next().is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_note_a_vault_left_behind_is_saving_is_read_after_that_save() {
-        let dir = temp_dir("read-after-left-save");
+        let dir = TestDir::new("read-after-left-save");
         let (path, other) = (dir.join("n.md"), dir.join("other.md"));
         std::fs::write(&path, "v1\n").unwrap();
         std::fs::write(&other, "other\n").unwrap();
@@ -2095,12 +2057,11 @@ mod tests {
         }
         assert_eq!(new[0].text.text(), "typed v1\n");
         assert!(!new[0].text.is_modified());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn an_undo_during_a_save_leaves_text_for_the_autosave() {
-        let dir = temp_dir("undo-autosave");
+        let dir = TestDir::new("undo-autosave");
         let path = dir.join("n.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = open(&path);
@@ -2127,12 +2088,11 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
         assert_eq!(groups[0].poll_unsaved(), (false, false));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_check_that_finds_the_file_changed_under_edits_brings_a_closed_tab_back() {
-        let dir = temp_dir("check-under-edits");
+        let dir = TestDir::new("check-under-edits");
         let (path, other) = (dir.join("n.md"), dir.join("other.md"));
         std::fs::write(&path, "v1\n").unwrap();
         std::fs::write(&other, "other\n").unwrap();
@@ -2166,14 +2126,13 @@ mod tests {
         assert_eq!(back.text.text(), "mine v1\n");
         assert_eq!(back.conflict, Some(DiskConflict::Changed));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_closed_tab_that_comes_back_asks_again_for_its_pictures() {
         use crate::lane::image::{self, ImageDesk};
         use crate::render::image::Lookup;
-        let dir = temp_dir("pictures-come-back");
+        let dir = TestDir::new("pictures-come-back");
         let (path, other) = (dir.join("n.md"), dir.join("other.md"));
         std::fs::write(&path, "![](pic.png)\n").unwrap();
         std::fs::write(&other, "other\n").unwrap();
@@ -2228,12 +2187,11 @@ mod tests {
             .find(|d| d.path.as_deref() == Some(path.as_path()))
             .expect("the note is a tab again");
         assert_eq!(back.images.lookup("pic.png"), Lookup::Ready);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn keep_mine_after_reload_keeps_the_edits() {
-        let dir = temp_dir("keep-after-reload");
+        let dir = TestDir::new("keep-after-reload");
         let path = dir.join("n.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = open(&path);
@@ -2256,12 +2214,11 @@ mod tests {
         groups[0].want_saves();
         desk.serve_inline(&mut groups, 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_change_seen_while_a_note_loads_is_checked_once_its_text_arrives() {
-        let dir = temp_dir("check-after-load");
+        let dir = TestDir::new("check-after-load");
         let path = dir.join("n.md");
         std::fs::write(&path, "v1\n").unwrap();
         let tab = PaneSession {
@@ -2282,7 +2239,6 @@ mod tests {
         }
         let check = pump(&mut desk, &mut groups);
         assert!(matches!(check.as_slice(), [Request::Check { .. }]));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2307,7 +2263,7 @@ mod tests {
         };
         // The rename lands before the tab's read goes out, and after.
         for read_sent in [false, true] {
-            let dir = temp_dir(&format!("follow-unread-{read_sent}"));
+            let dir = TestDir::new(&format!("follow-unread-{read_sent}"));
             let (a, b) = (dir.join("a.md"), dir.join("b.md"));
             std::fs::write(&a, "mine\n").unwrap();
             let tab = PaneSession {
@@ -2337,13 +2293,12 @@ mod tests {
             assert_eq!(groups[0].text.text(), "mine\n", "read sent: {read_sent}");
             assert!(!groups[0].text.is_modified());
             assert!(!a.exists(), "nothing is made at the old name");
-            std::fs::remove_dir_all(&dir).ok();
         }
     }
 
     #[test]
     fn reads_asked_under_a_link_answer_after_the_vault_takes_its_real_path() {
-        let dir = std::fs::canonicalize(temp_dir("carry-in-flight")).unwrap();
+        let dir = TestDir::new("carry-in-flight");
         let (real, link) = (dir.join("real"), dir.join("link"));
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -2397,12 +2352,11 @@ mod tests {
             !real.join("b.md").exists(),
             "nothing is made at the old name"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_note_held_for_its_save_goes_on_under_the_real_path() {
-        let dir = std::fs::canonicalize(temp_dir("carry-departing")).unwrap();
+        let dir = TestDir::new("carry-departing");
         let (real, link) = (dir.join("real"), dir.join("link"));
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -2420,12 +2374,11 @@ mod tests {
         desk.rename_root(&link, &real);
         let held: Vec<Option<&Path>> = desk.departing().map(|d| d.path.as_deref()).collect();
         assert_eq!(held, [Some(real.join("a.md").as_path()), Some(&*elsewhere)]);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_note_typed_into_while_its_move_is_checked_stays_at_its_name() {
-        let dir = temp_dir("follow-typed");
+        let dir = TestDir::new("follow-typed");
         let (a, b) = (dir.join("a.md"), dir.join("b.md"));
         std::fs::write(&a, "mine\n").unwrap();
         let tab = PaneSession {
@@ -2453,12 +2406,11 @@ mod tests {
         assert_eq!(groups[0].path.as_deref(), Some(a.as_path()));
         assert_eq!(groups[0].text.text(), "new");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "mine\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_note_being_written_where_no_file_was_stays_at_its_name() {
-        let dir = temp_dir("follow-new-note");
+        let dir = TestDir::new("follow-new-note");
         let (a, b) = (dir.join("a.md"), dir.join("b.md"));
         let mut groups = open(&a);
         groups[0].active_doc_mut().text.insert_str("draft");
@@ -2470,12 +2422,11 @@ mod tests {
         }];
         assert!(!groups[0].want_follows(&moves));
         assert_eq!(groups[0].path.as_deref(), Some(a.as_path()));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_tree_edit_on_a_thread_the_lane_left_makes_way_and_still_answers() {
-        let dir = temp_dir("left-edit");
+        let dir = TestDir::new("left-edit");
         let (old_vault, new_vault) = (dir.join("old"), dir.join("new"));
         let notes = old_vault.join("notes");
         std::fs::create_dir_all(&notes).unwrap();
@@ -2539,12 +2490,11 @@ mod tests {
             "edited a\n"
         );
         assert!(!notes.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_lane_held_by_the_vault_left_does_not_hold_the_new_vaults_tabs() {
-        let dir = temp_dir("held");
+        let dir = TestDir::new("held");
         let old_note = dir.join("old.md");
         std::fs::write(&old_note, "old\n").unwrap();
         let mut old = open(&old_note);
@@ -2625,13 +2575,12 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&old_note).unwrap(), "edited old\n");
         assert!(desk.departing().next().is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_tab_back_from_the_vault_left_keeps_its_tag_and_is_watched_for_a_hold() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("back-from-left");
+        let dir = TestDir::new("back-from-left");
         let locked = dir.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
         let note = locked.join("n.md");
@@ -2675,12 +2624,11 @@ mod tests {
         });
         assert_eq!(tags, [(0, true)]);
         assert_eq!(desk.check_at(), Some(t1 + HELD_AFTER));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn at_most_four_loads_are_outstanding_and_the_clicked_tab_is_next() {
-        let dir = temp_dir("loads");
+        let dir = TestDir::new("loads");
         let tabs: Vec<PaneSession> = (0..10)
             .map(|i| {
                 let path = dir.join(format!("n{i}.md"));
@@ -2712,12 +2660,11 @@ mod tests {
         assert!(
             matches!(next.as_slice(), [Request::Load { path, .. }] if *path == dir.join("n7.md"))
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_search_hit_opened_in_a_note_still_loading_lands_when_its_text_arrives() {
-        let dir = temp_dir("hit-pending");
+        let dir = TestDir::new("hit-pending");
         let path = dir.join("n.md");
         std::fs::write(&path, "first line\nsecond target\n").unwrap();
         let mut doc = EditorPane::pending(&path, PendingView::default());
@@ -2725,12 +2672,11 @@ mod tests {
         assert_eq!(doc.text.cursor(), 0, "no text to place it in yet");
         doc.serve_inline();
         assert_eq!(doc.text.cursor(), 18, "on the match");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_place_past_the_end_clamps_when_the_text_arrives() {
-        let dir = temp_dir("pending");
+        let dir = TestDir::new("pending");
         let path = dir.join("n.md");
         std::fs::write(&path, "abc\n").unwrap();
         let mut doc = EditorPane::pending(
@@ -2742,6 +2688,5 @@ mod tests {
         );
         doc.serve_inline();
         assert_eq!(doc.text.cursor(), 4, "the caret clamps into the text");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -255,6 +255,7 @@ impl Quit {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::path::{Path, PathBuf};
 
     use crate::lane::file::{self, FileDesk};
@@ -262,13 +263,6 @@ mod tests {
     use crate::pane::AtRisk;
     use crate::quit::*;
     use crate::store::Session;
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("bnknotes-quit-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     /// Two panes, the first with the note at path open, loaded and edited.
     fn edited(path: &Path) -> [PaneGroup; 2] {
@@ -280,7 +274,7 @@ mod tests {
 
     #[test]
     fn quit_waits_for_saves_and_a_second_close_asks() {
-        let dir = temp_dir("waits");
+        let dir = TestDir::new("waits");
         let path = dir.join("Plans.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = edited(&path);
@@ -338,13 +332,12 @@ mod tests {
             quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
             Step::SaveLayout
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_save_that_fails_during_the_quit_wait_asks() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("fails");
+        let dir = TestDir::new("fails");
         let path = dir.join("Plans.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = edited(&path);
@@ -406,13 +399,12 @@ mod tests {
             Step::SaveLayout
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_save_that_fails_while_the_close_asks_is_listed_before_discard() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("fails-while-asking");
+        let dir = TestDir::new("fails-while-asking");
         let path = dir.join("Plans.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = edited(&path);
@@ -444,13 +436,12 @@ mod tests {
         assert_eq!((again.subject(), again.items().len()), (&switch, 2));
         // A tab's own panel is left alone.
         assert!(quit.ask(Some(&Subject::Tab), &groups).is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn quitting_without_saving_waits_for_no_save_of_a_note_it_asked_about() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("failed-before");
+        let dir = TestDir::new("failed-before");
         let (locked, open) = (dir.join("locked"), dir.join("open"));
         std::fs::create_dir_all(&locked).unwrap();
         std::fs::create_dir_all(&open).unwrap();
@@ -503,7 +494,6 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&plans).unwrap(), "v1\n");
         assert_eq!(std::fs::read_to_string(&inbox).unwrap(), "typed v1\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A note in locked whose save has failed, open and edited in the first of
@@ -534,7 +524,7 @@ mod tests {
 
     #[test]
     fn the_autosave_leaves_a_note_alone_while_a_panel_asks_about_it() {
-        let dir = temp_dir("autosave-under");
+        let dir = TestDir::new("autosave-under");
         let mut desk = FileDesk::default();
         let (path, mut groups) = failed(&dir.join("locked"), &mut desk);
         let mut quit = Quit::Running;
@@ -560,12 +550,11 @@ mod tests {
         confirm::save_all(None, &mut groups);
         let retry = sent(&mut desk, &mut groups);
         assert!(matches!(retry.as_slice(), [file::Request::Save(job)] if job.path == path));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_note_whose_save_lands_while_the_close_asks_is_saved_before_the_quit() {
-        let dir = temp_dir("lands-under");
+        let dir = TestDir::new("lands-under");
         let mut desk = FileDesk::default();
         let (path, mut groups) = failed(&dir.join("locked"), &mut desk);
         // The autosave tries again, the lane holds that save, and more is typed.
@@ -602,13 +591,12 @@ mod tests {
             groups[0].text.text()
         );
         assert!(groups[0].text.text().contains("more "));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn quitting_without_saving_lets_go_of_the_notes_the_panel_only_counted() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp_dir("counted");
+        let dir = TestDir::new("counted");
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
         for n in 0..=confirm::MAX_LISTED {
             let path = dir.join(format!("Note {n:02}.md"));
@@ -646,7 +634,6 @@ mod tests {
             quit.step(t0, (desk.saving(&groups), 0), true, 0, None),
             Step::SaveLayout
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

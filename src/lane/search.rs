@@ -783,6 +783,7 @@ fn row(hit: &Hit, root: &Path) -> PaletteRow {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
     use std::time::{Duration, Instant};
@@ -792,15 +793,9 @@ mod tests {
     use crate::lane::test_outbox;
     use crate::palette::Rows;
 
-    /// A vault of notes (relative path, contents) in a directory of this test's own,
-    /// removed and written again each run.
-    fn vault(name: &str, notes: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bnknotes-search-lane-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A vault of notes (relative path, contents) in a directory of this test's own.
+    fn vault(name: &str, notes: &[(&str, &str)]) -> TestDir {
+        let dir = TestDir::new(name);
         for (path, text) in notes {
             write(&dir.join(path), text);
         }
@@ -924,7 +919,6 @@ mod tests {
         assert_eq!(answers, [Answer::Abandoned { generation: 7 }]);
         let kept = kept.expect("what it read is kept");
         assert_eq!((kept.scanned, kept.notes.len()), (2, 2));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -973,7 +967,6 @@ mod tests {
         let (hits, _) = run(query(&set, "alpha t", 2), &mut kept, 12);
         assert_eq!(rows(&hits, &root), ["b.md:1 alpha two"]);
         assert!(kept.unwrap().bytes <= 12);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -992,7 +985,7 @@ mod tests {
         write(&root.join("a.md"), "nothing now\n");
         write(&root.join("b.md"), "alpha new\n");
         let q = Query {
-            stale: Stale::Dirs(vec![root.clone()]),
+            stale: Stale::Dirs(vec![root.to_path_buf()]),
             ..query(&set, "alpha ", 2)
         };
         let (hits, _) = run(q, &mut kept, KEPT_BYTES);
@@ -1009,7 +1002,6 @@ mod tests {
         };
         let (hits, _) = run(q, &mut kept, KEPT_BYTES);
         assert_eq!(rows(&hits, &root), ["a.md:1 alpha kite"]);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1061,7 +1053,6 @@ mod tests {
         };
         assert!(desk.answer(fresh, &mut results, &mut palette, &root));
         assert_eq!(palette.visible_count(), 1);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1148,7 +1139,6 @@ mod tests {
                 Answer::Done { generation, scanned: 20, of: 20, .. } if *generation == last)),
             "the latest query runs to its end"
         );
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1183,7 +1173,6 @@ mod tests {
         };
         let (hits, _) = run(q, &mut kept, KEPT_BYTES);
         assert_eq!(rows(&hits, &root), ["a.md:1 zz zz typed", "b.md:1 zz top"]);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1197,7 +1186,6 @@ mod tests {
         let set: NoteSet = index.walk_order().0.into();
         let (hits, _) = run(query(&set, "alpha", 1), &mut None, KEPT_BYTES);
         assert_eq!(rows(&hits, &root), ["Loud.MD:1 alpha"]);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     fn hit(root: &Path, name: &str, heading: Option<u8>, text: &str) -> Hit {
@@ -1258,7 +1246,6 @@ mod tests {
             "the lit row stays on its hit"
         );
         assert_eq!(palette.note(), "searching, 3 of 9 notes");
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1272,10 +1259,10 @@ mod tests {
             ],
         );
         let caps = Caps::VAULT;
-        let mut index = Index::new(root.clone(), caps);
+        let mut index = Index::new(root.to_path_buf(), caps);
         // The walk has read the root and not yet its folder.
         let listing = crate::lane::vault::read_listing(&root, caps).unwrap();
-        index.merge(Arc::from(root.as_path()), Arc::new(listing), 1);
+        index.merge(Arc::from(&*root), Arc::new(listing), 1);
         let mut desk = SearchDesk::new(Arc::new(AtomicU64::new(0)));
         let (mut send, sent) = taker();
         let mut results = desk.query(&index, "alpha".into(), Vec::new(), &mut send);
@@ -1310,7 +1297,6 @@ mod tests {
             ["a.md:1 alpha", "sub/c.md:1 alpha deep"]
         );
         assert!(!desk.walk_ended(&index));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1324,8 +1310,8 @@ mod tests {
             ],
         );
         let searched = |caps: Caps| {
-            let mut index = Index::new(root.clone(), caps);
-            let mut level = vec![root.clone()];
+            let mut index = Index::new(root.to_path_buf(), caps);
+            let mut level = vec![root.to_path_buf()];
             for _ in 0..=caps.depth {
                 let mut next = Vec::new();
                 for dir in level {
@@ -1369,7 +1355,6 @@ mod tests {
         };
         assert_eq!(searched(exact), "3 lines", "at every cap and past none");
         assert_eq!(searched(Caps::VAULT), "3 lines", "inside every cap");
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1392,7 +1377,6 @@ mod tests {
         // A second close has nothing to free and sends nothing.
         desk.close(&mut send);
         assert!(sent.try_recv().is_err());
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1413,7 +1397,6 @@ mod tests {
         desk.query(&index, "alph".into(), Vec::new(), &mut send);
         assert_eq!(sent_query(sent.try_recv().unwrap()).stale, Stale::All);
         assert!(sent.try_recv().is_err(), "the close went with the query");
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1443,7 +1426,6 @@ mod tests {
         desk.touched(&many);
         desk.query(&index, "alpha".into(), Vec::new(), &mut send);
         assert_eq!(sent_query(sent.try_recv().unwrap()).stale, Stale::All);
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1493,7 +1475,6 @@ mod tests {
         desk.query(&index, "alpha".into(), Vec::new(), &mut send);
         assert!(!desk.check_held(now + HELD_AFTER + HELD_AFTER, &mut |_| Look::Busy));
         assert_eq!(desk.check_at(), Some(now + HELD_AFTER * 3));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1562,7 +1543,6 @@ mod tests {
                 "stopped at {stop} after a partial scan"
             );
         }
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1577,7 +1557,6 @@ mod tests {
         let (hits, done) = run(query(&set, "aab", 2), &mut kept, KEPT_BYTES);
         assert_eq!(rows(&hits, &root), ["b.md:1 aab"]);
         assert!(matches!(done, Answer::Done { capped: false, .. }));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1607,7 +1586,6 @@ mod tests {
             ]
         );
         assert!(matches!(done, Answer::Done { of: 4, .. }));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     unsafe extern "C" {
@@ -1627,7 +1605,6 @@ mod tests {
         let (hits, done) = run(query(&set, "target", 1), &mut None, KEPT_BYTES);
         assert_eq!(rows(&hits, &root), ["a.md:1 target", "c.md:1 target"]);
         assert!(matches!(done, Answer::Done { of: 4, .. }));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -1638,6 +1615,5 @@ mod tests {
         let (hits, done) = run(query(&set, "a", 1), &mut kept, KEPT_BYTES);
         assert!(hits.is_empty() && kept.is_none());
         assert!(matches!(done, Answer::Done { scanned: 0, .. }));
-        std::fs::remove_dir_all(&root).ok();
     }
 }

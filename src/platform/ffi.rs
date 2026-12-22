@@ -1266,6 +1266,7 @@ pub(crate) fn open_any_render_node() -> Option<OwnedFd> {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::os::fd::AsRawFd;
 
     use crate::platform::ffi::*;
@@ -1390,7 +1391,8 @@ mod tests {
     /// process where no `Result` can intervene.
     #[test]
     fn read_mapped_refuses_a_length_past_the_end_of_the_file() {
-        let path = std::env::temp_dir().join(format!("bnknotes-mapped-{}", std::process::id()));
+        let dir = TestDir::new("mapped");
+        let path = dir.join("keymap");
         std::fs::write(&path, b"keymap").expect("write fixture");
         let file = std::fs::File::open(&path).expect("open fixture");
         let fd = file.as_raw_fd();
@@ -1399,8 +1401,6 @@ mod tests {
         assert_eq!(read_mapped(fd, 3).expect("short length"), b"key");
         let err = read_mapped(fd, 4096).expect_err("a length past the end must be refused");
         assert!(err.to_string().contains("holding 6"), "got: {err}");
-
-        std::fs::remove_file(&path).ok();
     }
 
     // The DRM syncobj ioctls talk straight to the kernel, so their request
@@ -1475,41 +1475,30 @@ mod tests {
         // Dropping `drm` closes the render node, freeing every syncobj on it.
     }
 
-    /// A scratch directory unique to this test, emptied first.
-    fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-rename-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("make the scratch dir");
-        dir
-    }
-
     #[test]
     fn rename_no_replace_moves_an_entry_to_a_free_name() {
-        let dir = scratch_dir("free");
+        let dir = TestDir::new("free");
         std::fs::write(dir.join("a.md"), b"a").unwrap();
         rename_no_replace(&dir.join("a.md"), &dir.join("b.md")).unwrap();
         assert!(!dir.join("a.md").exists());
         assert_eq!(std::fs::read(dir.join("b.md")).unwrap(), b"a");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn rename_no_replace_leaves_an_existing_file_alone() {
-        let dir = scratch_dir("file");
+        let dir = TestDir::new("file");
         std::fs::write(dir.join("a.md"), b"a").unwrap();
         std::fs::write(dir.join("b.md"), b"b").unwrap();
         let err = rename_no_replace(&dir.join("a.md"), &dir.join("b.md")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(dir.join("a.md")).unwrap(), b"a");
         assert_eq!(std::fs::read(dir.join("b.md")).unwrap(), b"b");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn rename_no_replace_leaves_an_existing_empty_folder_alone() {
         // A plain rename of a folder onto an empty one replaces it without a word.
-        let dir = scratch_dir("folder");
+        let dir = TestDir::new("folder");
         std::fs::create_dir_all(dir.join("a")).unwrap();
         std::fs::write(dir.join("a/note.md"), b"n").unwrap();
         std::fs::create_dir_all(dir.join("b")).unwrap();
@@ -1517,7 +1506,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(dir.join("a/note.md").exists());
         assert!(dir.join("b").is_dir());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -5207,6 +5207,7 @@ mod tests {
     use crate::lane::image::ImageDesk;
     use crate::layout::ImageBox;
     use crate::pane::*;
+    use crate::platform::test_dir::TestDir;
     use std::sync::Arc;
 
     #[test]
@@ -5234,19 +5235,17 @@ mod tests {
         assert_eq!(ed.reveal_range(), (3, 3));
     }
 
-    /// A scratch note path under the system temp dir, seeded with `contents`.
-    fn tmp_note(name: &str, contents: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-pane-{}-{}", std::process::id(), name));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A note seeded with contents, and the folder that holds it.
+    fn tmp_note(name: &str, contents: &str) -> (TestDir, PathBuf) {
+        let dir = TestDir::new(name);
         let path = dir.join("note.md");
         std::fs::write(&path, contents).unwrap();
-        path
+        (dir, path)
     }
 
     #[test]
     fn recheck_reloads_a_clean_buffer_changed_on_disk() {
-        let path = tmp_note("clean-reload", "original\n");
+        let (_dir, path) = tmp_note("clean-reload", "original\n");
         let mut ed = EditorPane::opened(&path);
         assert_eq!(ed.text.text(), "original\n");
 
@@ -5259,13 +5258,11 @@ mod tests {
             "a clean buffer reloads"
         );
         assert!(ed.conflict.is_none(), "a silent reload raises no conflict");
-
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn recheck_flags_a_conflict_on_a_dirty_buffer() {
-        let path = tmp_note("dirty-conflict", "original\n");
+        let (_dir, path) = tmp_note("dirty-conflict", "original\n");
         let mut ed = EditorPane::opened(&path);
         // The buffer has unsaved edits.
         ed.text.insert_str("my local edit ");
@@ -5282,26 +5279,22 @@ mod tests {
             ed.text.text().starts_with("my local edit "),
             "the edits are kept, not clobbered by a reload"
         );
-
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn recheck_flags_a_delete() {
-        let path = tmp_note("deleted", "here for now\n");
+        let (_dir, path) = tmp_note("deleted", "here for now\n");
         let mut ed = EditorPane::opened(&path);
 
         std::fs::remove_file(&path).unwrap();
         assert!(ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
-
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A note opened and then moved aside, so the tab shows it gone, with where the
     /// file went.
-    fn moved_aside(name: &str, contents: &str) -> (PathBuf, PathBuf, EditorPane) {
-        let path = tmp_note(name, contents);
+    fn moved_aside(name: &str, contents: &str) -> (TestDir, PathBuf, PathBuf, EditorPane) {
+        let (dir, path) = tmp_note(name, contents);
         let aside = path.with_extension("aside");
         let mut ed = EditorPane::opened(&path);
         assert!(!ed.file_gone());
@@ -5309,13 +5302,13 @@ mod tests {
         assert!(ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
         assert!(ed.file_gone());
-        (path, aside, ed)
+        (dir, path, aside, ed)
     }
 
     #[test]
     fn a_deleted_file_that_comes_back_clears_the_banner() {
         // The same file, moved back: the buffer and its edits stand.
-        let (path, aside, mut ed) = moved_aside("back-same", "v1\n");
+        let (_dir, path, aside, mut ed) = moved_aside("back-same", "v1\n");
         assert!(!ed.recheck_now(), "still gone, and already flagged");
         ed.text.insert_str("mine ");
         assert!(ed.poll_edited());
@@ -5330,31 +5323,28 @@ mod tests {
         assert!(ed.want_save());
         ed.serve_inline();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
 
         // Another file at the path: a clean buffer takes its text.
-        let (path, _, mut ed) = moved_aside("back-other", "v1\n");
+        let (_dir, path, _, mut ed) = moved_aside("back-other", "v1\n");
         std::fs::write(&path, "v2, longer\n").unwrap();
         assert!(ed.recheck_now());
         assert_eq!((ed.conflict, ed.file_gone()), (None, false));
         assert_eq!(ed.text.text(), "v2, longer\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
 
         // Another file at the path, under edits: the user chooses.
-        let (path, _, mut ed) = moved_aside("back-edited", "v1\n");
+        let (_dir, path, _, mut ed) = moved_aside("back-edited", "v1\n");
         ed.text.insert_str("mine ");
         std::fs::write(&path, "v2, longer\n").unwrap();
         assert!(ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Changed));
         assert!(!ed.file_gone());
         assert_eq!(ed.text.text(), "mine v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn only_a_save_the_user_asks_for_makes_a_deleted_file_again() {
         for (dismissed, typed) in [(false, ""), (true, ""), (false, "mine "), (true, "mine ")] {
-            let (path, _, ed) = moved_aside("made-again", "v1\n");
+            let (_dir, path, _, ed) = moved_aside("made-again", "v1\n");
             let mut groups = [PaneGroup::with_seed(0)];
             groups[0].push_doc(ed, Hold::Open);
             if dismissed {
@@ -5379,20 +5369,18 @@ mod tests {
             // The note is saved on its own again from here.
             doc.text.insert_str("more ");
             assert!(groups[0].poll_unsaved().1);
-            std::fs::remove_dir_all(path.parent().unwrap()).ok();
         }
     }
 
     #[test]
     fn a_requested_save_that_fails_leaves_the_text_at_risk() {
         use std::os::unix::fs::PermissionsExt;
-        let (path, aside, mut ed) = moved_aside("made-again-fails", "v1\n");
-        let dir = path.parent().unwrap();
+        let (dir, path, aside, mut ed) = moved_aside("made-again-fails", "v1\n");
         assert_eq!(ed.at_risk(), None);
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         ed.save_on_request();
         ed.serve_inline();
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(ed.file_gone(), "the tab still says so");
         assert!(matches!(ed.at_risk(), Some(AtRisk::SaveFailed(_))));
 
@@ -5407,13 +5395,12 @@ mod tests {
         ed.serve_inline();
         assert_eq!((ed.conflict, ed.text.is_modified()), (None, false));
         assert_eq!(ed.at_risk(), None);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn a_file_that_comes_back_under_the_close_panel_waits_for_the_answer() {
         for choice in [Choice::Discard, Choice::Cancel] {
-            let (path, aside, ed) = moved_aside("back-under-panel", "v1\n");
+            let (_dir, path, aside, ed) = moved_aside("back-under-panel", "v1\n");
             let mut groups = [PaneGroup::with_seed(0)];
             groups[0].push_doc(ed, Hold::Open);
             groups[0].active_doc_mut().text.insert_str("oops ");
@@ -5437,24 +5424,22 @@ mod tests {
             groups[0].serve_inline();
             let text = if kept { "oops v1\n" } else { "v1\n" };
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-            std::fs::remove_dir_all(path.parent().unwrap()).ok();
         }
     }
 
     #[test]
     fn closing_an_unedited_note_whose_file_is_gone_leaves_it_gone() {
-        let (path, _, ed) = moved_aside("close-gone", "v1\n");
+        let (_dir, path, _, ed) = moved_aside("close-gone", "v1\n");
         let mut group = PaneGroup::with_seed(0);
         group.push_doc(ed, Hold::Open);
         assert!(close_now(&mut group, 0).is_none());
         assert_eq!(group.tab_count(), 0);
         assert!(!path.exists());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn reload_of_a_file_deleted_meanwhile_keeps_the_text() {
-        let path = tmp_note("reload-gone", "v1\n");
+        let (_dir, path) = tmp_note("reload-gone", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("mine ");
         std::fs::write(&path, "theirs, longer\n").unwrap();
@@ -5464,47 +5449,45 @@ mod tests {
         ed.serve_inline();
         assert_eq!(ed.text.text(), "mine v1\n");
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_note_another_program_made_and_deleted_shows_gone() {
         // A note with edits and no file yet, whose file another program makes.
         let made_by_another = |name: &str| {
-            let path = tmp_note(name, "").with_file_name("new.md");
+            let dir = TestDir::new(name);
+            let path = dir.join("new.md");
             let mut ed = EditorPane::opened(&path);
             ed.text.insert_str("mine");
             std::fs::write(&path, "theirs\n").unwrap();
             assert!(ed.recheck_now());
             assert_eq!(ed.conflict, Some(DiskConflict::Changed));
             std::fs::remove_file(&path).unwrap();
-            (path, ed)
+            (dir, path, ed)
         };
 
         // Reload finds it deleted, and later changes in the folder leave that be.
-        let (path, mut ed) = made_by_another("theirs-reload");
+        let (_dir, _, mut ed) = made_by_another("theirs-reload");
         ed.want_reload();
         ed.serve_inline();
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
         assert!(!ed.recheck_now());
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
 
         // Keep mine looks again, and Dismiss leaves the tab's mark.
-        let (path, mut ed) = made_by_another("theirs-keep");
+        let (_dir, _, mut ed) = made_by_another("theirs-keep");
         ed.keep_mine();
         ed.serve_inline();
         assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
         ed.forget_disk();
         assert!(ed.file_gone());
         assert_eq!(ed.text.text(), "mine");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_tab_shows_the_dot_only_for_text_no_autosave_writes() {
         let dots = |g: &PaneGroup| g.tab_views().map(|t| t.unsaved).collect::<Vec<_>>();
-        let path = tmp_note("tab-dot", "v1\n");
+        let (_dir, path) = tmp_note("tab-dot", "v1\n");
         let mut group = PaneGroup::with_seed(0);
         group.open_loaded(&path);
         group.push_doc(EditorPane::empty(), Hold::Open);
@@ -5544,13 +5527,12 @@ mod tests {
         std::fs::write(&path, "theirs, longer\n").unwrap();
         assert!(group.recheck_now());
         assert_eq!(dots(&group), [true, false]);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_tab_is_marked_gone_until_its_file_is_there() {
         let gone = |g: &PaneGroup| g.tab_views().map(|t| t.gone).collect::<Vec<_>>();
-        let path = tmp_note("tab-gone", "v1\n");
+        let (_dir, path) = tmp_note("tab-gone", "v1\n");
         let new = path.with_file_name("new.md");
         let mut group = group_on(&new, path.parent(), 0);
         group.serve_inline();
@@ -5577,23 +5559,21 @@ mod tests {
         std::fs::write(&path, "v1\n").unwrap();
         assert!(group.recheck_now());
         assert_eq!(gone(&group), [false]);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn recheck_is_a_no_op_when_the_file_is_unchanged() {
-        let path = tmp_note("unchanged", "steady\n");
+        let (_dir, path) = tmp_note("unchanged", "steady\n");
         let mut ed = EditorPane::opened(&path);
         assert!(!ed.recheck_now(), "no external change means no work");
         assert!(ed.conflict.is_none());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn recheck_holds_a_raised_conflict_until_resolved() {
         // Once a conflict is parked for the user, further events must not thrash it
         // (or silently reload over the pending decision).
-        let path = tmp_note("held", "v1\n");
+        let (_dir, path) = tmp_note("held", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("edit ");
         std::fs::write(&path, "v2\n").unwrap();
@@ -5604,13 +5584,11 @@ mod tests {
         std::fs::write(&path, "v3\n").unwrap();
         assert!(!ed.recheck_now(), "a standing conflict is not re-raised");
         assert_eq!(ed.conflict, Some(DiskConflict::Changed));
-
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn save_writes_the_buffer_and_marks_it_clean() {
-        let path = tmp_note("save-writes", "before\n");
+        let (_dir, path) = tmp_note("save-writes", "before\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("after ");
         assert!(ed.text.is_modified());
@@ -5622,14 +5600,13 @@ mod tests {
         // come back as an external one.
         assert!(!ed.recheck_now());
         assert!(ed.conflict.is_none());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn save_is_nothing_to_do_for_an_unchanged_buffer() {
         // What makes an autosave on a timer affordable: an idle document costs a
         // version compare, not a write.
-        let path = tmp_note("save-clean", "steady\n");
+        let (_dir, path) = tmp_note("save-clean", "steady\n");
         let mut ed = EditorPane::opened(&path);
         assert_eq!(ed.save_now().unwrap(), Saved::Unchanged);
 
@@ -5638,14 +5615,13 @@ mod tests {
         let before = identity();
         assert_eq!(ed.save_now().unwrap(), Saved::Unchanged);
         assert_eq!(identity(), before);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn save_refuses_a_file_that_changed_underneath_it() {
         // The guard the autosave leans on hardest: firing on a timer must never be
         // how another writer's edit gets clobbered.
-        let path = tmp_note("save-conflict", "v1\n");
+        let (_dir, path) = tmp_note("save-conflict", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("mine ");
         std::fs::write(&path, "theirs\n").unwrap();
@@ -5658,13 +5634,12 @@ mod tests {
         );
         assert_eq!(ed.conflict, Some(DiskConflict::Changed));
         assert!(ed.text.is_modified(), "the buffer keeps its edits");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_save_that_finds_the_file_deleted_writes_only_when_the_user_asked() {
         // The deletion has not been noticed when the save goes out.
-        let path = tmp_note("save-deleted", "v1\n");
+        let (_dir, path) = tmp_note("save-deleted", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("kept ");
         std::fs::remove_file(&path).unwrap();
@@ -5684,14 +5659,13 @@ mod tests {
         ed.serve_inline();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept too v1\n");
         assert_eq!((ed.conflict, ed.text.is_modified()), (None, false));
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn typing_after_a_save_was_asked_for_is_saved_with_it() {
         // Ctrl+S on a deleted note, then more words and a close before the write
         // answers: nothing is asked, and both reach the file.
-        let (path, _, ed) = moved_aside("asked-in-flight", "v1\n");
+        let (_dir, path, _, ed) = moved_aside("asked-in-flight", "v1\n");
         let mut group = PaneGroup::with_seed(0);
         group.push_doc(ed, Hold::Open);
         let doc = group.active_doc_mut();
@@ -5709,7 +5683,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a v1\n");
         doc.serve_inline();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a b v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -5724,7 +5697,7 @@ mod tests {
     fn save_keeps_the_files_own_line_endings() {
         // The autosave writes as often as the typing pauses, so it must not be what
         // silently rewrites a CRLF file to LF.
-        let path = tmp_note("save-crlf", "one\r\ntwo\r\n");
+        let (_dir, path) = tmp_note("save-crlf", "one\r\ntwo\r\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("zero\n");
         assert_eq!(ed.save_now().unwrap(), Saved::Written);
@@ -5732,7 +5705,6 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "zero\r\none\r\ntwo\r\n"
         );
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -5763,13 +5735,12 @@ mod tests {
     fn poll_edited_ignores_a_save() {
         // A save does not move the text, so it must not re-arm the window it just
         // satisfied (which would autosave on a loop forever).
-        let path = tmp_note("poll-save", "note\n");
+        let (_dir, path) = tmp_note("poll-save", "note\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("edit ");
         assert!(ed.poll_edited());
         assert_eq!(ed.save_now().unwrap(), Saved::Written);
         assert!(!ed.poll_edited(), "the save is not itself an edit");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// Whether the heading logical line starting at `heading_start` has its `#`
@@ -6304,7 +6275,7 @@ ran the numbers
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
         let rect = fold_rect();
         let text = long_section();
-        let path = tmp_note("hit-shown", &text);
+        let (_dir, path) = tmp_note("hit-shown", &text);
         // A tab from the last session, its one section folded, not read yet.
         let saved = store::PaneSession {
             path: Some(path.clone()),
@@ -6331,11 +6302,10 @@ ran the numbers
         group.scroll_y = 0;
         group.ensure_layout(&fonts, rect);
         assert_eq!(group.scroll_y, 0);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
 
         // A hit inside the frontmatter keeps the caret there, where a saved caret
         // is parked on the first line past the block.
-        let path = tmp_note("hit-frontmatter", "---\ntitle: lantern\n---\nbody\n");
+        let (_dir, path) = tmp_note("hit-frontmatter", "---\ntitle: lantern\n---\nbody\n");
         let mut hit = EditorPane::pending(&path, PendingView::default());
         hit.place_cursor(11);
         hit.serve_inline();
@@ -6347,7 +6317,6 @@ ran the numbers
         let mut restored = EditorPane::pending(&path, saved);
         restored.serve_inline();
         assert_eq!(restored.text.cursor(), 23);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -6504,7 +6473,7 @@ ran the numbers
         // saves and restores with.
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
         let rect = fold_rect();
-        let path = tmp_note("folds-session", FOLDABLE);
+        let (_dir, path) = tmp_note("folds-session", FOLDABLE);
         let mut group = restore_group(
             &[store::PaneSession {
                 path: Some(path.clone()),
@@ -6537,7 +6506,6 @@ ran the numbers
             drawn_lines(reopened.active_doc_mut()),
             vec![0, 1, 2, 6, 7, 8]
         );
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A pane holding `text`, with the cursor parked at the very start so no line
@@ -7503,9 +7471,7 @@ ran the numbers
 
     #[test]
     fn open_replaces_a_blank_new_tab_then_stacks_and_dedups() {
-        let dir = std::env::temp_dir().join(format!("bnknotes_group_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = TestDir::new("group");
         let a = dir.join("a.md");
         let b = dir.join("b.md");
         std::fs::write(&a, b"alpha").expect("write a");
@@ -7532,8 +7498,6 @@ ran the numbers
         std::fs::write(&c, b"gamma").expect("write c");
         group.open_loaded(&c);
         assert_eq!(tab_labels(&group), vec!["a", "b", "c"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Carry out a tree edit through the file lane's own work and apply its answer,
@@ -7558,8 +7522,7 @@ ran the numbers
 
     #[test]
     fn a_renamed_folder_carries_its_open_notes_along() {
-        let root = std::env::temp_dir().join(format!("bnknotes_relocate_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestDir::new("relocate");
         std::fs::create_dir_all(root.join("notes/sub")).expect("mkdir notes/sub");
         std::fs::create_dir_all(root.join("notes2")).expect("mkdir notes2");
         let (a, b, c) = (
@@ -7627,15 +7590,11 @@ ran the numbers
         doc.images.ensure("later.png", Waiting::Placeholder);
         ImageDesk::default().serve_inline(std::slice::from_mut(&mut group));
         assert!(group.active_doc_mut().images.get("later.png").is_some());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_renamed_note_keeps_its_tab_under_the_new_name() {
-        let dir = std::env::temp_dir().join(format!("bnknotes_rename_tab_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = TestDir::new("rename-tab");
         let a = dir.join("draft.md");
         std::fs::write(&a, b"alpha").expect("write draft");
 
@@ -7650,14 +7609,11 @@ ran the numbers
         assert_eq!(tab_labels(&group), vec!["final"]);
         assert_eq!(group.active_doc_mut().path.as_deref(), Some(to.as_path()));
         assert!(!group.recheck_now());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_note_moved_alone_measures_the_pictures_of_its_new_folder() {
-        let root = std::env::temp_dir().join(format!("bnknotes_move_pics_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestDir::new("move-pics");
         for dir in ["notes", "journal", "empty"] {
             std::fs::create_dir_all(root.join(dir)).expect("mkdir");
         }
@@ -7715,14 +7671,11 @@ ran the numbers
         assert!(doc.images.get("pic.png").is_none());
         assert_eq!(doc.images.source("pic.png"), None);
         assert_eq!(doc.content_height, fresh_height(&again));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_note_in_a_moved_folder_looks_its_pictures_up_again() {
-        let root = std::env::temp_dir().join(format!("bnknotes_move_dir_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestDir::new("move-dir");
         for dir in ["notes/a", "journal"] {
             std::fs::create_dir_all(root.join(dir)).expect("mkdir");
         }
@@ -7766,8 +7719,6 @@ ran the numbers
         fresh.open_loaded(&to.join("n.md"));
         measured(&mut fresh, &fonts, rect);
         assert_eq!(moved_height, fresh.active_doc_mut().content_height);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Lay out the active note, decode the pictures it asks for inline as the image
@@ -7898,7 +7849,7 @@ ran the numbers
 
     #[test]
     fn a_note_laid_out_while_it_loads_holds_its_pictures_places_once_its_text_arrives() {
-        let path = tmp_note("loading-pictures", "intro\n\n![](cat.png)\n");
+        let (_dir, path) = tmp_note("loading-pictures", "intro\n\n![](cat.png)\n");
         let mut pane = EditorPane::pending(&path, PendingView::default());
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
         let rect = Rect {
@@ -7912,7 +7863,6 @@ ran the numbers
         pane.ensure_layout(&fonts, rect);
         assert!(picture_box(&pane).is_some_and(|b| b.pending));
         assert_eq!(take_wants(&mut pane).len(), 1);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -8006,9 +7956,7 @@ ran the numbers
 
     #[test]
     fn a_pinned_blank_tab_is_not_replaced_by_an_open() {
-        let dir = std::env::temp_dir().join(format!("bnknotes_pinblank_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = TestDir::new("pinblank");
         let a = dir.join("a.md");
         std::fs::write(&a, b"alpha").expect("write a");
 
@@ -8020,16 +7968,11 @@ ran the numbers
         group.open_loaded(&a);
         assert_eq!(tab_labels(&group), vec!["untitled", "a"]);
         assert_eq!(pinned_flags(&group), vec![true, false]);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A fresh folder holding one note per name, each its name as text.
-    fn tmp_notes(tag: &str, names: &[&str]) -> (PathBuf, Vec<PathBuf>) {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-preview-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn tmp_notes(tag: &str, names: &[&str]) -> (TestDir, Vec<PathBuf>) {
+        let dir = TestDir::new(tag);
         let paths = names
             .iter()
             .map(|name| {
@@ -8049,7 +7992,7 @@ ran the numbers
 
     #[test]
     fn a_preview_open_takes_the_previews_slot_whether_or_not_it_is_active() {
-        let (dir, notes) = tmp_notes("slot", &["a", "b", "c", "d", "e"]);
+        let (_dir, notes) = tmp_notes("slot", &["a", "b", "c", "d", "e"]);
         let mut group = PaneGroup::empty();
         open_as(&mut group, &notes[0], Opening::Keep);
         open_as(&mut group, &notes[1], Opening::Preview);
@@ -8067,12 +8010,11 @@ ran the numbers
         assert_eq!(holds(&group), vec![Hold::Open, Hold::Preview, Hold::Open]);
         assert_eq!(group.active_index(), 1);
         assert_eq!(group.text.text(), "e\n");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_kept_open_stacks_beside_the_preview_and_keeps_the_previews_own_note() {
-        let (dir, notes) = tmp_notes("kept", &["a", "b", "c"]);
+        let (_dir, notes) = tmp_notes("kept", &["a", "b", "c"]);
         let mut group = PaneGroup::empty();
         open_as(&mut group, &notes[0], Opening::Preview);
         open_as(&mut group, &notes[1], Opening::Keep);
@@ -8089,12 +8031,11 @@ ran the numbers
         open_as(&mut group, &notes[2], Opening::Preview);
         assert_eq!(tab_labels(&group), vec!["a", "b", "c"]);
         assert_eq!(holds(&group), vec![Hold::Open, Hold::Open, Hold::Preview]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_preview_open_into_a_blank_tab_closes_the_old_preview() {
-        let (dir, notes) = tmp_notes("blank", &["a", "b", "c"]);
+        let (_dir, notes) = tmp_notes("blank", &["a", "b", "c"]);
         let mut group = PaneGroup::empty();
         open_as(&mut group, &notes[0], Opening::Preview);
         group.new_tab(Scale::ONE, FONT_SIZE);
@@ -8110,12 +8051,11 @@ ran the numbers
         assert_eq!(holds(&group), vec![Hold::Open, Hold::Preview]);
         assert_eq!(group.active_index(), 1);
         assert_eq!(group.text.text(), "c\n");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_edited_preview_is_kept_rather_than_replaced() {
-        let (dir, notes) = tmp_notes("edited", &["a", "b"]);
+        let (_dir, notes) = tmp_notes("edited", &["a", "b"]);
         let mut group = PaneGroup::empty();
         open_as(&mut group, &notes[0], Opening::Preview);
         // An edit and a tree click in one pass: the open sees the edit before the
@@ -8127,12 +8067,11 @@ ran the numbers
         let a = group.docs().next().expect("a's tab");
         assert!(a.text.is_modified());
         assert_eq!(a.text.text(), "typed a\n");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_pass_check_keeps_an_edited_preview_and_not_a_reloaded_one() {
-        let (dir, notes) = tmp_notes("pass", &["a"]);
+        let (_dir, notes) = tmp_notes("pass", &["a"]);
         let mut group = PaneGroup::empty();
         open_as(&mut group, &notes[0], Opening::Preview);
         assert!(!group.keep_edited(), "a fresh preview has no edits");
@@ -8149,12 +8088,11 @@ ran the numbers
         group.text.undo();
         assert!(!group.keep_edited());
         assert_eq!(holds(&group), vec![Hold::Open]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn pinning_keeps_a_preview_and_unpinning_leaves_it_open() {
-        let (dir, notes) = tmp_notes("pin", &["a", "b"]);
+        let (_dir, notes) = tmp_notes("pin", &["a", "b"]);
         let mut group = PaneGroup::empty();
         open_as(&mut group, &notes[0], Opening::Preview);
         group.toggle_pin(0);
@@ -8163,7 +8101,6 @@ ran the numbers
         assert_eq!(holds(&group), vec![Hold::Open]);
         open_as(&mut group, &notes[1], Opening::Preview);
         assert_eq!(tab_labels(&group), vec!["a", "b"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8205,7 +8142,7 @@ ran the numbers
 
     #[test]
     fn a_blank_tab_saved_as_a_preview_is_filled_by_the_next_open() {
-        let (dir, notes) = tmp_notes("blank-preview", &["a"]);
+        let (_dir, notes) = tmp_notes("blank-preview", &["a"]);
         let blank = store::PaneSession {
             hold: Hold::Preview,
             ..Default::default()
@@ -8214,7 +8151,6 @@ ran the numbers
         open_as(&mut group, &notes[0], Opening::Preview);
         assert_eq!(tab_labels(&group), vec!["a"]);
         assert_eq!(holds(&group), vec![Hold::Preview]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8242,9 +8178,7 @@ ran the numbers
 
     #[test]
     fn closing_a_tab_before_the_active_one_shifts_the_active_index() {
-        let dir = std::env::temp_dir().join(format!("bnknotes_close_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = TestDir::new("close");
         let paths: Vec<PathBuf> = ["a", "b", "c"]
             .iter()
             .map(|n| {
@@ -8262,7 +8196,6 @@ ran the numbers
         group.close(0);
         assert_eq!(tab_labels(&group), vec!["b", "c"]);
         assert_eq!(group.active_index(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A diff review over the given group's active document.
@@ -8282,7 +8215,7 @@ ran the numbers
 
     #[test]
     fn a_diff_review_sits_by_its_source_and_never_persists() {
-        let a = tmp_note("diff-src", "teh cat\n");
+        let (_dir, a) = tmp_note("diff-src", "teh cat\n");
         let mut group = PaneGroup::empty();
         group.open_loaded(&a);
         open_review(&mut group);
@@ -8297,12 +8230,11 @@ ran the numbers
         let session = group.to_session();
         assert_eq!(session.tabs.len(), 1);
         assert_eq!(session.active, 0);
-        std::fs::remove_dir_all(a.parent().unwrap()).ok();
     }
 
     #[test]
     fn detaching_a_diff_review_removes_it_and_yields_no_document() {
-        let a = tmp_note("diff-detach", "teh cat\n");
+        let (_dir, a) = tmp_note("diff-detach", "teh cat\n");
         let mut group = PaneGroup::empty();
         group.open_loaded(&a);
         open_review(&mut group);
@@ -8311,7 +8243,6 @@ ran the numbers
         assert!(group.detach(1).is_none());
         assert_eq!(group.tab_count(), 1);
         assert!(!group.active_is_diff());
-        std::fs::remove_dir_all(a.parent().unwrap()).ok();
     }
 
     #[test]
@@ -8332,9 +8263,7 @@ ran the numbers
 
     #[test]
     fn set_scale_reaches_every_tab_and_new_tabs() {
-        let dir = std::env::temp_dir().join(format!("bnknotes_scale_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = TestDir::new("scale");
         let a = dir.join("a.md");
         std::fs::write(&a, b"alpha").expect("write");
         let mut group = PaneGroup::empty();
@@ -8344,7 +8273,6 @@ ran the numbers
         assert_eq!(group.body_size, 21);
         group.open_loaded(&a);
         assert_eq!(group.active_doc_mut().body_size, 21);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9107,27 +9035,6 @@ ran the numbers
         assert!(a.retry_at().is_none());
     }
 
-    /// A scratch vault for the outside-change tests, removed when the test ends.
-    struct OutsideDir(PathBuf);
-
-    impl OutsideDir {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "bnknotes-pane-outside-{}-{tag}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for OutsideDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn moved(from: &Path, to: &Path) -> Moved {
         Moved {
             from: from.to_path_buf(),
@@ -9137,10 +9044,10 @@ ran the numbers
 
     #[test]
     fn a_note_moved_outside_the_editor_takes_its_tab_and_edits_along() {
-        let v = OutsideDir::new("follow");
-        std::fs::create_dir_all(v.0.join("inbox")).unwrap();
-        std::fs::create_dir_all(v.0.join("archive")).unwrap();
-        let (a, other) = (v.0.join("inbox/a.md"), v.0.join("inbox/other.md"));
+        let v = TestDir::new("follow");
+        std::fs::create_dir_all(v.join("inbox")).unwrap();
+        std::fs::create_dir_all(v.join("archive")).unwrap();
+        let (a, other) = (v.join("inbox/a.md"), v.join("inbox/other.md"));
         std::fs::write(&a, "note\n").unwrap();
         std::fs::write(&other, "other\n").unwrap();
         let mut group = PaneGroup::empty();
@@ -9148,7 +9055,7 @@ ran the numbers
         group.open_loaded(&a);
         group.active_doc_mut().text.insert_str("edit ");
 
-        let to = v.0.join("archive/a.md");
+        let to = v.join("archive/a.md");
         std::fs::rename(&a, &to).unwrap();
         assert!(group.follow_now(&[moved(&a, &to)]));
         let paths: Vec<PathBuf> = group.docs().filter_map(|d| d.path.clone()).collect();
@@ -9163,9 +9070,9 @@ ran the numbers
         assert!(group.docs().all(|d| d.conflict.is_none()));
 
         // A folder moved with the note inside takes the tab along too.
-        let done = v.0.join("done");
-        std::fs::rename(v.0.join("archive"), &done).unwrap();
-        assert!(group.follow_now(&[moved(&v.0.join("archive"), &done)]));
+        let done = v.join("done");
+        std::fs::rename(v.join("archive"), &done).unwrap();
+        assert!(group.follow_now(&[moved(&v.join("archive"), &done)]));
         assert_eq!(
             group.active_doc_mut().path.as_deref(),
             Some(done.join("a.md").as_path())
@@ -9186,8 +9093,8 @@ ran the numbers
 
     #[test]
     fn a_tab_follows_only_its_own_file() {
-        let v = OutsideDir::new("identity");
-        let (a, b, c) = (v.0.join("a.md"), v.0.join("b.md"), v.0.join("c.md"));
+        let v = TestDir::new("identity");
+        let (a, b, c) = (v.join("a.md"), v.join("b.md"), v.join("c.md"));
         std::fs::write(&a, "mine\n").unwrap();
         let mut ed = EditorPane::opened(&a);
 
@@ -9212,8 +9119,8 @@ ran the numbers
     fn a_save_that_renames_the_note_to_a_backup_keeps_the_tab_on_the_note() {
         // A save that renames the note to note.md~, writes the new contents as
         // note.md, then deletes the backup, read before the new file is written.
-        let v = OutsideDir::new("backup");
-        let (a, backup) = (v.0.join("a.md"), v.0.join("a.md~"));
+        let v = TestDir::new("backup");
+        let (a, backup) = (v.join("a.md"), v.join("a.md~"));
         std::fs::write(&a, "old\n").unwrap();
         let mut ed = EditorPane::opened(&a);
         std::fs::rename(&a, &backup).unwrap();
@@ -9230,7 +9137,7 @@ ran the numbers
 
         // A move that keeps the extension, with the old name taken again by the time
         // it is read: the tab stays with the name.
-        let kept = v.0.join("kept.md");
+        let kept = v.join("kept.md");
         std::fs::rename(&a, &kept).unwrap();
         std::fs::write(&a, "newer\n").unwrap();
         assert!(!ed.follow_now(&[moved(&a, &kept)]));
@@ -9243,8 +9150,8 @@ ran the numbers
     fn a_note_flagged_deleted_that_turns_up_moved_clears_the_banner() {
         // The two halves of a rename can reach the editor in separate drains, the
         // first raising Deleted before the second says where the file went.
-        let v = OutsideDir::new("late");
-        let (a, b) = (v.0.join("a.md"), v.0.join("b.md"));
+        let v = TestDir::new("late");
+        let (a, b) = (v.join("a.md"), v.join("b.md"));
         std::fs::write(&a, "note\n").unwrap();
         let mut ed = EditorPane::opened(&a);
         std::fs::rename(&a, &b).unwrap();
@@ -9293,12 +9200,12 @@ ran the numbers
 
     #[test]
     fn the_tree_catches_up_with_changes_made_outside_the_editor() {
-        let v = OutsideDir::new("tree");
-        std::fs::create_dir_all(v.0.join("alpha")).unwrap();
-        std::fs::write(v.0.join("alpha/a.md"), "a\n").unwrap();
-        let expanded = [v.0.join("alpha")].into_iter().collect();
+        let v = TestDir::new("tree");
+        std::fs::create_dir_all(v.join("alpha")).unwrap();
+        std::fs::write(v.join("alpha/a.md"), "a\n").unwrap();
+        let expanded = [v.join("alpha")].into_iter().collect();
         let mut pane = TreePane {
-            tree: Some(tree::Tree::new(crate::index::read(&v.0), expanded, true)),
+            tree: Some(tree::Tree::new(crate::index::read(&v), expanded, true)),
             scroll_y: 0,
             content_height: 0,
             scrollbar: Scrollbar::hidden(),
@@ -9310,18 +9217,18 @@ ran the numbers
             notice: None,
             moving: None,
         };
-        pane.selected = pane.index_of(&v.0.join("alpha/a.md"));
+        pane.selected = pane.index_of(&v.join("alpha/a.md"));
 
         // Outside the editor: alpha is renamed and a note appears at the top. The
         // rename carries alpha's listing without a read; only the root is re-read.
-        let (alpha, gamma) = (v.0.join("alpha"), v.0.join("gamma"));
+        let (alpha, gamma) = (v.join("alpha"), v.join("gamma"));
         std::fs::rename(&alpha, &gamma).unwrap();
-        std::fs::write(v.0.join("new.md"), "n\n").unwrap();
+        std::fs::write(v.join("new.md"), "n\n").unwrap();
         let moves = [Moved {
             from: alpha.clone(),
             to: gamma.clone(),
         }];
-        assert!(catch_up(&mut pane, &moves, &[&v.0]), "an open folder moved");
+        assert!(catch_up(&mut pane, &moves, &[&v]), "an open folder moved");
         let names: Vec<&str> = pane.rows().iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
@@ -9344,13 +9251,13 @@ ran the numbers
         pane.set_pending(edit.pending());
         pane.naming = Some(Naming::new(edit, None));
         pane.selected = pane.naming_row();
-        let delta = v.0.join("delta");
+        let delta = v.join("delta");
         std::fs::rename(&gamma, &delta).unwrap();
         let moves = [Moved {
             from: gamma.clone(),
             to: delta.clone(),
         }];
-        assert!(catch_up(&mut pane, &moves, &[&v.0]));
+        assert!(catch_up(&mut pane, &moves, &[&v]));
         let rows: Vec<(&str, bool)> = pane
             .rows()
             .iter()
@@ -9374,7 +9281,7 @@ ran the numbers
         // The folder is deleted outside the editor while the name is typed: the
         // field has no row left to sit in, so it closes.
         std::fs::remove_dir_all(&delta).unwrap();
-        assert!(catch_up(&mut pane, &[], &[&v.0]));
+        assert!(catch_up(&mut pane, &[], &[&v]));
         assert!(pane.naming.is_none(), "a name with no row is dropped");
         assert!(
             !pane.rows().iter().any(|r| r.pending),
@@ -9387,15 +9294,15 @@ ran the numbers
         // listing change. The rows are the same, so the highlights stay.
         pane.selected = Some(0);
         pane.hovered = Some(0);
-        let tmp = v.0.join(".new.md.tmp.1");
+        let tmp = v.join(".new.md.tmp.1");
         std::fs::write(&tmp, "saved\n").unwrap();
-        std::fs::rename(&tmp, v.0.join("new.md")).unwrap();
+        std::fs::rename(&tmp, v.join("new.md")).unwrap();
         let moves = [Moved {
             from: tmp,
-            to: v.0.join("new.md"),
+            to: v.join("new.md"),
         }];
         assert!(
-            !catch_up(&mut pane, &moves, &[&v.0]),
+            !catch_up(&mut pane, &moves, &[&v]),
             "the rows did not change"
         );
         assert_eq!((pane.selected, pane.hovered), (Some(0), Some(0)));
@@ -9456,14 +9363,13 @@ ran the numbers
 
     #[test]
     fn closing_a_modified_note_saves_and_does_not_ask() {
-        let path = tmp_note("close-saves", "v1\n");
+        let (_dir, path) = tmp_note("close-saves", "v1\n");
         let mut group = PaneGroup::empty();
         group.open_loaded(&path);
         group.active_doc_mut().text.insert_str("more ");
         assert!(close_now(&mut group, 0).is_none());
         assert_eq!(group.tab_count(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "more v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A group with the note at path open and edited, and the file rewritten by
@@ -9478,7 +9384,7 @@ ran the numbers
 
     #[test]
     fn a_closed_tabs_conflicting_save_brings_the_tab_back() {
-        let path = tmp_note("close-conflict", "v1\n");
+        let (_dir, path) = tmp_note("close-conflict", "v1\n");
         let mut group = edited_under_another_writer(&path);
         // The change is not known at the close, so the tab goes at once with its save.
         let Closing::Departs(doc) = group.close_tab(0) else {
@@ -9491,12 +9397,11 @@ ran the numbers
         assert_eq!(group.text.text(), "mine v1\n");
         assert_eq!(group.conflict, Some(DiskConflict::Changed));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_tab_that_came_back_asks_when_closed_again() {
-        let path = tmp_note("close-came-back", "v1\n");
+        let (_dir, path) = tmp_note("close-came-back", "v1\n");
         let mut group = edited_under_another_writer(&path);
         assert!(close_now(&mut group, 0).is_some(), "the tab came back");
         let Closing::Ask(item) = group.close_tab(0) else {
@@ -9504,34 +9409,31 @@ ran the numbers
         };
         assert_eq!(item.risk, AtRisk::Changed);
         assert_eq!(group.tab_count(), 1);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn overwrite_writes_the_buffer_and_closes() {
-        let path = tmp_note("close-overwrite", "v1\n");
+        let (_dir, path) = tmp_note("close-overwrite", "v1\n");
         let mut group = edited_under_another_writer(&path);
         let asked = close_now(&mut group, 0).unwrap();
         assert!(answer_now(&mut group, &asked, Choice::Save).is_none());
         assert_eq!(group.tab_count(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn discard_closes_and_leaves_the_other_writers_bytes() {
-        let path = tmp_note("close-discard", "v1\n");
+        let (_dir, path) = tmp_note("close-discard", "v1\n");
         let mut group = edited_under_another_writer(&path);
         let asked = close_now(&mut group, 0).unwrap();
         assert!(answer_now(&mut group, &asked, Choice::Discard).is_none());
         assert_eq!(group.tab_count(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn cancel_keeps_the_tab_its_text_and_its_banner() {
-        let path = tmp_note("close-cancel", "v1\n");
+        let (_dir, path) = tmp_note("close-cancel", "v1\n");
         let mut group = edited_under_another_writer(&path);
         let asked = close_now(&mut group, 0).unwrap();
         assert!(answer_now(&mut group, &asked, Choice::Cancel).is_none());
@@ -9539,14 +9441,12 @@ ran the numbers
         assert_eq!(group.text.text(), "mine v1\n");
         assert_eq!(group.conflict, Some(DiskConflict::Changed));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_save_that_fails_at_close_asks_with_the_reason() {
         use std::os::unix::fs::PermissionsExt;
-        let path = tmp_note("close-fails", "v1\n");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = tmp_note("close-fails", "v1\n");
         let mut group = PaneGroup::empty();
         group.open_loaded(&path);
         group.active_doc_mut().text.insert_str("kept ");
@@ -9565,14 +9465,12 @@ ran the numbers
         assert!(answer_now(&mut group, &asked, Choice::Save).is_none());
         assert_eq!(group.tab_count(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn try_again_asks_about_a_change_that_arrived_while_asking() {
         use std::os::unix::fs::PermissionsExt;
-        let path = tmp_note("close-fails-then-changes", "v1\n");
-        let dir = path.parent().unwrap().to_path_buf();
+        let (dir, path) = tmp_note("close-fails-then-changes", "v1\n");
         let mut group = PaneGroup::empty();
         group.open_loaded(&path);
         group.active_doc_mut().text.insert_str("kept ");
@@ -9587,25 +9485,23 @@ ran the numbers
         assert_eq!(again, Some(AtRisk::Changed));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
         assert_eq!(group.text.text(), "kept v1\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn closing_a_review_tab_does_not_ask() {
-        let path = tmp_note("close-review", "teh cat\n");
+        let (_dir, path) = tmp_note("close-review", "teh cat\n");
         let mut group = PaneGroup::empty();
         group.open_loaded(&path);
         group.active_doc_mut().text.insert_str("x");
         open_review(&mut group);
         assert!(close_now(&mut group, 1).is_none());
         assert_eq!(tab_labels(&group), vec!["note"]);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn closing_a_tab_after_a_review_tab_saves_that_tab() {
-        let a = tmp_note("close-after-review-a", "teh cat\n");
-        let b = tmp_note("close-after-review-b", "b\n");
+        let (_dir, a) = tmp_note("close-after-review-a", "teh cat\n");
+        let (_dir, b) = tmp_note("close-after-review-b", "b\n");
         let mut group = PaneGroup::empty();
         group.open_loaded(&a);
         open_review(&mut group);
@@ -9615,13 +9511,11 @@ ran the numbers
         assert!(close_now(&mut group, 2).is_none());
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "typed b\n");
         assert_eq!(tab_labels(&group), vec!["note", "Fix spelling & grammar"]);
-        std::fs::remove_dir_all(a.parent().unwrap()).ok();
-        std::fs::remove_dir_all(b.parent().unwrap()).ok();
     }
 
     #[test]
     fn closing_the_window_with_a_scratch_tab_asks_and_lists_it() {
-        let path = tmp_note("quit-scratch", "v1\n");
+        let (_dir, path) = tmp_note("quit-scratch", "v1\n");
         let mut a = PaneGroup::with_seed(0);
         a.open_loaded(&path);
         a.active_doc_mut().text.insert_str("saved ");
@@ -9631,12 +9525,11 @@ ran the numbers
         assert_eq!(listed, ["untitled: not saved to a file"]);
         FileDesk::default().serve_inline(&mut groups, 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn closing_the_window_with_nothing_at_risk_quits_at_once() {
-        let path = tmp_note("quit-clean", "v1\n");
+        let (_dir, path) = tmp_note("quit-clean", "v1\n");
         let mut a = PaneGroup::with_seed(0);
         a.open_loaded(&path);
         a.active_doc_mut().text.insert_str("saved ");
@@ -9646,7 +9539,6 @@ ran the numbers
         assert!(save_and_ask(Subject::Quit, &mut groups).is_none());
         FileDesk::default().serve_inline(&mut groups, 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// A group whose one note was deleted on disk, the banner up, then edited.
@@ -9662,7 +9554,7 @@ ran the numbers
 
     #[test]
     fn closing_an_edited_note_whose_file_is_gone_asks() {
-        let path = tmp_note("close-deleted", "v1\n");
+        let (_dir, path) = tmp_note("close-deleted", "v1\n");
         let mut group = edited_after_its_file_went(&path);
         let asked = close_now(&mut group, 0).expect("the close asks");
         assert_eq!(asked.risk, AtRisk::Deleted);
@@ -9680,12 +9572,11 @@ ran the numbers
         assert_eq!(asked.risk, AtRisk::Deleted);
         assert!(answer_now(&mut group, &asked, Choice::Discard).is_none());
         assert_eq!((group.tab_count(), path.exists()), (0, false));
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_tab_closed_before_its_files_deletion_is_noticed_comes_back() {
-        let path = tmp_note("close-unnoticed", "v1\n");
+        let (_dir, path) = tmp_note("close-unnoticed", "v1\n");
         let mut group = PaneGroup::with_seed(0);
         group.open_loaded(&path);
         group.active_doc_mut().text.insert_str("kept ");
@@ -9695,12 +9586,11 @@ ran the numbers
         assert_eq!((group.tab_count(), path.exists()), (1, false));
         assert_eq!(group.text.text(), "kept v1\n");
         assert!(group.file_gone());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn closing_the_window_over_an_edited_note_whose_file_is_gone_lists_it() {
-        let path = tmp_note("quit-deleted", "v1\n");
+        let (_dir, path) = tmp_note("quit-deleted", "v1\n");
         let mut groups = [edited_after_its_file_went(&path), PaneGroup::with_seed(1)];
         let confirm = save_and_ask(Subject::Quit, &mut groups).expect("the window asks");
         assert_eq!(confirm.line(&confirm.items()[0]), "note: deleted on disk");
@@ -9708,7 +9598,6 @@ ran the numbers
         crate::confirm::save_the_rest(&mut groups);
         FileDesk::default().serve_inline(&mut groups, 0);
         assert!(!path.exists());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -9722,19 +9611,17 @@ ran the numbers
         assert_eq!(confirm.items().len(), 1);
     }
 
-    /// A vault folder holding the named notes, and a link to it.
-    fn linked_vault(name: &str, notes: &[&str]) -> (PathBuf, PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-pane-{}-{}", std::process::id(), name));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(dir.join("real")).unwrap();
-        let dir = std::fs::canonicalize(&dir).unwrap();
+    /// A vault folder holding the named notes and a link to it, after the folder that
+    /// holds both.
+    fn linked_vault(name: &str, notes: &[&str]) -> (TestDir, PathBuf, PathBuf) {
+        let dir = TestDir::new(name);
+        std::fs::create_dir(dir.join("real")).unwrap();
         let (real, link) = (dir.join("real"), dir.join("link"));
         std::os::unix::fs::symlink(&real, &link).unwrap();
         for note in notes {
             std::fs::write(real.join(note), format!("{note}\n")).unwrap();
         }
-        (real, link)
+        (dir, real, link)
     }
 
     fn saved_tab(path: PathBuf, hold: Hold) -> store::PaneSession {
@@ -9747,7 +9634,7 @@ ran the numbers
 
     #[test]
     fn tabs_opened_under_a_link_stay_when_the_vault_takes_its_real_path() {
-        let (real, link) = linked_vault("carry", &["a.md", "b.md", "d.md"]);
+        let (_dir, real, link) = linked_vault("carry", &["a.md", "b.md", "d.md"]);
         // The window opened at the link: a note holding unsaved text, and the note
         // shown.
         let mut old = restore_group(&[], 0, Some(&link), 0);
@@ -9788,12 +9675,11 @@ ran the numbers
         assert_eq!(written, "unsaved a.md\n");
         group.activate(1);
         assert_eq!(group.text.text(), "d.md\n");
-        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_carried_tab_draws_its_pictures_under_the_real_path() {
-        let (real, link) = linked_vault("carry-pictures", &[]);
+        let (_dir, real, link) = linked_vault("carry-pictures", &[]);
         std::fs::write(real.join("n.md"), b"![](pic.png)\n").unwrap();
         let tiny = include_bytes!("../testdata/images/tiny.png");
         std::fs::write(real.join("pic.png"), tiny).unwrap();
@@ -9825,14 +9711,13 @@ ran the numbers
         );
         assert!(picture_box(doc).is_some_and(|b| !b.pending));
         assert_eq!(doc.content_height, height);
-        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]
     fn two_tabs_on_one_note_both_stay_when_the_vault_takes_its_real_path() {
         // The same note open under the link and under its real path, each tab with
         // its own unsaved text.
-        let (real, link) = linked_vault("carry-twice", &["a.md"]);
+        let (_dir, real, link) = linked_vault("carry-twice", &["a.md"]);
         let mut old = restore_group(&[], 0, Some(&link), 0);
         old.open_loaded(&link.join("a.md"));
         old.active_doc_mut().text.insert_str("one ");
@@ -9843,12 +9728,11 @@ ran the numbers
         group.carry(old, &link, &real);
         let texts: Vec<String> = group.docs().map(|d| d.text.text()).collect();
         assert_eq!(texts, ["one a.md\n", "two a.md\n"]);
-        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_blank_tab_gives_way_to_the_tabs_the_real_path_remembers() {
-        let (real, link) = linked_vault("carry-blank", &["d.md", "e.md"]);
+        let (_dir, real, link) = linked_vault("carry-blank", &["d.md", "e.md"]);
         let tabs = [
             saved_tab(real.join("d.md"), Hold::Open),
             saved_tab(real.join("e.md"), Hold::Open),
@@ -9864,12 +9748,11 @@ ran the numbers
         group.carry(old, &link, &real);
         assert_eq!((group.tab_count(), group.active_index()), (3, 2));
         assert_eq!(group.text.text(), "a thought");
-        std::fs::remove_dir_all(real.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_restored_tab_takes_its_saved_place_when_its_text_arrives() {
-        let path = tmp_note("restored-place", FOLDABLE);
+        let (_dir, path) = tmp_note("restored-place", FOLDABLE);
         let saved = store::PaneSession {
             path: Some(path.clone()),
             cursor: 9,
@@ -9886,12 +9769,11 @@ ran the numbers
         assert_eq!(group.text.cursor(), 9);
         assert_eq!(group.scroll_y, 40);
         assert_eq!(group.folds.lines().collect::<Vec<_>>(), vec![2]);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_tab_that_never_loaded_keeps_its_saved_place_in_the_session() {
-        let path = tmp_note("unloaded-place", "a\n");
+        let (_dir, path) = tmp_note("unloaded-place", "a\n");
         let saved = store::PaneSession {
             path: Some(path.clone()),
             cursor: 120,
@@ -9901,12 +9783,11 @@ ran the numbers
         };
         let group = restore_group(std::slice::from_ref(&saved), 0, None, 0);
         assert_eq!(group.to_session().tabs, vec![saved]);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_loading_tab_is_never_saved() {
-        let path = tmp_note("loading-unsaved", "keep me\n");
+        let (_dir, path) = tmp_note("loading-unsaved", "keep me\n");
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
         groups[0].open_or_focus(&path, Opening::Keep);
         // Autosave and Ctrl+S ask for a save, and the window's close asks every
@@ -9925,12 +9806,11 @@ ran the numbers
         ));
         assert!(matches!(groups[0].close_tab(0), Closing::Closed));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_loading_tab_takes_no_edits() {
-        let path = tmp_note("loading-no-edits", "from disk\n");
+        let (_dir, path) = tmp_note("loading-no-edits", "from disk\n");
         let mut ed = EditorPane::pending(&path, PendingView::default());
         let version = ed.text.version();
         ed.text.insert_str("typed ");
@@ -9945,12 +9825,11 @@ ran the numbers
         ed.serve_inline();
         assert_eq!(ed.text.text(), "from disk\n");
         assert!(!ed.text.is_modified());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_stale_load_answer_is_dropped() {
-        let path = tmp_note("stale-load", "old\n");
+        let (_dir, path) = tmp_note("stale-load", "old\n");
         let mut ed = EditorPane::pending(&path, PendingView::default());
         let Some(first) = ed.take_load() else {
             panic!("the load goes out");
@@ -9978,13 +9857,12 @@ ran the numbers
         };
         assert_eq!(ed.finish(late), Settled::default());
         assert_eq!(ed.text.text(), "new\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_read_error_shows_in_the_tab() {
         use std::os::unix::fs::PermissionsExt;
-        let path = tmp_note("read-error", "secret\n");
+        let (_dir, path) = tmp_note("read-error", "secret\n");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let mut group = PaneGroup::empty();
         group.open_loaded(&path);
@@ -9996,12 +9874,11 @@ ran the numbers
         assert_eq!(group.at_risk(), None);
         assert!(matches!(group.close_tab(0), Closing::Closed));
         assert_eq!(group.tab_count(), 0);
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn saves_of_one_note_run_one_at_a_time_and_the_next_holds_the_latest_text() {
-        let path = tmp_note("one-at-a-time", "v1\n");
+        let (_dir, path) = tmp_note("one-at-a-time", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("a ");
         assert!(ed.want_save());
@@ -10025,12 +9902,11 @@ ran the numbers
         )));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a b c d v1\n");
         assert!(!ed.text.is_modified());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn typing_during_a_save_keeps_the_dot() {
-        let path = tmp_note("typing-during-save", "v1\n");
+        let (_dir, path) = tmp_note("typing-during-save", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("a ");
         ed.want_save();
@@ -10048,12 +9924,11 @@ ran the numbers
         ed.text.undo();
         assert_eq!(ed.text.text(), "a v1\n");
         assert!(!ed.text.is_modified());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn no_check_is_sent_while_a_save_is_in_flight() {
-        let path = tmp_note("no-check-during-save", "v1\n");
+        let (_dir, path) = tmp_note("no-check-during-save", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("mine ");
         ed.want_save();
@@ -10070,12 +9945,11 @@ ran the numbers
         ed.finish(crate::lane::file::serve(check));
         assert_eq!(ed.conflict, None);
         assert!(!ed.text.is_modified());
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_clean_buffer_reloads_only_if_it_is_still_clean_at_arrival() {
-        let path = tmp_note("clean-at-arrival", "v1\n");
+        let (_dir, path) = tmp_note("clean-at-arrival", "v1\n");
         let mut ed = EditorPane::opened(&path);
         std::fs::write(&path, "v2, longer\n").unwrap();
         ed.want_check();
@@ -10089,6 +9963,5 @@ ran the numbers
         ed.finish(answer);
         assert_eq!(ed.conflict, Some(DiskConflict::Changed));
         assert_eq!(ed.text.text(), "typed v1\n");
-        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

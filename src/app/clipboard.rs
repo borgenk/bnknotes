@@ -925,6 +925,7 @@ impl Drop for ServeSlot {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::time::Duration;
 
     use crate::app::clipboard::*;
@@ -945,9 +946,7 @@ mod tests {
 
     #[test]
     fn a_picture_pasted_into_a_tab_that_closed_is_kept_and_reported() {
-        let dir = std::env::temp_dir().join(format!("bnknotes-embed-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("embed");
         let (pasted, other) = (dir.join("pasted.md"), dir.join("other.md"));
         std::fs::write(&pasted, "text").unwrap();
         std::fs::write(&other, "other\n").unwrap();
@@ -983,16 +982,13 @@ mod tests {
             &Quit::Running
         ));
         assert_eq!(groups[1].text.text(), "other\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn an_embed_landing_while_the_window_waits_to_quit_is_saved_before_it_goes() {
         use crate::lane::file::FileDesk;
         use crate::quit::Step;
-        let dir = std::env::temp_dir().join(format!("bnknotes-embed-quit-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("embed-quit");
         let note = dir.join("note.md");
         std::fs::write(&note, "text").unwrap();
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
@@ -1036,14 +1032,11 @@ mod tests {
             std::fs::read_to_string(&note).unwrap(),
             "![[Pasted image 1.png]]\ntext"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn an_embed_landing_in_a_deleted_note_turns_the_wait_to_quit_into_the_panel() {
-        let dir = std::env::temp_dir().join(format!("bnknotes-embed-gone-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("embed-gone");
         let note = dir.join("note.md");
         std::fs::write(&note, "text").unwrap();
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
@@ -1067,14 +1060,11 @@ mod tests {
         let asked = quit.ask(None, &groups).expect("the embed is unsaved");
         assert_eq!(asked.items()[0].risk, crate::pane::AtRisk::Deleted);
         assert!(!note.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn the_embed_takes_the_selection_it_was_pasted_over_and_no_other() {
-        let dir = std::env::temp_dir().join(format!("bnknotes-embed-sel-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("embed-sel");
         let open = |seed: u64, text: &str| {
             let path = dir.join(format!("{seed}.md"));
             std::fs::write(&path, text).unwrap();
@@ -1144,14 +1134,11 @@ mod tests {
             &Quit::Running
         ));
         assert_eq!(groups[0].text.text(), "abc \n![[d.png]]\nghi");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_paste_whose_document_closed_is_dropped() {
-        let dir = std::env::temp_dir().join(format!("bnknotes-paste-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("paste");
         let (pasted, other) = (dir.join("pasted.md"), dir.join("other.md"));
         std::fs::write(&pasted, "> quote").unwrap();
         std::fs::write(&other, "other\n").unwrap();
@@ -1182,14 +1169,11 @@ mod tests {
         groups[0].close(0);
         assert!(!paste(&mut groups, PasteMode::Fit, "lost"));
         assert_eq!(groups[1].text.text(), "other\n");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_paste_lands_where_ctrl_v_was_pressed() {
-        let dir = std::env::temp_dir().join(format!("bnknotes-spot-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("spot");
         let path = dir.join("note.md");
         std::fs::write(&path, "one two three").unwrap();
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
@@ -1230,7 +1214,6 @@ mod tests {
             "?"
         ));
         assert_eq!(groups[0].text.text(), "one 2 three!?");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -507,6 +507,7 @@ pub(crate) fn load(store: &mut crate::render::image::ImageStore) {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::io::Write;
     use std::path::Path;
     use std::time::Duration;
@@ -517,14 +518,6 @@ mod tests {
     // A 2x2 PNG and a 16x16 JPEG.
     const TINY_PNG: &[u8] = include_bytes!("../../testdata/images/tiny.png");
     const TINY_JPEG: &[u8] = include_bytes!("../../testdata/images/tiny.jpg");
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-image-lane-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     /// A store for a note in vault/notes, with key looked up and answered by the
     /// lane's decode, run inline.
@@ -538,10 +531,10 @@ mod tests {
 
     #[test]
     fn candidates_are_tried_in_order() {
-        let vault = temp_dir("order");
+        let vault = TestDir::new("order");
         let places = [
             vault.join("notes"),
-            vault.clone(),
+            vault.to_path_buf(),
             vault.join("attachments"),
             vault.join("assets"),
             vault.join("@attachment"),
@@ -561,12 +554,11 @@ mod tests {
             std::fs::remove_file(place.join("cat.png")).unwrap();
         }
         assert_eq!(loaded(&vault, "cat.png").lookup("cat.png"), Lookup::Missing);
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     #[test]
     fn a_file_that_is_not_a_picture_is_passed_over_for_the_next() {
-        let dir = temp_dir("not-a-picture");
+        let dir = TestDir::new("not-a-picture");
         let (text, pic) = (dir.join("a.png"), dir.join("b.png"));
         std::fs::write(&text, b"not an image").unwrap();
         std::fs::write(&pic, TINY_PNG).unwrap();
@@ -585,15 +577,14 @@ mod tests {
         ));
         // A folder is not a picture either.
         assert!(matches!(
-            decode_first(std::slice::from_ref(&dir), limits),
+            decode_first(&[dir.to_path_buf()], limits),
             Decoded::Failed(_)
         ));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_picture_file_over_the_size_cap_is_refused_before_it_is_read() {
-        let dir = temp_dir("cap");
+        let dir = TestDir::new("cap");
         let big = dir.join("big.png");
         // A real picture padded, sparsely, to one byte past the cap.
         let mut f = std::fs::File::create(&big).unwrap();
@@ -608,12 +599,11 @@ mod tests {
             _ => panic!("a picture file over the cap was taken"),
         }
         assert!(read_bytes(&big).is_err());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn copy_image_reads_the_file_that_answered_the_key() {
-        let vault = temp_dir("copy");
+        let vault = TestDir::new("copy");
         for folder in ["notes", "attachments", "img"] {
             std::fs::create_dir_all(vault.join(folder)).unwrap();
         }
@@ -638,7 +628,6 @@ mod tests {
             serve(Request::RealPath { op: 8, path: source.to_path_buf() }),
             Answer::RealPath { op: 8, result: Ok(path) } if path == root.join("img/dog.jpg")
         ));
-        std::fs::remove_dir_all(&vault).ok();
     }
 
     /// Groups holding notes whose pictures are looked up and not decoded: in group
@@ -694,7 +683,7 @@ mod tests {
 
     #[test]
     fn at_most_eight_decodes_are_outstanding_and_the_visible_note_goes_first() {
-        let dir = temp_dir("desk");
+        let dir = TestDir::new("desk");
         let mut groups = wanting(&dir);
         let (front, back) = (groups[0].id, groups[0].docs().next().unwrap().id);
         let mut desk = ImageDesk::default();
@@ -729,12 +718,11 @@ mod tests {
                 assert_eq!(doc.images.lookup(key), Lookup::Missing, "{key}");
             }
         }
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_tab_back_from_a_vault_left_asks_under_that_vault_and_is_watched_for_a_hold() {
-        let dir = temp_dir("tab-back");
+        let dir = TestDir::new("tab-back");
         let mut groups = wanting(&dir);
         let mut desk = ImageDesk::default();
         let t0 = Instant::now();
@@ -757,7 +745,6 @@ mod tests {
             assert_eq!(*tag, if left { 0 } else { 1 }, "{store:?}");
         }
         assert_eq!(desk.check_at(), Some(t1 + HELD_AFTER));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -858,7 +845,7 @@ mod tests {
 
     #[test]
     fn a_replaced_lane_asks_again_for_the_decodes_it_held() {
-        let dir = temp_dir("replaced");
+        let dir = TestDir::new("replaced");
         let mut groups = wanting(&dir);
         let mut desk = ImageDesk::default();
         let held = pump(&mut desk, &mut groups, 1);
@@ -895,6 +882,5 @@ mod tests {
         answer(&mut desk, &mut groups, resent.remove(0));
         assert_eq!(groups[0].images.lookup(&first), Lookup::Missing);
         assert_eq!(pump(&mut desk, &mut groups, 1).len(), 1, "one place freed");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

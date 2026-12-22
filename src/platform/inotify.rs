@@ -180,16 +180,8 @@ pub fn parse_events<F: FnMut(Event<'_>)>(bytes: &[u8], f: &mut F) {
 #[cfg(test)]
 mod tests {
     use crate::platform::inotify::*;
+    use crate::platform::test_dir::TestDir;
     use std::fs;
-    use std::path::PathBuf;
-
-    /// A unique scratch directory under the system temp dir, per test name.
-    fn tmp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-inotify-{}-{}", std::process::id(), name));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     /// Read events until at least one arrives or the attempt budget runs out.
     /// inotify delivery is asynchronous, so a single drain may see an empty queue;
@@ -212,7 +204,7 @@ mod tests {
 
     #[test]
     fn reports_a_file_created_in_a_watched_dir() {
-        let dir = tmp_dir("create");
+        let dir = TestDir::new("create");
         let ino = Inotify::new().unwrap();
         ino.add_dir(&dir).unwrap();
 
@@ -223,7 +215,6 @@ mod tests {
             events.iter().any(|mask| mask & IN_CREATE != 0),
             "expected a create event, got {events:?}"
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -231,7 +222,7 @@ mod tests {
         // The save path bnknotes uses: write a sibling temp, rename it over the
         // target. A directory watch must see the MOVED_TO for the final name even
         // though the target's inode changed.
-        let dir = tmp_dir("rename");
+        let dir = TestDir::new("rename");
         let target = dir.join("note.md");
         fs::write(&target, b"old").unwrap();
 
@@ -249,12 +240,11 @@ mod tests {
             events.iter().any(|mask| mask & IN_MOVED_TO != 0),
             "expected MOVED_TO for the target, got {events:?}"
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_removed_watch_stops_reporting() {
-        let dir = tmp_dir("rm");
+        let dir = TestDir::new("rm");
         let ino = Inotify::new().unwrap();
         let wd = ino.add_dir(&dir).unwrap();
         ino.rm(wd);
@@ -273,7 +263,6 @@ mod tests {
             !masks.iter().any(|mask| mask & !IN_IGNORED != 0),
             "removed watch still reported {masks:?}"
         );
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -281,7 +270,7 @@ mod tests {
         // A rename inside a watched directory queues MOVED_FROM with the old name and
         // MOVED_TO with the new one, sharing a cookie, which is how a watcher tells a
         // rename from a delete and an unrelated create.
-        let dir = tmp_dir("pair");
+        let dir = TestDir::new("pair");
         fs::write(dir.join("old.md"), b"x").unwrap();
         let ino = Inotify::new().unwrap();
         ino.add_dir(&dir).unwrap();
@@ -308,18 +297,16 @@ mod tests {
         assert_eq!((*to, n2.as_str()), (IN_MOVED_TO, "new.md"));
         assert_ne!(*c1, 0, "a move carries a cookie");
         assert_eq!(c1, c2, "both halves of one rename share the cookie");
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_file_is_not_watched_as_a_directory() {
-        let dir = tmp_dir("onlydir");
+        let dir = TestDir::new("onlydir");
         let file = dir.join("note.md");
         fs::write(&file, b"x").unwrap();
         let ino = Inotify::new().unwrap();
         let err = ino.add_dir(&file).expect_err("a file is not a directory");
         assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

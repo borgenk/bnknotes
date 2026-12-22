@@ -425,6 +425,7 @@ impl SessionDesk {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -434,15 +435,6 @@ mod tests {
     use crate::lane::{Lane, Wake};
     use crate::platform::ffi::PollSet;
     use crate::store::tests::{rail_of, session_on, tab_of, vault_with};
-
-    /// A scratch folder unique to the test, emptied first.
-    fn tmp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-state-lane-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
 
     fn snapshot(root: Option<&str>, width: u32) -> Session {
         Session {
@@ -533,19 +525,18 @@ mod tests {
 
     #[test]
     fn session_saves_land_in_order() {
-        let dir = tmp_dir("order");
+        let dir = TestDir::new("order");
         let path = dir.join(store::FILENAME);
         save_session(&path, &snapshot(Some("/a"), 600)).expect("first save");
         save_session(&path, &snapshot(Some("/a"), 900)).expect("second save");
         assert_eq!(load_session(&path).window.0, 900);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_save_then_a_load_round_trips() {
         // Only the active vault reaches a fresh file: an instance is in one vault, so
         // that is the only one it can have.
-        let dir = tmp_dir("roundtrip");
+        let dir = TestDir::new("roundtrip");
         let path = dir.join(store::FILENAME);
         let s = session_on(
             "/home/user/notes",
@@ -553,7 +544,6 @@ mod tests {
         );
         save_session(&path, &s).expect("save");
         assert_eq!(load_session(&path), s);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -561,7 +551,7 @@ mod tests {
         // Two instances on different vaults: the second save must not reset the
         // first's vault to stale state. Modeled sequentially on one file, since each
         // save re-reads the latest before writing.
-        let dir = tmp_dir("concurrent");
+        let dir = TestDir::new("concurrent");
         let path = dir.join(store::FILENAME);
         let both = |root, x, y| session_on(root, vec![vault_with("/x", x), vault_with("/y", y)]);
         save_session(&path, &both("/x", "/x/x1.md", "/y/y1.md")).expect("seed");
@@ -577,14 +567,13 @@ mod tests {
             "A's vault survived B's save"
         );
         assert_eq!(tab_of(&loaded, "/y"), "/y/y2.md", "B's vault was written");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_rail_survives_a_save_from_an_instance_in_another_vault() {
         // An instance parked in /y still writes the whole rail, so dragging a chip in
         // one window is not undone by a save from another.
-        let dir = tmp_dir("rail");
+        let dir = TestDir::new("rail");
         let path = dir.join(store::FILENAME);
         let mut dragged = session_on("/x", vec![vault_with("/x", "/x/x1.md")]);
         dragged.rail = rail_of(&["/y", "/x"]);
@@ -593,13 +582,13 @@ mod tests {
         elsewhere.rail = rail_of(&["/y", "/x"]);
         save_session(&path, &elsewhere).expect("save");
         assert_eq!(load_session(&path).rail, rail_of(&["/y", "/x"]));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn config_with(name: &str, text: &str) -> PathBuf {
-        let path = tmp_dir(name).join(config::FILENAME);
+    fn config_with(name: &str, text: &str) -> (TestDir, PathBuf) {
+        let dir = TestDir::new(name);
+        let path = dir.join(config::FILENAME);
         std::fs::write(&path, text).expect("write config");
-        path
+        (dir, path)
     }
 
     fn vault_paths(path: &Path) -> Vec<PathBuf> {
@@ -613,14 +602,13 @@ mod tests {
     #[test]
     fn add_vault_writes_the_first_one_into_a_config_that_is_not_there_yet() {
         // The folder is made too, as a first "Save as vault" on a fresh account needs.
-        let dir = tmp_dir("first");
+        let dir = TestDir::new("first");
         let path = dir.join("bnknotes").join(config::FILENAME);
         add_vault(&path, Path::new("/home/user/notes")).expect("add");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             "vault /home/user/notes\n"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -628,18 +616,17 @@ mod tests {
         // A user's comments, their ordering, and a field this version does not read
         // all survive being written to.
         let before = "# my vaults\nvault /home/user/notes\n\nfuture_option whatever\n";
-        let path = config_with("append", before);
+        let (_dir, path) = config_with("append", before);
         add_vault(&path, Path::new("/home/user/work")).expect("add");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             format!("{before}vault /home/user/work\n")
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn add_vault_does_not_run_onto_a_last_line_without_a_break() {
-        let path = config_with("nobreak", "vault /home/user/notes");
+        let (_dir, path) = config_with("nobreak", "vault /home/user/notes");
         add_vault(&path, Path::new("/home/user/work")).expect("add");
         assert_eq!(
             vault_paths(&path),
@@ -648,21 +635,20 @@ mod tests {
                 PathBuf::from("/home/user/work")
             ]
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn add_vault_leaves_a_vault_the_config_already_names() {
         let before = "vault /home/user/notes\n";
-        let path = config_with("dup", before);
+        let (_dir, path) = config_with("dup", before);
         add_vault(&path, Path::new("/home/user/notes")).expect("add");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn add_vault_then_load_reads_it_back() {
-        let path = tmp_dir("readback").join(config::FILENAME);
+        let dir = TestDir::new("readback");
+        let path = dir.join(config::FILENAME);
         add_vault(&path, Path::new("/home/user/notes")).expect("add");
         add_vault(&path, Path::new("/home/user/work")).expect("add");
         let vaults = load_config(&path).vaults;
@@ -675,36 +661,34 @@ mod tests {
         );
         // Read back from the config, both are saved vaults, not temporary ones.
         assert!(vaults.iter().all(|v| v.kind == VaultKind::Saved));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn add_vault_refuses_a_path_the_line_format_cannot_hold() {
         // No escaping in the format, so a path a parse could not read back is an
         // error rather than a line that silently names another directory.
-        let path = tmp_dir("unwritable").join(config::FILENAME);
+        let dir = TestDir::new("unwritable");
+        let path = dir.join(config::FILENAME);
         assert!(add_vault(&path, Path::new("/home/user/two\nlines")).is_err());
         assert!(add_vault(&path, Path::new("/home/user/padded ")).is_err());
         assert!(add_vault(&path, Path::new("")).is_err());
         // None of them left a config behind.
         assert!(!path.exists());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn a_missing_config_is_the_defaults() {
-        let path = tmp_dir("missing").join("not-written");
+        let dir = TestDir::new("missing");
+        let path = dir.join("not-written");
         assert_eq!(load_config(&path).vaults, Config::default().vaults);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
     fn an_oversized_config_is_the_defaults() {
         // A note saved over the config by accident is refused, not read in.
         let huge = "# padding\n".repeat(config::CONFIG_MAX_BYTES as usize);
-        let path = config_with("huge", &huge);
+        let (_dir, path) = config_with("huge", &huge);
         assert_eq!(load_config(&path).vaults, Config::default().vaults);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     unsafe extern "C" {
@@ -713,7 +697,7 @@ mod tests {
 
     #[test]
     fn a_state_file_or_icon_that_is_no_file_is_refused_without_waiting() {
-        let dir = tmp_dir("no-file");
+        let dir = TestDir::new("no-file");
         // A fifo with no writer: a blocking open of it would never return.
         for name in [store::FILENAME, config::FILENAME, "icon.png"] {
             let c = std::ffi::CString::new(dir.join(name).to_str().unwrap()).unwrap();
@@ -738,12 +722,11 @@ mod tests {
         let file = std::fs::File::create(&big).expect("create");
         file.set_len(store::MAX_BYTES + 1).expect("a sparse file");
         assert_eq!(load_session(&big), Session::default());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn startup_reads_the_config_and_the_session_from_the_folder() {
-        let dir = tmp_dir("startup");
+        let dir = TestDir::new("startup");
         std::fs::write(dir.join(config::FILENAME), "vault /home/user/notes\n").expect("config");
         save_session(&dir.join(store::FILENAME), &snapshot(Some("/a"), 777)).expect("state");
         let (config, session) = startup(Some(&dir));
@@ -752,7 +735,6 @@ mod tests {
         let (config, session) = startup(None);
         assert!(config.vaults.is_empty());
         assert_eq!(session, Session::default());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const PX: ChipPx = ChipPx {
@@ -766,7 +748,7 @@ mod tests {
 
     #[test]
     fn a_pasted_picture_is_kept_once_per_vault_and_cleared() {
-        let dir = tmp_dir("paste");
+        let dir = TestDir::new("paste");
         let vault = Path::new("/home/user/notes");
         let (icon, baked) = paste_icon(&dir, vault, &picture(300, 120), PX, None).expect("paste");
         assert!(icon.source.starts_with(icon::folder(&dir)));
@@ -789,14 +771,13 @@ mod tests {
             "a cleared picture does not bake"
         );
         clear_icon(&dir, vault, &again.source).expect("clearing nothing is not an error");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_paste_and_a_clear_delete_the_file_the_chip_wore() {
         // A chip's stored picture need not sit under the name the vault's path gives
         // it now; the file it wore is the one that goes.
-        let dir = tmp_dir("wore");
+        let dir = TestDir::new("wore");
         let vault = Path::new("/home/user/notes");
         let worn = dir.join("worn.png");
         std::fs::write(&worn, picture(20, 20)).expect("a worn picture");
@@ -806,19 +787,17 @@ mod tests {
         clear_icon(&dir, vault, &worn).expect("clear");
         assert!(!worn.exists(), "the worn picture goes");
         assert!(!icon.source.exists(), "and so does the vault's own name");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_paste_that_is_not_a_picture_keeps_nothing() {
-        let dir = tmp_dir("not-a-picture");
+        let dir = TestDir::new("not-a-picture");
         let worn = dir.join("worn.png");
         std::fs::write(&worn, b"kept").expect("a worn picture");
         let stale = Some(worn.as_path());
         assert!(paste_icon(&dir, Path::new("/v"), b"not a picture", PX, stale).is_err());
         assert!(worn.exists(), "a failed paste deletes nothing");
         assert!(!icon::folder(&dir).exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -875,9 +854,9 @@ mod tests {
 
     #[test]
     fn a_held_state_lane_does_not_hold_its_caller() {
-        let dir = tmp_dir("held");
+        let dir = TestDir::new("held");
         let wake = Wake::new().expect("wake");
-        let lane = state_lane(&wake, dir.clone());
+        let lane = state_lane(&wake, dir.to_path_buf());
         let lock = crate::lane::disk::FileLock::acquire(&dir.join(store::LOCK_FILENAME))
             .expect("hold the state lock");
         let mut desk = SessionDesk::default();
@@ -913,7 +892,6 @@ mod tests {
             Some(Answer::SessionSaved { result: Ok(()), .. })
         ));
         assert!(lane.try_answer().is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// One of every request, some of which fail in a healthy folder.
@@ -1008,7 +986,7 @@ mod tests {
 
     #[test]
     fn every_state_request_gets_one_answer() {
-        let dir = tmp_dir("every");
+        let dir = TestDir::new("every");
         let config = dir.join("config");
         let got = answers(config.clone(), every_request(&dir));
         assert_eq!(
@@ -1036,6 +1014,5 @@ mod tests {
             "one answer each, in order"
         );
         assert!(got[..6].iter().all(|(_, ok)| !ok), "every write fails");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

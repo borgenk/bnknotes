@@ -71,10 +71,6 @@ build-linux: build-prod
 	cd dist && sha256sum $(TARBALL) > $(TARBALL).sha256
 	@echo "Built dist/$(TARBALL), with a .sha256"
 
-# Where tests make their files: the checkout's filesystem, since a tmpfs /tmp never
-# reuses an inode number and so hides bugs that ext4 shows.
-TEST_TMPDIR := $(CURDIR)/target/test-tmp
-
 # Format check, lint, and tests. Clippy runs twice: the test build counts anything a
 # test calls as used, so only the shipping build finds code nothing else reaches.
 # The last line runs the tests that need the counting allocator installed.
@@ -82,9 +78,8 @@ test:
 	cargo fmt --check
 	cargo clippy --all --benches --tests --examples --all-features -- -D clippy::all -D warnings
 	cargo clippy -- -D clippy::all -D warnings
-	mkdir -p $(TEST_TMPDIR)
-	TMPDIR=$(TEST_TMPDIR) cargo test
-	TMPDIR=$(TEST_TMPDIR) cargo test --lib --features perf-alloc -- dev::perf:: dev::alloc::
+	cargo test
+	cargo test --lib --features perf-alloc -- dev::perf:: dev::alloc::
 
 # The installer, over file:// URLs, with no network.
 test-install:

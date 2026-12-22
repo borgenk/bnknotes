@@ -418,19 +418,11 @@ impl Scratch {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::time::{Duration, Instant};
 
     use crate::lane::Wake;
     use crate::lane::ai::*;
-
-    /// A directory of the test's own, so a test that plants or deletes scratch files
-    /// cannot touch the files of a job another test is running.
-    fn private_dir(test: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("bnknotes-{test}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create the test directory");
-        dir
-    }
 
     /// The files left in dir.
     fn left(dir: &Path) -> Vec<String> {
@@ -546,7 +538,7 @@ mod tests {
     #[test]
     fn the_job_thread_reaps_the_child_and_reads_its_files() {
         // cat echoes stdin: a real program through the whole thread, wake and reap.
-        let dir = private_dir("ai-stdout");
+        let dir = TestDir::new("ai-stdout");
         let (wake, running) = (Wake::new().expect("wake"), Running::default());
         let mut job = start(
             run(&dir, "round trip\n", false, Command::new("cat")),
@@ -578,7 +570,6 @@ mod tests {
         let mut job = start(script(&dir, "x", true, body), &wake, &running);
         assert_eq!(finish(&mut job, &wake, &running), refused);
         assert!(left(&dir).is_empty(), "left {:?}", left(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -615,7 +606,7 @@ mod tests {
 
     #[test]
     fn the_scratch_files_are_read_within_bounds() {
-        let dir = private_dir("ai-bounds");
+        let dir = TestDir::new("ai-bounds");
         let path = dir.join("stderr");
         std::fs::write(&path, b"a long run of progress\nnot signed in\n").expect("write");
         assert_eq!(read_tail(&path, 14), "not signed in\n");
@@ -629,14 +620,13 @@ mod tests {
         assert!(read_answer(&big).is_err());
         std::fs::write(&big, b"an answer\n").expect("write");
         assert_eq!(read_answer(&big).expect("read"), "an answer\n");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_stale_answer_file_is_never_read_as_an_answer() {
         // A child that exits 0 without writing its answer, over a file a killed job
         // left under the name this one reserves: a failure, not the stale text.
-        let dir = private_dir("ai-stale");
+        let dir = TestDir::new("ai-stale");
         let stale = dir.join(format!("bnknotes-ai-{}-0.answer", std::process::id()));
         std::fs::write(&stale, b"stale answer").expect("plant a stale answer");
         let (wake, running) = (Wake::new().expect("wake"), Running::default());
@@ -646,12 +636,11 @@ mod tests {
             finish(&mut job, &wake, &running),
             Outcome::Failed(_)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn cancel_returns_without_waiting_for_the_child() {
-        let dir = private_dir("ai-cancel");
+        let dir = TestDir::new("ai-cancel");
         let (wake, running) = (Wake::new().expect("wake"), Running::default());
         let job = sleeper(&dir, false, &wake, &running);
         assert_eq!(left(&dir).len(), 1, "the stderr file is reserved");
@@ -665,21 +654,19 @@ mod tests {
         // The thread reaps the killed child and removes the scratch file.
         ended(&wake, &running);
         assert!(left(&dir).is_empty(), "left {:?}", left(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_cancel_stops_what_the_tool_started() {
         // The tool's own child keeps its output open: only once both are stopped
         // does the job's thread see the end of it, reap the tool and clean up.
-        let dir = private_dir("ai-group");
+        let dir = TestDir::new("ai-group");
         let (wake, running) = (Wake::new().expect("wake"), Running::default());
         let script = "sleep 30 & echo > \"$1\"; wait";
         let job = waiting(&dir, false, script, &wake, &running);
         drop(job);
         ended(&wake, &running);
         assert!(left(&dir).is_empty(), "left {:?}", left(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -722,7 +709,7 @@ mod tests {
 
     #[test]
     fn scratch_files_are_removed_once_on_every_path() {
-        let dir = private_dir("ai-scratch");
+        let dir = TestDir::new("ai-scratch");
         let (wake, running) = (Wake::new().expect("wake"), Running::default());
         // A program that cannot start.
         let missing = Command::new("bnknotes-no-such-program");
@@ -772,6 +759,5 @@ mod tests {
             freed.exists(),
             "dropping the finished job deleted a newer file"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

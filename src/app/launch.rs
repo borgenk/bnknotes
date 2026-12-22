@@ -583,6 +583,7 @@ fn vault_containing(file: &Path, vaults: &[Vault]) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
@@ -874,18 +875,15 @@ mod tests {
 
     /// A folder under the system temp dir, by its real path, with a link to it.
     struct Linked {
-        dir: PathBuf,
+        dir: TestDir,
         real: PathBuf,
         link: PathBuf,
     }
 
     impl Linked {
         fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("bnknotes-launch-{name}-{}", std::process::id()));
-            std::fs::remove_dir_all(&dir).ok();
+            let dir = TestDir::new(name);
             std::fs::create_dir_all(dir.join("real")).unwrap();
-            let dir = std::fs::canonicalize(&dir).unwrap();
             let link = dir.join("link");
             std::os::unix::fs::symlink(dir.join("real"), &link).unwrap();
             Self {
@@ -893,12 +891,6 @@ mod tests {
                 link,
                 dir,
             }
-        }
-    }
-
-    impl Drop for Linked {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.dir).ok();
         }
     }
 
@@ -1010,7 +1002,7 @@ mod tests {
         // first in the rail with a picture. The config names it by the link, so the
         // window opens at the other vault and moves when the link resolves.
         let fx = Linked::new("session");
-        let other = fx.dir.clone();
+        let other = fx.dir.to_path_buf();
         let configured = config::vaults([other.clone(), fx.link.clone()]);
         let picture = crate::icon::VaultIcon {
             source: PathBuf::from("/home/user/pictures/chip.png"),
@@ -1190,7 +1182,7 @@ mod tests {
         // chip and leaves the window where it is. Only the window's own vault
         // turning out to live elsewhere still moves it, to the same folder.
         let fx = Linked::new("settled");
-        let other = fx.dir.clone();
+        let other = fx.dir.to_path_buf();
         let configured = config::vaults([other.clone(), fx.link.clone()]);
         let session = store::Session {
             active_vault: Some(fx.real.clone()),
@@ -1290,7 +1282,7 @@ mod tests {
         // window keeps the vault it opened at, where the user may be at work; its
         // chip is re-keyed. A window at the link itself still moves to the folder.
         let fx = Linked::new("late");
-        let other = fx.dir.clone();
+        let other = fx.dir.to_path_buf();
         let configured = config::vaults([other.clone(), fx.link.clone()]);
         let session = store::Session {
             active_vault: Some(fx.real.clone()),
@@ -1424,7 +1416,7 @@ mod tests {
         // names the vault by the link. Once it answers the window lands at the real
         // folder, not at the first configured vault.
         let fx = Linked::new("remembered-link");
-        let other = fx.dir.clone();
+        let other = fx.dir.to_path_buf();
         let configured = config::vaults([other.clone(), fx.link.clone()]);
         let session = store::Session {
             active_vault: Some(fx.link.clone()),
@@ -1512,7 +1504,7 @@ mod tests {
     #[test]
     fn a_layout_is_kept_only_under_a_path_that_answered_as_itself() {
         let fx = Linked::new("keeps");
-        let other = fx.dir.clone();
+        let other = fx.dir.to_path_buf();
         let configured = config::vaults([fx.link.clone(), other.clone()]);
         let (mut launch, mut rail) = start(None, &store::Session::default(), &configured);
         assert!(!launch.keeps(&fx.link));

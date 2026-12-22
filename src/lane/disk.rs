@@ -161,15 +161,14 @@ fn sync_parent_dir(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_dir::TestDir;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     use crate::lane::disk::*;
 
     #[test]
     fn save_atomic_writes_then_replaces_without_leftovers() {
-        let dir = tmp_dir("save_replace");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("save_replace");
         let path = dir.join("note.md");
 
         save_atomic(&path, b"first").unwrap();
@@ -189,14 +188,11 @@ mod tests {
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
         );
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn save_atomic_preserves_an_existing_files_permissions() {
-        let dir = tmp_dir("save_perms");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("save_perms");
         let path = dir.join("note.md");
 
         // A private 0600 note must stay 0600 after a save, not revert to the
@@ -206,14 +202,11 @@ mod tests {
         save_atomic(&path, b"still secret").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "permissions survive an atomic save");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_save_succeeds_even_when_the_directory_cannot_be_flushed() {
-        let dir = tmp_dir("save_nosync");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("save_nosync");
         let path = dir.join("note.md");
         save_atomic(&path, b"first").unwrap();
 
@@ -227,13 +220,11 @@ mod tests {
 
         assert!(result.is_ok(), "the save itself must still succeed");
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn disk_snapshot_tracks_existence_and_change() {
-        let dir = tmp_dir("snapshot");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("snapshot");
         let path = dir.join("note.md");
 
         // A file that does not exist yet snapshots to None.
@@ -248,8 +239,6 @@ mod tests {
         save_atomic(&path, b"second, longer").unwrap();
         let b = DiskSnapshot::of(&path).expect("still exists");
         assert_ne!(a, b, "a rewrite must change the snapshot");
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -257,8 +246,7 @@ mod tests {
         // The subtle case: another editor replaces the file with byte-identical
         // content via rename. Size and (often) mtime match, but the inode does
         // not, so the snapshot still reports a change.
-        let dir = tmp_dir("snapshot_replace");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("snapshot_replace");
         let path = dir.join("note.md");
 
         save_atomic(&path, b"same").unwrap();
@@ -268,13 +256,5 @@ mod tests {
         save_atomic(&path, b"same").unwrap();
         let after = DiskSnapshot::of(&path).unwrap();
         assert_ne!(before, after, "an inode swap must register as a change");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A unique scratch directory under the system temp dir, distinct per test
-    /// name so parallel tests in one process do not collide.
-    fn tmp_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bnknotes-{}-{}", std::process::id(), name))
     }
 }

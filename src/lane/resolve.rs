@@ -142,22 +142,15 @@ impl Resolvers {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use crate::platform::test_dir::TestDir;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use crate::lane::resolve::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bnknotes-resolve-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn a_link_resolves_to_the_folder_it_names() {
-        let dir = temp("link");
+        let dir = TestDir::new("link");
         let real = dir.join("real");
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
@@ -169,14 +162,13 @@ mod tests {
         let facts = resolve(&dir.join("link").join("a.md"));
         assert_eq!(facts.real, std::fs::canonicalize(&note).unwrap());
         assert!(!facts.is_dir);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn a_path_not_written_yet_is_followed_through_the_folders_above_it() {
         // A new note in a vault reached through a link lands in the vault's real
         // folder, as it will once it is written.
-        let dir = temp("new");
+        let dir = TestDir::new("new");
         let real = dir.join("real");
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
@@ -189,7 +181,6 @@ mod tests {
                 .join("new.md")
         );
         assert!(!facts.is_dir);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -202,7 +193,7 @@ mod tests {
 
     #[test]
     fn each_path_answers_once_and_an_outstanding_one_is_not_asked_again() {
-        let dir = temp("answers");
+        let dir = TestDir::new("answers");
         let wake = Wake::new().unwrap();
         let mut resolvers = Resolvers::new(&wake).unwrap();
         let (a, b) = (dir.join("a"), dir.join("b"));
@@ -231,6 +222,5 @@ mod tests {
         assert_eq!(answers[1].subject, Subject::Arg);
         assert_eq!(answers[1].facts.real, b);
         assert_eq!(wake.queued.load(std::sync::atomic::Ordering::SeqCst), 2);
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

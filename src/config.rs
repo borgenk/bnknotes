@@ -493,6 +493,7 @@ impl Default for FontConfig {
 #[cfg(test)]
 mod tests {
     use crate::config::*;
+    use crate::platform::test_dir::TestDir;
 
     #[test]
     fn expand_tilde_joins_the_home_dir() {
@@ -741,14 +742,12 @@ mod tests {
 
     #[test]
     fn parsing_a_config_follows_no_link() {
-        let dir = std::env::temp_dir().join(format!("bnknotes-config-link-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+        let dir = TestDir::new("config-link");
         std::fs::create_dir_all(dir.join("real")).unwrap();
         let link = dir.join("link");
         std::os::unix::fs::symlink(dir.join("real"), &link).unwrap();
         let text = format!("vault {}\n", link.display());
         assert_eq!(parsed(&text), [link]);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn icon(source: &str) -> VaultIcon {

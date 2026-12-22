@@ -7,6 +7,7 @@ mod input;
 mod launch;
 mod pacing;
 mod present;
+mod primary;
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -15,11 +16,12 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use self::clipboard::{CLIPBOARD_MIMES, ClipboardState, IMAGE_MIMES, PasteTarget, is_text_mime};
+use self::clipboard::{PasteTarget, Selections, Which};
 use self::input::KeyRepeat;
 use self::launch::{Launch, launch_dir, rail_vaults};
 use self::pacing::Pacing;
 use self::present::GpuPresentation;
+use self::primary::Unsettled;
 use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
 use crate::config::{self, CaretConfig, IconKeys, Vault, VaultKind, vault_name};
@@ -52,8 +54,8 @@ use crate::platform::ffi::PollSet;
 use crate::platform::freetype::{FontConfig, Fonts};
 use crate::platform::geom::Rect;
 use crate::platform::protocol::{
-    self, wl_buffer, wl_callback, wl_compositor, wl_data_offer, wl_display, wl_output, wl_registry,
-    wl_seat, wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewporter,
+    self, wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_seat,
+    wl_surface, wp_fractional_scale_manager_v1, wp_fractional_scale_v1, wp_viewporter,
     xdg_activation_token_v1, xdg_activation_v1, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use crate::platform::scroll::{self, Scrollbar};
@@ -743,10 +745,6 @@ struct State {
     toplevel: u32,
     keyboard: u32,
     pointer: u32,
-    data_device_manager: Option<u32>,
-    /// The bound data device manager's version, which its data devices share.
-    data_device_version: u32,
-    data_device: u32,
     /// GPU/dmabuf presentation resources: feedback, backend, swap buffers,
     /// explicit sync, and per-frame presentation counters.
     presentation: GpuPresentation,
@@ -790,12 +788,14 @@ struct State {
 
     /// Key auto-repeat timers (delay, interval, held key, next deadline).
     key_repeat: KeyRepeat,
-    /// The latest input event serial, needed to set the clipboard selection.
+    /// The latest input event serial, needed to set a selection.
     last_serial: u32,
 
-    /// Clipboard: the source we own while holding the selection, the bytes and
-    /// MIME types it serves, and the incoming/selection offers a paste reads.
-    clipboard: ClipboardState,
+    /// The clipboard and the primary selection: the sources we own while holding
+    /// them, and the offers a paste reads.
+    selections: Selections,
+    /// What a key selected, until the primary selection takes it.
+    unsettled: Unsettled,
 
     // Id allocation: a bump counter plus a free list fed by `delete_id`.
     next_id: u32,
@@ -945,6 +945,7 @@ impl State {
         // thread reads, both before the first frame, and a bad file falls back to
         // the defaults. Every font size the styles use is opened here.
         let config_dir = config::config_dir();
+        #[allow(clippy::disallowed_methods, reason = "runs before the first frame")]
         let (config, session) = lane::state::startup(config_dir.as_deref());
         let mut lanes = Lanes::start(config_dir)?;
         let searches = SearchDesk::new(lanes.search_generation());
@@ -1115,9 +1116,6 @@ impl State {
             toplevel: 0,
             keyboard: 0,
             pointer: 0,
-            data_device_manager: None,
-            data_device_version: 0,
-            data_device: 0,
             presentation: GpuPresentation::new(),
             cursor_shape_manager: None,
             activation: None,
@@ -1133,7 +1131,8 @@ impl State {
             caret_from_pointer: false,
             key_repeat: KeyRepeat::new(),
             last_serial: 0,
-            clipboard: ClipboardState::new(),
+            selections: Selections::new(),
+            unsettled: Unsettled::default(),
             next_id: 2, // 1 is wl_display
             free_ids: Vec::new(),
             pending_sync: None,
@@ -1406,7 +1405,7 @@ impl State {
             self.scaling.viewport = viewport;
         }
 
-        self.bind_data_device();
+        self.bind_selections();
 
         self.create_buffers()?;
         // With buffers and a surface in place, negotiate explicit sync if the
@@ -2848,6 +2847,7 @@ impl State {
             }
             self.pump_paste(Instant::now())?;
             self.fire_repeats()?;
+            self.offer_settled();
             self.fire_autoscroll();
             self.fire_caret_blink();
             self.fire_caret_anim();
@@ -3684,33 +3684,8 @@ impl State {
             return self.on_pointer(msg.opcode, &mut r);
         }
 
-        if self.data_device != 0 && msg.object == self.data_device {
-            return self.on_data_device(msg.opcode, &mut r);
-        }
-
-        if self.clipboard.source != 0 && msg.object == self.clipboard.source {
-            return self.on_data_source(msg.opcode, &mut r);
-        }
-
-        if msg.object == self.clipboard.incoming_offer && msg.opcode == wl_data_offer::EV_OFFER {
-            let mime = r.string()?;
-            if is_text_mime(mime)
-                && (self.clipboard.incoming_text_mime.is_none() || mime == CLIPBOARD_MIMES[0])
-            {
-                self.clipboard.incoming_text_mime = Some(mime.to_string());
-            }
-            // An offer lists every flavor its source can produce, so a screenshot's
-            // image/png and a browser's image-plus-markup both land here; which one a
-            // paste takes is decided at the paste (see `State::paste`). The first
-            // image type we accept is kept unless the preferred one turns up later.
-            if let Some(image) = IMAGE_MIMES.iter().find(|m| **m == mime) {
-                let have_preferred =
-                    self.clipboard.incoming_image_mime.as_deref() == Some(IMAGE_MIMES[0]);
-                if !have_preferred {
-                    self.clipboard.incoming_image_mime = Some((*image).to_string());
-                }
-            }
-            return Ok(());
+        if let Some(part) = self.selections.part_of(msg.object) {
+            return self.on_selection(part, msg.opcode, &mut r);
         }
 
         if self.presentation.feedback_id != 0 && msg.object == self.presentation.feedback_id {
@@ -3766,8 +3741,13 @@ impl State {
                     version,
                     protocol::VERSION_DATA_DEVICE_MANAGER,
                 );
-                self.data_device_manager = Some(id);
-                self.data_device_version = version.min(protocol::VERSION_DATA_DEVICE_MANAGER);
+                self.selections[Which::Clipboard]
+                    .set_manager(id, version.min(protocol::VERSION_DATA_DEVICE_MANAGER));
+            }
+            protocol::IFACE_PRIMARY_SELECTION => {
+                let max = protocol::VERSION_PRIMARY_SELECTION;
+                let id = self.bind_capped(name, interface, version, max);
+                self.selections[Which::Primary].set_manager(id, version.min(max));
             }
             protocol::IFACE_ACTIVATION => {
                 let id = self.bind_capped(name, interface, version, protocol::VERSION_ACTIVATION);
@@ -3928,7 +3908,7 @@ impl State {
         }
         let unwritten = (self.files.saving(&self.editors), self.pictures.pasting());
         let open = self.confirm.as_ref().map(Confirm::subject);
-        let workers = self.clipboard.serving() + self.ai_jobs.count();
+        let workers = self.selections.serving() + self.ai_jobs.count();
         match self
             .quit
             .step(now, unwritten, self.sessions.is_idle(), workers, open)
@@ -4217,12 +4197,12 @@ impl State {
     /// version we support. Allocates the object id, sends the registry bind, and
     /// returns the id for the caller to store. The shared body of every
     /// [`on_global`](Self::on_global) arm.
-    /// Bind seat global name, and the data device that drives the clipboard from it.
+    /// Bind seat global name, and the devices that drive the selections from it.
     fn bind_seat(&mut self, name: u32, version: u32) {
         let id = self.bind_capped(name, protocol::IFACE_SEAT, version, protocol::VERSION_SEAT);
         self.seat = Some(id);
         self.seat_version = version.min(protocol::VERSION_SEAT);
-        self.bind_data_device();
+        self.bind_selections();
     }
 
     fn bind_capped(&mut self, name: u32, interface: &str, version: u32, max: u32) -> u32 {

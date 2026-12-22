@@ -2990,6 +2990,13 @@ impl EditorPane {
         moved
     }
 
+    /// Put the caret at a window position within this pane's column, selecting
+    /// nothing.
+    pub(crate) fn caret_at(&mut self, fonts: &Fonts, rect: Rect, px: f32, py: f32) {
+        let offset = self.pointer_offset(fonts, rect, px, py);
+        self.text.set_cursor(offset, false);
+    }
+
     /// A double-click press: select the word under the pointer and drag on by whole
     /// words, so a sweep keeps snapping to word bounds. Around a collapsed picture
     /// it selects the picture as a single click does, since a word of its hidden

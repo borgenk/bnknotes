@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::ops::{Index, IndexMut, Range};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -18,11 +20,13 @@ use crate::platform::freetype::Fonts;
 use crate::platform::geom::Rect;
 use crate::platform::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard,
-    xdg_toplevel,
+    xdg_toplevel, zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+    zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
 };
 use crate::platform::wire::{Arg, Message, Reader};
 use crate::quit::Quit;
 use crate::render::image;
+use crate::rope::Rope;
 use crate::text::TextBuffer;
 use crate::tree::EntryEdit;
 
@@ -81,7 +85,7 @@ pub(super) struct Spot {
 }
 
 impl Spot {
-    fn of(text: &TextBuffer) -> Self {
+    pub(super) fn of(text: &TextBuffer) -> Self {
         Self {
             version: text.version(),
             anchor: text.selection_anchor(),
@@ -104,32 +108,131 @@ impl Spot {
 /// on a target's pipe, so a target that never reads holds one until it closes.
 const MAX_SERVES: usize = 8;
 
-/// Clipboard state. When we own the selection, `source` is our live
-/// `wl_data_source`; `data` is the bytes it serves and `mimes` the types it
-/// advertises (text for a text selection, `image/png`/`image/jpeg` for a copied
-/// image). Incoming offers are tracked so a paste can request the right MIME type.
-pub(super) struct ClipboardState {
-    pub(super) source: u32,
-    /// Our selection's bytes, shared with the threads serving it, so a transfer
-    /// keeps the selection it started with.
-    pub(super) data: Arc<[u8]>,
-    /// The transfers of our selection now in flight.
-    serving: Arc<AtomicUsize>,
-    pub(super) mimes: Vec<&'static str>,
-    pub(super) incoming_offer: u32,
-    pub(super) incoming_text_mime: Option<String>,
-    /// The image type this offer carries, if it carries one we decode.
-    pub(super) incoming_image_mime: Option<String>,
-    pub(super) selection_offer: u32,
-    pub(super) selection_text_mime: Option<String>,
-    pub(super) selection_image_mime: Option<String>,
+/// One of the two selections programs share. A copy sets the clipboard and a paste
+/// reads it; selecting text sets the primary selection and a middle click reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Which {
+    Clipboard,
+    Primary,
 }
 
-impl ClipboardState {
-    pub(super) fn new() -> Self {
+/// The requests and events that differ between the two selections' protocols. The
+/// exchange made with them is the same.
+struct Ops {
+    get_device: u16,
+    create_source: u16,
+    set_selection: u16,
+    release_device: u16,
+    /// The manager version that added release_device.
+    release_since: u32,
+    ev_data_offer: u16,
+    ev_selection: u16,
+    source_offer: u16,
+    source_destroy: u16,
+    ev_send: u16,
+    ev_cancelled: u16,
+    receive: u16,
+    offer_destroy: u16,
+    ev_offer: u16,
+}
+
+const CLIPBOARD_OPS: Ops = Ops {
+    get_device: wl_data_device_manager::GET_DATA_DEVICE,
+    create_source: wl_data_device_manager::CREATE_DATA_SOURCE,
+    set_selection: wl_data_device::SET_SELECTION,
+    release_device: wl_data_device::RELEASE,
+    release_since: wl_data_device::VERSION_RELEASE,
+    ev_data_offer: wl_data_device::EV_DATA_OFFER,
+    ev_selection: wl_data_device::EV_SELECTION,
+    source_offer: wl_data_source::OFFER,
+    source_destroy: wl_data_source::DESTROY,
+    ev_send: wl_data_source::EV_SEND,
+    ev_cancelled: wl_data_source::EV_CANCELLED,
+    receive: wl_data_offer::RECEIVE,
+    offer_destroy: wl_data_offer::DESTROY,
+    ev_offer: wl_data_offer::EV_OFFER,
+};
+
+const PRIMARY_OPS: Ops = Ops {
+    get_device: zwp_primary_selection_device_manager_v1::GET_DEVICE,
+    create_source: zwp_primary_selection_device_manager_v1::CREATE_SOURCE,
+    set_selection: zwp_primary_selection_device_v1::SET_SELECTION,
+    release_device: zwp_primary_selection_device_v1::DESTROY,
+    release_since: 1,
+    ev_data_offer: zwp_primary_selection_device_v1::EV_DATA_OFFER,
+    ev_selection: zwp_primary_selection_device_v1::EV_SELECTION,
+    source_offer: zwp_primary_selection_source_v1::OFFER,
+    source_destroy: zwp_primary_selection_source_v1::DESTROY,
+    ev_send: zwp_primary_selection_source_v1::EV_SEND,
+    ev_cancelled: zwp_primary_selection_source_v1::EV_CANCELLED,
+    receive: zwp_primary_selection_offer_v1::RECEIVE,
+    offer_destroy: zwp_primary_selection_offer_v1::DESTROY,
+    ev_offer: zwp_primary_selection_offer_v1::EV_OFFER,
+};
+
+/// What a selection we own serves.
+#[derive(Clone)]
+pub(super) enum Payload {
+    Bytes(Arc<[u8]>),
+    /// A range of a note's text as it was when it was selected. The rope shares its
+    /// storage with the note, so nothing is copied until somebody pastes.
+    Text(Rope, Range<usize>),
+}
+
+impl Payload {
+    fn bytes(&self) -> Cow<'_, [u8]> {
+        match self {
+            Self::Bytes(bytes) => Cow::Borrowed(bytes),
+            Self::Text(rope, range) => Cow::Owned(rope.byte_slice(range.clone()).into_bytes()),
+        }
+    }
+}
+
+/// Which object of a selection an event is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Device,
+    Source,
+    Offer,
+}
+
+/// One selection: the objects it runs over, what we serve while we own it, and the
+/// offers a paste reads. Its manager is None when the compositor has none, and then
+/// copying to it and pasting from it do nothing.
+pub(super) struct SelectionState {
+    ops: &'static Ops,
+    manager: Option<u32>,
+    /// The bound manager's version, which its devices share.
+    version: u32,
+    device: u32,
+    /// Our live source, 0 while another program owns the selection.
+    source: u32,
+    /// Our selection, shared with the threads serving it, so a transfer keeps the
+    /// one it started with.
+    data: Payload,
+    /// The transfers of our selection now in flight.
+    serving: Arc<AtomicUsize>,
+    /// The types we advertise: text for text, the image's own for a copied image.
+    mimes: Vec<&'static str>,
+    /// An offer whose types are arriving, 0 once it becomes the selection.
+    incoming_offer: u32,
+    incoming_text_mime: Option<String>,
+    /// The image type this offer carries, if it carries one we decode.
+    incoming_image_mime: Option<String>,
+    selection_offer: u32,
+    selection_text_mime: Option<String>,
+    selection_image_mime: Option<String>,
+}
+
+impl SelectionState {
+    fn new(ops: &'static Ops) -> Self {
         Self {
+            ops,
+            manager: None,
+            version: 0,
+            device: 0,
             source: 0,
-            data: Arc::default(),
+            data: Payload::Bytes(Arc::default()),
             serving: Arc::default(),
             mimes: Vec::new(),
             incoming_offer: 0,
@@ -141,30 +244,136 @@ impl ClipboardState {
         }
     }
 
-    /// The transfers of our selection still in flight.
-    pub(super) fn serving(&self) -> usize {
-        self.serving.load(Ordering::Acquire)
+    /// Use the manager bound as id at version.
+    pub(super) fn set_manager(&mut self, id: u32, version: u32) {
+        self.manager = Some(id);
+        self.version = version;
     }
 
     /// Our own selection's bytes, when it is an image or text as image asks.
-    fn own_copy(&self, image: bool) -> Option<&[u8]> {
+    fn own_copy(&self, image: bool) -> Option<Cow<'_, [u8]>> {
         let has = |m: &&str| match image {
             true => IMAGE_MIMES.contains(m),
             false => is_text_mime(m),
         };
-        (self.source != 0 && self.mimes.iter().any(has)).then_some(&self.data[..])
+        (self.source != 0 && self.mimes.iter().any(has)).then(|| self.data.bytes())
+    }
+
+    /// Whether a paste of this selection has text to insert.
+    pub(super) fn has_text(&self) -> bool {
+        match self.source {
+            0 => self.selection_offer != 0 && self.selection_text_mime.is_some(),
+            _ => self.mimes.iter().any(|m| is_text_mime(m)),
+        }
+    }
+
+    fn part_of(&self, object: u32) -> Option<Part> {
+        match object {
+            0 => None,
+            _ if object == self.device => Some(Part::Device),
+            _ if object == self.source => Some(Part::Source),
+            _ if object == self.incoming_offer => Some(Part::Offer),
+            _ => None,
+        }
+    }
+
+    /// The compositor introduces an offer, whose types follow. Returns the offer to
+    /// destroy: one that never became the selection, as a drag over the window makes.
+    fn introduce(&mut self, offer: u32) -> Option<u32> {
+        self.incoming_text_mime = None;
+        self.incoming_image_mime = None;
+        let unclaimed = std::mem::replace(&mut self.incoming_offer, offer);
+        (unclaimed != 0).then_some(unclaimed)
+    }
+
+    /// Note one type of the incoming offer. An offer lists every flavor its source can
+    /// produce, and which one a paste takes is decided at the paste.
+    fn offer_mime(&mut self, mime: &str) {
+        if is_text_mime(mime) && (self.incoming_text_mime.is_none() || mime == CLIPBOARD_MIMES[0]) {
+            self.incoming_text_mime = Some(mime.to_string());
+        }
+        // The first image type we accept is kept unless the preferred one turns up
+        // later.
+        if let Some(image) = IMAGE_MIMES.iter().find(|m| **m == mime)
+            && self.incoming_image_mime.as_deref() != Some(IMAGE_MIMES[0])
+        {
+            self.incoming_image_mime = Some((*image).to_string());
+        }
+    }
+
+    /// The selection is now offer, or nothing for 0. Returns the offers to destroy: an
+    /// incoming one that is not it, and the last selection's. Neither is remembered,
+    /// since the compositor can give a destroyed offer's id to the other selection.
+    fn select(&mut self, offer: u32) -> [Option<u32>; 2] {
+        let incoming = std::mem::take(&mut self.incoming_offer);
+        let ours = offer != 0 && offer == incoming;
+        self.selection_text_mime = self.incoming_text_mime.take().filter(|_| ours);
+        self.selection_image_mime = self.incoming_image_mime.take().filter(|_| ours);
+        let last = std::mem::replace(&mut self.selection_offer, offer);
+        [incoming, last].map(|id| (id != 0 && id != offer).then_some(id))
+    }
+}
+
+/// The two selections, by Which.
+pub(super) struct Selections {
+    clipboard: SelectionState,
+    primary: SelectionState,
+}
+
+impl Selections {
+    pub(super) fn new() -> Self {
+        Self {
+            clipboard: SelectionState::new(&CLIPBOARD_OPS),
+            primary: SelectionState::new(&PRIMARY_OPS),
+        }
+    }
+
+    /// The transfers of our selections still in flight.
+    pub(super) fn serving(&self) -> usize {
+        [&self.clipboard, &self.primary]
+            .iter()
+            .map(|s| s.serving.load(Ordering::Acquire))
+            .sum()
+    }
+
+    /// The selection object belongs to, and which part of it that is.
+    pub(super) fn part_of(&self, object: u32) -> Option<(Which, Part)> {
+        [Which::Clipboard, Which::Primary]
+            .into_iter()
+            .find_map(|which| Some((which, self[which].part_of(object)?)))
+    }
+}
+
+impl Index<Which> for Selections {
+    type Output = SelectionState;
+
+    fn index(&self, which: Which) -> &SelectionState {
+        match which {
+            Which::Clipboard => &self.clipboard,
+            Which::Primary => &self.primary,
+        }
+    }
+}
+
+impl IndexMut<Which> for Selections {
+    fn index_mut(&mut self, which: Which) -> &mut SelectionState {
+        match which {
+            Which::Clipboard => &mut self.clipboard,
+            Which::Primary => &mut self.primary,
+        }
     }
 }
 
 impl State {
-    /// Ask the selection's offer for mime, returning the pipe its source sends
-    /// through. The request has to have reached the compositor before anything can
-    /// arrive, so it is flushed, waiting on the socket for room if it has to.
-    fn receive_offer(&mut self, mime: &str) -> Result<paste::Receive> {
+    /// Ask which's offer for mime, returning the pipe its source sends through. The
+    /// request has to have reached the compositor before anything can arrive, so it
+    /// is flushed, waiting on the socket for room if it has to.
+    fn receive_offer(&mut self, which: Which, mime: &str) -> Result<paste::Receive> {
+        let sel = &self.selections[which];
         let (read_end, write_end) = ffi::pipe()?;
         self.conn.request_with_fd(
-            self.clipboard.selection_offer,
-            wl_data_offer::RECEIVE,
+            sel.selection_offer,
+            sel.ops.receive,
             &[Arg::Str(mime)],
             write_end.as_raw_fd(),
         )?;
@@ -177,91 +386,81 @@ impl State {
         paste::Receive::new(read_end, Limits::CLIPBOARD, Instant::now())
     }
 
-    /// Create the data device that drives the clipboard, once both the seat and
-    /// the data device manager are bound. Without a manager editing still works,
-    /// just with no copy and paste.
-    pub(super) fn bind_data_device(&mut self) {
-        let (Some(manager), Some(seat), 0) =
-            (self.data_device_manager, self.seat, self.data_device)
-        else {
+    /// Create the device that drives each selection, once both the seat and its
+    /// manager are bound. Without the managers editing still works, just with no copy
+    /// and paste.
+    pub(super) fn bind_selections(&mut self) {
+        let Some(seat) = self.seat else {
             return;
         };
-        let device = self.alloc_id();
-        self.conn.request(
-            manager,
-            wl_data_device_manager::GET_DATA_DEVICE,
-            &[Arg::NewId(device), Arg::Object(seat)],
-        );
-        self.data_device = device;
-    }
-
-    /// Let go of the data device with its seat, and of the selection it offered.
-    /// Our own selection stays, for pasting within the editor.
-    pub(super) fn release_data_device(&mut self) {
-        if self.clipboard.selection_offer != 0 {
-            self.conn
-                .request(self.clipboard.selection_offer, wl_data_offer::DESTROY, &[]);
-        }
-        self.clipboard.selection_offer = 0;
-        self.clipboard.selection_text_mime = None;
-        self.clipboard.selection_image_mime = None;
-        self.clipboard.incoming_offer = 0;
-        self.clipboard.incoming_text_mime = None;
-        self.clipboard.incoming_image_mime = None;
-        let device = std::mem::take(&mut self.data_device);
-        if device != 0 && self.data_device_version >= wl_data_device::VERSION_RELEASE {
-            self.conn.request(device, wl_data_device::RELEASE, &[]);
+        for which in [Which::Clipboard, Which::Primary] {
+            let sel = &self.selections[which];
+            let (Some(manager), 0) = (sel.manager, sel.device) else {
+                continue;
+            };
+            let get_device = sel.ops.get_device;
+            let device = self.alloc_id();
+            self.conn.request(
+                manager,
+                get_device,
+                &[Arg::NewId(device), Arg::Object(seat)],
+            );
+            self.selections[which].device = device;
         }
     }
 
-    pub(super) fn on_data_device(&mut self, opcode: u16, r: &mut Reader) -> Result<()> {
-        match opcode {
-            wl_data_device::EV_DATA_OFFER => {
-                // The compositor introduces a new offer; its MIME types follow.
-                self.clipboard.incoming_offer = r.u32()?;
-                self.clipboard.incoming_text_mime = None;
-                self.clipboard.incoming_image_mime = None;
+    /// Let go of the selections' devices with their seat, and of what other programs
+    /// offered through them. Our own selections stay, for pasting within the editor.
+    pub(super) fn release_selections(&mut self) {
+        for which in [Which::Clipboard, Which::Primary] {
+            let sel = &mut self.selections[which];
+            for offer in sel.select(0).into_iter().flatten() {
+                self.conn.request(offer, sel.ops.offer_destroy, &[]);
             }
-            wl_data_device::EV_SELECTION => {
-                let offer = r.u32()?;
-                if self.clipboard.selection_offer != 0 && self.clipboard.selection_offer != offer {
-                    self.conn
-                        .request(self.clipboard.selection_offer, wl_data_offer::DESTROY, &[]);
+            let device = std::mem::take(&mut sel.device);
+            if device != 0 && sel.version >= sel.ops.release_since {
+                self.conn.request(device, sel.ops.release_device, &[]);
+            }
+        }
+    }
+
+    /// Handle an event for part of selection which.
+    pub(super) fn on_selection(
+        &mut self,
+        (which, part): (Which, Part),
+        opcode: u16,
+        r: &mut Reader,
+    ) -> Result<()> {
+        let sel = &mut self.selections[which];
+        let ops = sel.ops;
+        match part {
+            Part::Device => {
+                let unused = if opcode == ops.ev_data_offer {
+                    [sel.introduce(r.u32()?), None]
+                } else if opcode == ops.ev_selection {
+                    sel.select(r.u32()?)
+                } else {
+                    [None, None]
+                };
+                for offer in unused.into_iter().flatten() {
+                    self.conn.request(offer, ops.offer_destroy, &[]);
                 }
-                self.clipboard.selection_offer = offer;
-                let current = offer != 0 && offer == self.clipboard.incoming_offer;
-                self.clipboard.selection_text_mime = current
-                    .then(|| self.clipboard.incoming_text_mime.clone())
-                    .flatten();
-                self.clipboard.selection_image_mime = current
-                    .then(|| self.clipboard.incoming_image_mime.clone())
-                    .flatten();
             }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    pub(super) fn on_data_source(&mut self, opcode: u16, r: &mut Reader) -> Result<()> {
-        match opcode {
-            wl_data_source::EV_SEND => {
-                // A target is pasting our data: write it to the supplied fd. Every
-                // MIME we advertise maps to the same bytes (text encodings, or the
-                // one image type), so the requested MIME does not change what we send.
+            Part::Offer if opcode == ops.ev_offer => sel.offer_mime(r.string()?),
+            // A target is pasting our data: write it to the supplied fd. Every MIME we
+            // advertise maps to the same bytes (text encodings, or the one image
+            // type), so the requested MIME does not change what we send.
+            Part::Source if opcode == ops.ev_send => {
                 let _mime = r.string()?;
                 let fd = self
                     .conn
                     .take_fd()
-                    .ok_or_else(|| Error::msg("data_source.send arrived without its fd"))?;
-                self.serve_selection(fd);
+                    .ok_or_else(|| Error::msg("a selection's send arrived without its fd"))?;
+                self.serve_selection(which, fd);
             }
-            wl_data_source::EV_CANCELLED => {
-                // Another selection replaced ours; tear the source down.
-                self.destroy_source();
-                self.clipboard.data = Arc::default();
-                self.clipboard.mimes.clear();
-            }
-            _ => {}
+            // Another selection replaced ours; tear the source down.
+            Part::Source if opcode == ops.ev_cancelled => self.destroy_source(which),
+            Part::Offer | Part::Source => {}
         }
         Ok(())
     }
@@ -375,33 +574,37 @@ impl State {
         Some(line[link.path.0..link.path.1].to_string())
     }
 
-    /// Become the clipboard owner serving `data` under `mimes`, replacing any
-    /// source we held. A picture copy still waiting is dropped, so the later copy
-    /// stays on the clipboard.
+    /// Become the clipboard owner serving `data` under `mimes`. A picture copy still
+    /// waiting is dropped, so the later copy stays on the clipboard.
     pub(super) fn set_clipboard(&mut self, data: Vec<u8>, mimes: Vec<&'static str>) {
         self.pictures.cancel_copy();
-        let (Some(manager), true) = (self.data_device_manager, self.data_device != 0) else {
+        self.own_selection(Which::Clipboard, Payload::Bytes(data.into()), mimes);
+    }
+
+    /// Become which's owner serving data under mimes, replacing any source we held.
+    pub(super) fn own_selection(&mut self, which: Which, data: Payload, mimes: Vec<&'static str>) {
+        let sel = &self.selections[which];
+        let (Some(manager), true) = (sel.manager, sel.device != 0) else {
             return;
         };
-        self.destroy_source();
+        let ops = sel.ops;
+        self.destroy_source(which);
         let source = self.alloc_id();
-        self.conn.request(
-            manager,
-            wl_data_device_manager::CREATE_DATA_SOURCE,
-            &[Arg::NewId(source)],
-        );
+        self.conn
+            .request(manager, ops.create_source, &[Arg::NewId(source)]);
         for mime in &mimes {
             self.conn
-                .request(source, wl_data_source::OFFER, &[Arg::Str(mime)]);
+                .request(source, ops.source_offer, &[Arg::Str(mime)]);
         }
+        let sel = &mut self.selections[which];
         self.conn.request(
-            self.data_device,
-            wl_data_device::SET_SELECTION,
+            sel.device,
+            ops.set_selection,
             &[Arg::Object(source), Arg::Uint(self.last_serial)],
         );
-        self.clipboard.source = source;
-        self.clipboard.data = data.into();
-        self.clipboard.mimes = mimes;
+        sel.source = source;
+        sel.data = data;
+        sel.mimes = mimes;
     }
 
     /// Paste the clipboard at the caret: its text, fitted to the line or exactly as
@@ -432,47 +635,54 @@ impl State {
 
     /// Whether the clipboard holds an image this can decode.
     pub(super) fn clipboard_offers_image(&self) -> bool {
-        if self.clipboard.source != 0 {
-            return self.clipboard.mimes.iter().any(|m| IMAGE_MIMES.contains(m));
+        let clipboard = &self.selections[Which::Clipboard];
+        if clipboard.source != 0 {
+            return clipboard.mimes.iter().any(|m| IMAGE_MIMES.contains(m));
         }
-        self.clipboard.selection_image_mime.is_some() && self.clipboard.selection_offer != 0
+        clipboard.selection_image_mime.is_some() && clipboard.selection_offer != 0
     }
 
     /// Whether the clipboard holds plain text, as opposed to the rich text a source
     /// offers alongside an image to describe it.
     fn clipboard_offers_plain_text(&self) -> bool {
-        if self.clipboard.source != 0 {
-            return self.clipboard.mimes.iter().any(|m| is_plain_text_mime(m));
+        let clipboard = &self.selections[Which::Clipboard];
+        if clipboard.source != 0 {
+            return clipboard.mimes.iter().any(|m| is_plain_text_mime(m));
         }
-        self.clipboard
+        clipboard
             .selection_text_mime
             .as_deref()
             .is_some_and(is_plain_text_mime)
     }
 
-    /// Paste the clipboard into target. The editor's own selection is answered from
-    /// its own copy; another program's is received from the poll loop and lands
-    /// when the last byte arrives. One paste is received at a time.
+    /// Paste the clipboard into target.
     pub(super) fn begin_paste(&mut self, target: PasteTarget) {
-        if self.pastes.is_receiving() {
-            eprintln!("bnknotes: a paste is still arriving, so this one is not made");
+        self.begin_paste_from(Which::Clipboard, target);
+    }
+
+    /// Paste which into target. The editor's own selection is answered from its own
+    /// copy; another program's is received from the poll loop and lands when the last
+    /// byte arrives. One paste is received at a time.
+    pub(super) fn begin_paste_from(&mut self, which: Which, target: PasteTarget) {
+        if self.paste_arriving() {
             return;
         }
         let image = target.wants_image();
-        if self.clipboard.source != 0 {
-            if let Some(bytes) = self.clipboard.own_copy(image).map(<[u8]>::to_vec) {
+        let sel = &self.selections[which];
+        if sel.source != 0 {
+            if let Some(bytes) = sel.own_copy(image).map(Cow::into_owned) {
                 self.land_paste(target, Ok(bytes));
             }
             return;
         }
         let mime = match image {
-            true => &self.clipboard.selection_image_mime,
-            false => &self.clipboard.selection_text_mime,
+            true => &sel.selection_image_mime,
+            false => &sel.selection_text_mime,
         };
-        let (Some(mime), true) = (mime.clone(), self.clipboard.selection_offer != 0) else {
+        let (Some(mime), true) = (mime.clone(), sel.selection_offer != 0) else {
             return;
         };
-        match self.receive_offer(&mime) {
+        match self.receive_offer(which, &mime) {
             Ok(receive) => {
                 if self.pastes.begin(receive, target).is_err() {
                     eprintln!("bnknotes: a paste is still arriving, so this one is not made");
@@ -480,6 +690,15 @@ impl State {
             }
             Err(e) => eprintln!("bnknotes: paste failed: {e}"),
         }
+    }
+
+    /// Whether a paste is still being received, which keeps another from being made.
+    pub(super) fn paste_arriving(&self) -> bool {
+        let arriving = self.pastes.is_receiving();
+        if arriving {
+            eprintln!("bnknotes: a paste is still arriving, so this one is not made");
+        }
+        arriving
     }
 
     /// Read what the paste's sender has sent. A paste that is whole lands, one given
@@ -739,22 +958,26 @@ impl State {
         }
     }
 
-    /// Destroy our data source, if there is one. A send already on its way for it
-    /// still carries an fd, so the source stays known as retired until the
-    /// compositor confirms the deletion.
-    fn destroy_source(&mut self) {
-        let source = std::mem::take(&mut self.clipboard.source);
+    /// Destroy our source for which, if there is one, and let go of what it served. A
+    /// send already on its way for it still carries an fd, so the source stays known
+    /// as retired until the compositor confirms the deletion.
+    fn destroy_source(&mut self, which: Which) {
+        let sel = &mut self.selections[which];
+        sel.data = Payload::Bytes(Arc::default());
+        sel.mimes.clear();
+        let source = std::mem::take(&mut sel.source);
         if source != 0 {
-            self.conn.request(source, wl_data_source::DESTROY, &[]);
-            self.retired.retire(source, wl_data_source::EV_SEND);
+            self.conn.request(source, sel.ops.source_destroy, &[]);
+            self.retired.retire(source, sel.ops.ev_send);
         }
     }
 
-    fn serve_selection(&mut self, fd: OwnedFd) {
+    fn serve_selection(&mut self, which: Which, fd: OwnedFd) {
+        let sel = &self.selections[which];
         serve(
-            Arc::clone(&self.clipboard.data),
+            sel.data.clone(),
             fd,
-            &self.clipboard.serving,
+            &sel.serving,
             self.lanes.wake().signal_fd().ok(),
         );
     }
@@ -871,7 +1094,7 @@ fn embed_picture(
 /// slowly, or not at all, cannot stall the event loop. Past MAX_SERVES transfers in
 /// flight a request is refused by closing its pipe, which the target reads as an
 /// empty selection. The thread signals wake as it ends, for the quit's wait.
-fn serve(data: Arc<[u8]>, fd: OwnedFd, serving: &Arc<AtomicUsize>, wake: Option<OwnedFd>) {
+fn serve(data: Payload, fd: OwnedFd, serving: &Arc<AtomicUsize>, wake: Option<OwnedFd>) {
     let Some(slot) = ServeSlot::take(serving, wake) else {
         eprintln!("bnknotes: clipboard serve refused: {MAX_SERVES} already in flight");
         return;
@@ -882,7 +1105,7 @@ fn serve(data: Arc<[u8]>, fd: OwnedFd, serving: &Arc<AtomicUsize>, wake: Option<
             // A target that closes its read end early makes the write fail
             // (EPIPE), which is reported and otherwise harmless. The pipe closes
             // when fd drops, which is the target's end of data.
-            if let Err(e) = ffi::write_all(fd.as_raw_fd(), &data) {
+            if let Err(e) = ffi::write_all(fd.as_raw_fd(), &data.bytes()) {
                 eprintln!("bnknotes: clipboard serve failed: {e}");
             }
             drop(slot);
@@ -1218,17 +1441,76 @@ mod tests {
 
     #[test]
     fn the_editors_own_selection_is_pasted_from_its_own_copy() {
-        let mut clipboard = ClipboardState::new();
-        clipboard.data = Arc::from(&b"copied"[..]);
+        let mut clipboard = SelectionState::new(&CLIPBOARD_OPS);
+        clipboard.data = Payload::Bytes(Arc::from(&b"copied"[..]));
         clipboard.mimes = CLIPBOARD_MIMES.to_vec();
         // Another program's selection is received, not answered from here.
         assert_eq!(clipboard.own_copy(false), None);
         clipboard.source = 9;
-        assert_eq!(clipboard.own_copy(false), Some(&b"copied"[..]));
+        assert_eq!(clipboard.own_copy(false).as_deref(), Some(&b"copied"[..]));
         assert_eq!(clipboard.own_copy(true), None, "text is no picture");
         clipboard.mimes = IMAGE_MIMES.to_vec();
-        assert_eq!(clipboard.own_copy(true), Some(&b"copied"[..]));
+        assert_eq!(clipboard.own_copy(true).as_deref(), Some(&b"copied"[..]));
         assert_eq!(clipboard.own_copy(false), None, "a picture is no text");
+    }
+
+    #[test]
+    fn selected_text_is_served_as_it_was_when_selected() {
+        let mut text = TextBuffer::from_text("one two three".to_string());
+        let mut primary = SelectionState::new(&PRIMARY_OPS);
+        assert!(!primary.has_text());
+        primary.source = 9;
+        primary.mimes = CLIPBOARD_MIMES.to_vec();
+        primary.data = Payload::Text(text.rope().clone(), 4..7);
+        text.select_range(0, 13);
+        text.insert_str("gone");
+        assert!(primary.has_text());
+        assert_eq!(primary.own_copy(false).as_deref(), Some(&b"two"[..]));
+        // A target reads the same text through its pipe.
+        let (read_end, write_end) = ffi::pipe().expect("pipe");
+        serve(primary.data.clone(), write_end, &primary.serving, None);
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut std::fs::File::from(read_end), &mut got).expect("text");
+        assert_eq!(got, "two");
+    }
+
+    #[test]
+    fn a_cleared_offers_id_can_name_the_other_selections_next_offer() {
+        let mut selections = Selections::new();
+        let clipboard = &mut selections[Which::Clipboard];
+        assert_eq!(clipboard.introduce(9), None);
+        clipboard.offer_mime("text/plain");
+        assert_eq!(clipboard.select(9), [None, None]);
+        assert!(clipboard.has_text());
+        assert_eq!(
+            clipboard.select(0),
+            [None, Some(9)],
+            "destroyed as it is cleared"
+        );
+        assert!(!clipboard.has_text());
+        // The compositor hands the freed id to the primary selection's offer.
+        assert_eq!(selections[Which::Primary].introduce(9), None);
+        assert_eq!(selections.part_of(9), Some((Which::Primary, Part::Offer)));
+        assert_eq!(selections.part_of(0), None, "no object is not a part");
+    }
+
+    #[test]
+    fn an_offer_that_never_became_the_selection_is_destroyed() {
+        let mut clipboard = SelectionState::new(&CLIPBOARD_OPS);
+        clipboard.introduce(5);
+        clipboard.offer_mime("text/plain");
+        clipboard.select(5);
+        // A drag over the window makes an offer; the next copy makes another.
+        assert_eq!(clipboard.introduce(6), None, "5 is still the selection");
+        clipboard.offer_mime("image/png");
+        assert_eq!(clipboard.introduce(7), Some(6));
+        clipboard.offer_mime("text/plain");
+        assert_eq!(clipboard.select(7), [None, Some(5)]);
+        assert_eq!(clipboard.selection_image_mime, None, "6 carried the image");
+        assert!(clipboard.has_text());
+        // The selection is cleared with a drag's offer still unclaimed.
+        clipboard.introduce(8);
+        assert_eq!(clipboard.select(0), [Some(8), Some(7)]);
     }
 
     /// A copied image runs to megabytes, past a pipe's 64 KiB buffer, and the
@@ -1242,7 +1524,7 @@ mod tests {
         let wake = crate::lane::Wake::new().expect("wake");
         let started = std::time::Instant::now();
         serve(
-            Arc::clone(&data),
+            Payload::Bytes(Arc::clone(&data)),
             write_end,
             &serving,
             Some(wake.signal_fd().expect("a wake")),

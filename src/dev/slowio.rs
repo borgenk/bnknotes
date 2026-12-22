@@ -39,11 +39,13 @@ enum Step {
     Move(u32, u32),
     Click(u32, u32),
     RightClick(u32, u32),
+    MiddleClick(u32, u32),
     /// The left button goes down at a point and stays down, for a drag.
     Press(u32, u32),
     /// The left button comes up at a point.
     Release(u32, u32),
     Tap(u32),
+    Shift(u32),
     Ctrl(u32),
     CtrlShift(u32),
     Type(Vec<(u32, bool)>),
@@ -72,9 +74,11 @@ fn parse_steps(args: &[String]) -> std::result::Result<Vec<Step>, String> {
             "move" => Step::Move(number(arg("x")?)?, number(arg("y")?)?),
             "click" => Step::Click(number(arg("x")?)?, number(arg("y")?)?),
             "rclick" => Step::RightClick(number(arg("x")?)?, number(arg("y")?)?),
+            "mclick" => Step::MiddleClick(number(arg("x")?)?, number(arg("y")?)?),
             "press" => Step::Press(number(arg("x")?)?, number(arg("y")?)?),
             "release" => Step::Release(number(arg("x")?)?, number(arg("y")?)?),
             "tap" => Step::Tap(named_key(&arg("a key")?)?),
+            "shift" => Step::Shift(named_key(&arg("a key")?)?),
             "ctrl" => Step::Ctrl(named_key(&arg("a key")?)?),
             "ctrlshift" => Step::CtrlShift(named_key(&arg("a key")?)?),
             "type" => {
@@ -163,9 +167,11 @@ pub(crate) fn run_drive(args: &[String]) -> Result<()> {
             Step::Move(x, y) => connected(&mut devices)?.move_to(x, y)?,
             Step::Click(x, y) => connected(&mut devices)?.click(BTN_LEFT, x, y)?,
             Step::RightClick(x, y) => connected(&mut devices)?.click(BTN_RIGHT, x, y)?,
+            Step::MiddleClick(x, y) => connected(&mut devices)?.click(BTN_MIDDLE, x, y)?,
             Step::Press(x, y) => connected(&mut devices)?.button(BTN_LEFT, PRESSED, x, y)?,
             Step::Release(x, y) => connected(&mut devices)?.button(BTN_LEFT, RELEASED, x, y)?,
             Step::Tap(code) => connected(&mut devices)?.chord(&[], code)?,
+            Step::Shift(code) => connected(&mut devices)?.chord(&[(KEY_SHIFT, MOD_SHIFT)], code)?,
             Step::Ctrl(code) => connected(&mut devices)?.chord(&[(KEY_CTRL, MOD_CTRL)], code)?,
             Step::CtrlShift(code) => connected(&mut devices)?
                 .chord(&[(KEY_CTRL, MOD_CTRL), (KEY_SHIFT, MOD_SHIFT)], code)?,
@@ -274,6 +280,7 @@ const POINTER_BUTTON: u16 = 2;
 const POINTER_FRAME: u16 = 4;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
 const KEY_SHIFT: u32 = 42;
 const KEY_CTRL: u32 = 29;
 const MOD_SHIFT: u32 = 1;
@@ -1146,14 +1153,16 @@ MARK 4000 close
         let args = |line: &str| -> Vec<String> { line.split(' ').map(str::to_string).collect() };
         assert_eq!(
             parse_steps(&args(
-                "move 640 400 click 100 81 press 1 2 release 3 4 ctrl s tap esc quiet sleep 250"
+                "move 640 400 click 100 81 mclick 5 6 press 1 2 release 3 4 shift left ctrl s tap esc quiet sleep 250"
             ))
             .unwrap(),
             [
                 Step::Move(640, 400),
                 Step::Click(100, 81),
+                Step::MiddleClick(5, 6),
                 Step::Press(1, 2),
                 Step::Release(3, 4),
+                Step::Shift(105),
                 Step::Ctrl(31),
                 Step::Tap(1),
                 Step::Quiet,

@@ -114,6 +114,8 @@ pub mod wl_pointer {
     /// The right mouse button (Linux input-event-codes `BTN_RIGHT`), the one a
     /// context menu opens on.
     pub const BTN_RIGHT: u32 = 0x111;
+    /// The middle mouse button (Linux input-event-codes `BTN_MIDDLE`).
+    pub const BTN_MIDDLE: u32 = 0x112;
     /// wl_pointer.button_state: a press (vs 0 = release).
     pub const BUTTON_STATE_PRESSED: u32 = 1;
     /// wl_pointer.axis: the vertical scroll axis (vs 1 = horizontal).
@@ -162,6 +164,36 @@ pub mod wl_data_source {
 pub mod wl_data_offer {
     pub const RECEIVE: u16 = 1;
     pub const DESTROY: u16 = 2;
+    /// One MIME type this offer can provide.
+    pub const EV_OFFER: u16 = 0;
+}
+
+pub mod zwp_primary_selection_device_manager_v1 {
+    pub const CREATE_SOURCE: u16 = 0;
+    pub const GET_DEVICE: u16 = 1;
+}
+
+pub mod zwp_primary_selection_device_v1 {
+    pub const SET_SELECTION: u16 = 0;
+    pub const DESTROY: u16 = 1;
+    /// The compositor introduces a new offer (carries its new id).
+    pub const EV_DATA_OFFER: u16 = 0;
+    /// The primary selection changed to an offer (or null = cleared).
+    pub const EV_SELECTION: u16 = 1;
+}
+
+pub mod zwp_primary_selection_source_v1 {
+    pub const OFFER: u16 = 0;
+    pub const DESTROY: u16 = 1;
+    /// A target pasted: write our data to the given fd, then close it.
+    pub const EV_SEND: u16 = 0;
+    /// Our source is no longer the primary selection; tear it down.
+    pub const EV_CANCELLED: u16 = 1;
+}
+
+pub mod zwp_primary_selection_offer_v1 {
+    pub const RECEIVE: u16 = 0;
+    pub const DESTROY: u16 = 1;
     /// One MIME type this offer can provide.
     pub const EV_OFFER: u16 = 0;
 }
@@ -283,6 +315,7 @@ pub const IFACE_COMPOSITOR: &str = "wl_compositor";
 pub const IFACE_WM_BASE: &str = "xdg_wm_base";
 pub const IFACE_SEAT: &str = "wl_seat";
 pub const IFACE_DATA_DEVICE_MANAGER: &str = "wl_data_device_manager";
+pub const IFACE_PRIMARY_SELECTION: &str = "zwp_primary_selection_device_manager_v1";
 pub const IFACE_CURSOR_SHAPE_MANAGER: &str = "wp_cursor_shape_manager_v1";
 pub const IFACE_ACTIVATION: &str = "xdg_activation_v1";
 pub const IFACE_DMABUF: &str = "zwp_linux_dmabuf_v1";
@@ -296,6 +329,7 @@ pub const VERSION_COMPOSITOR: u32 = 4;
 pub const VERSION_WM_BASE: u32 = 1;
 pub const VERSION_SEAT: u32 = 5;
 pub const VERSION_DATA_DEVICE_MANAGER: u32 = 3;
+pub const VERSION_PRIMARY_SELECTION: u32 = 1;
 /// We only need the `text` shape, which exists in version 1.
 pub const VERSION_CURSOR_SHAPE_MANAGER: u32 = 1;
 pub const VERSION_ACTIVATION: u32 = 1;

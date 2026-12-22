@@ -332,7 +332,7 @@ impl State {
         if self.pointer != 0 {
             self.release_pointer();
         }
-        self.release_data_device();
+        self.release_selections();
         if let Some(seat) = self.seat.take()
             && self.seat_version >= wl_seat::VERSION_SEAT_RELEASE
         {
@@ -627,6 +627,8 @@ impl State {
         // the pipe early, or a disk failure, must not bring the editor down and
         // lose unsaved work). Everything else is a pure edit on the focused pane.
         let select_all = action == KeyAction::SelectAll;
+        let text = &self.editors[i].text;
+        let selected = (text.version(), text.selection());
         let changed = match action {
             // With an image selected, Copy puts the picture on the clipboard
             // instead of text.
@@ -666,6 +668,10 @@ impl State {
             self.after_select_all();
         } else if changed {
             self.after_edit();
+        }
+        let text = &self.editors[i].text;
+        if (text.version(), text.selection()) != selected {
+            self.unsettled.changed(text);
         }
         Ok(())
     }
@@ -1022,6 +1028,10 @@ impl State {
                     } else {
                         self.end_left_drags(true);
                     }
+                } else if button == wl_pointer::BTN_MIDDLE
+                    && state == wl_pointer::BUTTON_STATE_PRESSED
+                {
+                    self.on_middle_press();
                 }
             }
             wl_pointer::EV_AXIS => {
@@ -1373,6 +1383,7 @@ impl State {
             // Image sources under the selection ends were held collapsed while
             // dragging and can now expand.
             self.dirty = true;
+            self.offer_dragged(i);
         }
         self.editors[i].disarm_autoscroll();
     }
@@ -1750,7 +1761,7 @@ impl State {
 
     /// Whether the pointer is on a scrollbar, meaning a press would take its thumb
     /// rather than reach the column beneath it.
-    fn on_scrollbar(&self, px: f32, py: f32) -> bool {
+    pub(super) fn on_scrollbar(&self, px: f32, py: f32) -> bool {
         let scale = self.scale();
         self.scroll_column_at(px, py)
             .is_some_and(|(_, view)| crate::paint::scroll_lane(view, scale).grab.contains(px, py))
@@ -1940,6 +1951,13 @@ impl State {
             self.resolve_conflict(i, kind, button);
         }
         true
+    }
+
+    /// Whether the point is on pane i's disk-conflict banner.
+    pub(super) fn on_conflict_banner(&self, i: usize, rect: Rect, px: f32, py: f32) -> bool {
+        self.editors[i].conflict.is_some_and(|kind| {
+            conflict_banner_layout(rect, kind, self.body_size, &self.fonts).contains(px, py)
+        })
     }
 
     /// Apply the user's choice on pane i's disk-conflict banner: take the on-disk
@@ -2173,7 +2191,7 @@ impl State {
 
     /// Take down the note under a tree row: it answered the last drop, and the next
     /// press or key moves on from it.
-    fn clear_tree_notice(&mut self) {
+    pub(super) fn clear_tree_notice(&mut self) {
         if self.tree.notice.take().is_some() {
             self.dirty = true;
         }

@@ -195,6 +195,10 @@ topic="$vault/Notes/Area 01/Topic 01"
 	sh "ls '$vault/attachments/Pasted image '*.png > /dev/null" \
 	sh "PATH='$run/slowcat:$PATH' wl-copy ' sent slowly' 2>/dev/null" \
 	mark "paste text from a slow sender" ctrl v type "x" quiet \
+	mark "select all, for another program to read" ctrl a quiet \
+	sh "wl-paste --primary | grep -q ' sent slowlyx'" \
+	sh "PATH='$run/slowcat:$PATH' wl-copy --primary ' by click' 2>/dev/null" \
+	mark "middle-click text from a slow sender" mclick 550 300 type "y" quiet \
 	mark "tree: rename" rclick 150 185 quiet click 180 261 quiet \
 	type "B renamed" tap enter quiet \
 	sh "test -f '$topic/B renamed.md' && test ! -e '$topic/A new note.md'" \
@@ -203,6 +207,7 @@ topic="$vault/Notes/Area 01/Topic 01"
 	sh "grim $run/shots/13-moved.png" \
 	sh "grep -q 'Pasted image' '$vault/Notes/Area 01/B renamed.md'" \
 	sh "grep -q ' sent slowlyx' '$vault/Notes/Area 01/B renamed.md'" \
+	sh "grep -q ' by clicky' '$vault/Notes/Area 01/B renamed.md'" \
 	mark "switch to the tab with the link" click 343 17 quiet \
 	mark "click a file: link" click 386 434 quiet \
 	sh "grep -qx 'file://$vault/photo.png' '$run/opened'"

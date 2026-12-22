@@ -5,6 +5,7 @@ mod clipboard;
 mod entries;
 mod input;
 mod launch;
+mod pacing;
 mod present;
 
 use std::collections::BTreeSet;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use self::clipboard::{CLIPBOARD_MIMES, ClipboardState, IMAGE_MIMES, PasteTarget, is_text_mime};
 use self::input::KeyRepeat;
 use self::launch::{Launch, launch_dir, rail_vaults};
+use self::pacing::Pacing;
 use self::present::GpuPresentation;
 use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
@@ -803,21 +805,13 @@ struct State {
     pending_sync: Option<u32>,
     /// A compositor-requested size awaiting the next configure ack.
     pending_size: Option<(u32, u32)>,
-    /// The serial of the latest xdg_surface.configure not yet acked. The ack is
-    /// deferred to `render_frame` so it commits together with the buffer sized to
-    /// that configure; acking on arrival lets the compositor reposition an
-    /// anchored (left/top) resize edge a frame before the matching buffer lands,
-    /// which reads as jitter. Only the latest serial needs acking.
-    pending_configure: Option<u32>,
     configured: bool,
     closed: bool,
     /// The content changed and a frame should be drawn.
     dirty: bool,
-    /// The in-flight frame callback's id, or 0 when none is pending. Set when a
-    /// frame is committed, cleared when the compositor's `done` fires. While it is
-    /// nonzero the loop holds off redrawing, so input bursts, key repeat, and
-    /// caret blink coalesce into at most one frame per refresh (frame pacing).
-    frame_callback: u32,
+    /// Holds the loop off redrawing until the compositor is ready, so input bursts,
+    /// key repeat and caret blink coalesce into at most one frame per refresh.
+    pacing: Pacing,
     /// When set (the `BNKNOTES_STATS` env var is present), each presented frame
     /// prints its render time and the glyph-cache hit rate to stderr. Plain
     /// instrumentation so an optimization can be measured rather than guessed at.
@@ -1144,11 +1138,10 @@ impl State {
             free_ids: Vec::new(),
             pending_sync: None,
             pending_size: None,
-            pending_configure: None,
             configured: false,
             closed: false,
             dirty: true,
-            frame_callback: 0,
+            pacing: Pacing::default(),
             stats: std::env::var_os("BNKNOTES_STATS").is_some(),
         })
     }
@@ -2846,6 +2839,10 @@ impl State {
     /// then wait for more (waking at the next repeat deadline).
     fn run_until(&mut self, done: impl Fn(&State) -> bool) -> Result<()> {
         loop {
+            // The draw is judged by when the socket was last read. Handling the events
+            // can take long (a reflow), and a frame callback that arrives meanwhile is
+            // read on the next pass, not overdue.
+            let turn = Instant::now();
             while let Some(msg) = self.conn.next_message()? {
                 self.handle(msg)?;
             }
@@ -2890,10 +2887,9 @@ impl State {
                 .pump(&mut |tag, request| lanes.send_search(tag, request));
             self.pump_files(now);
             self.step_quit(now);
-            // Pace to the compositor's clock: only draw when no frame callback is
-            // outstanding, so a burst of edits or held keys between refreshes
-            // collapses into a single repaint instead of racing both buffers.
-            if self.configured && self.dirty && self.frame_callback == 0 && self.render_frame()? {
+            // Pace to the compositor's clock, so a burst of edits or held keys
+            // between refreshes collapses into a single repaint.
+            if self.configured && self.dirty && self.pacing.may_draw(turn) && self.render_frame()? {
                 self.dirty = false;
             }
             // After layout, which is where a note looks up its pictures.
@@ -2905,7 +2901,7 @@ impl State {
             // unchanged), then wait on the compositor socket and the lanes' wake.
             self.sync_watches();
             self.conn.flush()?;
-            let timeout = self.next_wake();
+            let timeout = self.next_wake(turn);
             self.wait_for_events(timeout)?;
         }
     }
@@ -3460,7 +3456,7 @@ impl State {
     /// repaint so the next iteration ticks it again, until the rectangle moves (back
     /// to callback pacing) or the caret settles.
     fn fire_caret_anim(&mut self) {
-        if self.frame_callback != 0 {
+        if self.pacing.in_flight() {
             return;
         }
         if self.caret_retry_at().is_some_and(|at| at <= Instant::now()) {
@@ -3492,7 +3488,7 @@ impl State {
     /// quantized color did not change presents nothing and arms no frame callback, so
     /// past a bar's deadline mark a repaint and let the next frame tick it on.
     fn fire_scrollbar_anim(&mut self) {
-        if self.frame_callback != 0 {
+        if self.pacing.in_flight() {
             return;
         }
         if self
@@ -3544,14 +3540,9 @@ impl State {
             return Ok(());
         }
 
-        // The frame callback fired: the compositor is ready for the next frame, so
-        // lift the pacing gate. The callback is one-shot; `render_frame` arms a
-        // fresh one each time it presents.
-        if self.frame_callback != 0
-            && msg.object == self.frame_callback
-            && msg.opcode == wl_callback::EV_DONE
-        {
-            self.frame_callback = 0;
+        // The frame callback fired: the compositor is ready for the next frame. The
+        // callback is one-shot, and the next frame presented asks for a fresh one.
+        if msg.opcode == wl_callback::EV_DONE && self.pacing.done(msg.object) {
             // Keep the animations going: if the caret is still easing or a scrollbar
             // still fading, request the next frame now that the compositor is ready.
             if self.drawable_caret_anim().is_some_and(CaretAnim::in_flight)
@@ -3563,9 +3554,8 @@ impl State {
         }
 
         if msg.object == self.xdg_surface && msg.opcode == xdg_surface::EV_CONFIGURE {
-            // Defer the ack to the frame that commits the matching-size buffer
-            // (see `pending_configure`); keep only the latest serial.
-            self.pending_configure = Some(r.u32()?);
+            // The frame that commits the matching-size buffer carries the ack.
+            self.pacing.configure(r.u32()?);
             if let Some((lw, lh)) = self.pending_size.take() {
                 // The configure size is logical (surface-local); the buffer is device
                 // pixels. Record the logical size (for the viewport destination) and
@@ -4161,10 +4151,10 @@ impl State {
         std::mem::swap(&mut self.title, &mut self.title_scratch);
     }
 
-    /// How long to block for input: the soonest of the next key-repeat, the next
-    /// auto-scroll tick, the next caret blink, and the next scrollbar fade step, or
-    /// `None` when none is due.
-    fn next_wake(&self) -> Option<Duration> {
+    /// How long to block for input: the soonest deadline of everything that waits on
+    /// time, or None when nothing does. turn is the instant this pass of the loop
+    /// judged the draw by.
+    fn next_wake(&self, turn: Instant) -> Option<Duration> {
         let now = Instant::now();
         let until = |at: Instant| {
             at.saturating_duration_since(now)
@@ -4180,14 +4170,14 @@ impl State {
         // A caret still easing needs a follow-up tick, but only when no compositor
         // frame is pending: while a callback is outstanding, the frame-done event
         // paces the animation, so adding a deadline here would just wake early.
-        let caret_anim = (self.frame_callback == 0)
+        let caret_anim = (!self.pacing.in_flight())
             .then(|| self.caret_retry_at())
             .flatten()
             .map(until);
         // A scrollbar wants the loop back either to step a fade or, once its hold
         // lapses, to start one. Same pacing rule as the caret: while a frame callback
         // is outstanding the compositor drives the animation.
-        let scrollbar = (self.frame_callback == 0)
+        let scrollbar = (!self.pacing.in_flight())
             .then(|| self.scrollbar_retry_at())
             .flatten()
             .map(until);
@@ -4197,7 +4187,7 @@ impl State {
         let autosave = self.autosave_at.map(until);
         // A frame waiting for a free buffer under explicit sync looks again soon,
         // as long as it still wants drawing.
-        let slot = (self.dirty && self.frame_callback == 0)
+        let slot = (self.dirty && self.pacing.may_draw(turn))
             .then_some(self.presentation.slot_retry_at)
             .flatten()
             .map(until);
@@ -4209,6 +4199,7 @@ impl State {
             scrollbar,
             autosave,
             slot,
+            self.pacing.wake_at(turn).map(until),
             self.lanes.vault_check_at().map(until),
             self.files.check_at().map(until),
             self.pictures.check_at().map(until),

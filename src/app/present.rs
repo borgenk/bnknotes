@@ -571,7 +571,7 @@ impl State {
         // the compositor sees is always the one sized to the configure it just
         // acked; that is what keeps an anchored (left/top) resize edge from
         // jumping. Taken here so it rides the same flush as the commit below.
-        let ack = self.pending_configure.take();
+        let ack = self.pacing.take_configure();
         if !changed {
             // Nothing new to draw, but a pending configure must still be acked so
             // the compositor can finalize a state-only change (e.g. a maximize
@@ -671,10 +671,13 @@ impl State {
                 &[Arg::Int(r.x), Arg::Int(r.y), Arg::Int(r.w), Arg::Int(r.h)],
             );
         }
-        let callback = self.alloc_id();
-        self.conn
-            .request(self.surface, wl_surface::FRAME, &[Arg::NewId(callback)]);
-        self.frame_callback = callback;
+        let now = Instant::now();
+        if !self.pacing.drew_past_callback(now) {
+            let callback = self.alloc_id();
+            self.conn
+                .request(self.surface, wl_surface::FRAME, &[Arg::NewId(callback)]);
+            self.pacing.arm(callback, now);
+        }
         self.conn.request(self.surface, wl_surface::COMMIT, &[]);
         self.presentation.busy[idx] = true;
 

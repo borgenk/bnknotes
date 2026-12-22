@@ -4,11 +4,11 @@
 //! **Tier 1, the gate** (`bnknotes --perf`): a handful of hot-path microbenchmarks
 //! (full re-layout, pointer hit-testing, glyph rasterization, frame batching,
 //! image resample/reflow/upload), timed CPU-only (no Wayland, no GPU submission)
-//! against a committed baseline in `perf/baseline.txt`. It writes `perf/latest.txt`
-//! and exits nonzero if any scenario regressed past [`REGRESSION_RATIO`], so a
-//! script or CI can gate on it. `--save` accepts the current numbers as the new
-//! baseline. Built with `--features perf-alloc` (what `make perf` does) it also
-//! reports allocations per operation, a deterministic signal that gates too.
+//! against the committed baselines in `perf/baseline.txt` and
+//! `perf/instructions.txt`. It writes `perf/latest.txt` and exits nonzero if any
+//! scenario retires [`INSTRUCTION_RATIO`] more instructions, takes [`TIME_RATIO`]
+//! longer or, built with `--features perf-alloc` (what `make perf` does), allocates
+//! even once more. `--save` accepts the current numbers as the new baselines.
 //!
 //! **Tier 2, the lab** (`bnknotes --perf-lab`): whole-pipeline scenarios over large
 //! generated stress corpora (see [`crate::dev::corpus`]), reporting throughput,
@@ -20,6 +20,7 @@
 //! Always build `--release`: a debug build's numbers are meaningless and not
 //! comparable to a release baseline.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -31,6 +32,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::dev::alloc;
 use crate::dev::corpus;
+use crate::dev::instructions::Counter;
 use crate::dev::sys;
 use crate::find::FindState;
 use crate::fold::FoldMap;
@@ -49,17 +51,28 @@ use crate::scale::Scale;
 use crate::text::TextBuffer;
 use crate::theme::{FONT_SIZE, MARGIN};
 
-/// Where the committed baseline lives, where each run records its numbers, and
-/// where the lab appends its time series.
+/// Where the committed baselines live, where each run records its numbers, and where
+/// the lab appends its time series. The instruction baseline is a file of its own
+/// because only a run the kernel lets count can write it.
 const BASELINE_PATH: &str = "perf/baseline.txt";
+const INSTRUCTIONS_PATH: &str = "perf/instructions.txt";
 const LATEST_PATH: &str = "perf/latest.txt";
 const HISTORY_PATH: &str = "perf/history.jsonl";
 
-/// A scenario counts as a regression when it is at least this much slower (or,
-/// for allocations, this much larger) than the baseline. Wide enough to absorb
-/// run-to-run timing noise, tight enough to catch the order-of-magnitude
-/// regressions this harness exists to prevent.
-const REGRESSION_RATIO: f64 = 1.10;
+/// Instructions regress this far above their baseline. Runs of one build and of the
+/// same code linked another way agree within 0.6%.
+const INSTRUCTION_RATIO: f64 = 1.03;
+
+/// A time regresses this far above its baseline, which shows what instructions cannot,
+/// such as cache misses. Code placement alone moves most times under 10%, but
+/// layout_table_window and lanes_empty_drain by up to 27%.
+const TIME_RATIO: f64 = 1.25;
+
+/// Timing rounds per Tier 1 scenario; the best one is the scenario's time.
+const GATE_ROUNDS: u32 = 5;
+
+/// Ops an instruction count averages over, so that reading the counter weighs little.
+const COUNTED_OPS: u64 = 64;
 
 /// The surface the harness paints into, matching the app's initial window.
 const WIDTH: i32 = 800;
@@ -83,20 +96,20 @@ const LAB_REPS: u32 = 5;
 const LAB_DEFAULT_MIB: usize = 4;
 const LAB_MAX_MIB: usize = 512;
 
-/// One measured Tier 1 scenario: its best time and, when measured, its allocation
-/// count per operation (0 with the counting allocator absent).
+/// One measured Tier 1 scenario, per operation: its best time, its allocations (0
+/// with the counting allocator absent) and its instructions, where the kernel lets a
+/// process count them.
 struct Sample {
     name: &'static str,
     ns: u64,
     allocs: u64,
+    instructions: Option<u64>,
 }
 
-/// A baseline entry: the recorded time, and allocations when the baseline was
-/// saved with the counting allocator on.
-#[derive(Clone, Copy)]
+/// A baseline entry: the recorded time and allocations.
 struct Base {
     ns: u64,
-    allocs: Option<u64>,
+    allocs: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -104,14 +117,14 @@ struct Base {
 // ---------------------------------------------------------------------------
 
 /// Run the gate: measure, write `latest`, then compare to (or establish) the
-/// baseline. Returns an error when a scenario regressed and `--save` was not
+/// baselines. Returns an error when a scenario regressed and `--save` was not
 /// given, so the process exit code signals the regression to a script or CI.
 pub fn run(args: &[String]) -> Result<()> {
     let save = args.iter().any(|a| a == "--save");
     eprintln!("bnknotes perf: measuring (build --release for meaningful numbers)...");
     // Measure on one fixed core. On a hybrid CPU an unpinned run lands on either a
-    // performance or an efficiency core and the spread between runs swamps the ratio
-    // below, so without this the gate reports regressions that are only scheduling.
+    // performance or an efficiency core, and the spread between the two is wider than
+    // the time ratio.
     match sys::pin_to_measuring_core() {
         Some(cpu) => eprintln!("  pinned to cpu{cpu}"),
         None => eprintln!("  could not pin to a core; numbers will be noisier"),
@@ -121,34 +134,95 @@ pub fn run(args: &[String]) -> Result<()> {
             "  allocations unmeasured; build --features perf-alloc (or `make perf`) to gate them"
         );
     }
-    let samples = measure()?;
+    if Counter::open().is_none() {
+        eprintln!("  instructions unmeasured; the kernel refuses performance counters here");
+    }
+    let samples = measure(GATE_ROUNDS)?;
     write_samples(LATEST_PATH, &samples)?;
-
-    let Some(baseline) = load_baseline(BASELINE_PATH)? else {
-        write_samples(BASELINE_PATH, &samples)?;
-        print_table(&samples, &HashMap::new());
-        println!("\nNo baseline existed; wrote {BASELINE_PATH}. Commit it to compare future runs.");
-        return Ok(());
-    };
-
-    let regressed = print_table(&samples, &baseline);
+    let compared = gate(&samples, save, BASELINE_PATH, INSTRUCTIONS_PATH)?;
     if save {
-        write_samples(BASELINE_PATH, &samples)?;
-        println!("\nUpdated baseline at {BASELINE_PATH}.");
         return Ok(());
     }
-    if regressed.is_empty() {
+    if compared.regressed.is_empty() {
         println!(
-            "\nNo regressions over {:.0}% vs baseline. Latest written to {LATEST_PATH}.",
-            (REGRESSION_RATIO - 1.0) * 100.0
+            "\nNo regressions ({}). Latest written to {LATEST_PATH}.",
+            rules_held(compared.instructions)
         );
         return Ok(());
     }
     Err(Error::msg(format!(
-        "perf regression over {:.0}% in: {}. Re-run with --save to accept.",
-        (REGRESSION_RATIO - 1.0) * 100.0,
-        regressed.join(", ")
+        "perf regression in: {}. Re-run with --save to accept.",
+        compared.regressed.join(", ")
     )))
+}
+
+/// The rules a passing run held to, leaving out what it could not compare.
+fn rules_held(instructions: bool) -> String {
+    let pct = |ratio: f64| (ratio - 1.0) * 100.0;
+    let mut rules = Vec::new();
+    if instructions {
+        rules.push(format!(
+            "instructions within {:.0}%",
+            pct(INSTRUCTION_RATIO)
+        ));
+    }
+    rules.push(format!("time within {:.0}%", pct(TIME_RATIO)));
+    if alloc::ENABLED {
+        rules.push("no new allocations".to_string());
+    }
+    rules.join(", ")
+}
+
+/// What comparing the samples against their baselines found.
+#[derive(Default)]
+struct Compared {
+    regressed: Vec<&'static str>,
+    /// Whether any scenario had an instruction count on both sides.
+    instructions: bool,
+}
+
+/// Print the samples against their baselines, then write the baselines when saving,
+/// or the one that is missing. A run that could not count instructions leaves their
+/// file as it is.
+fn gate(
+    samples: &[Sample],
+    save: bool,
+    baseline_path: &str,
+    instructions_path: &str,
+) -> Result<Compared> {
+    let baseline = read_if_present(baseline_path)?
+        .map(|text| parse_baseline(&text))
+        .transpose()?;
+    let instructions = read_if_present(instructions_path)?
+        .map(|text| parse_instructions(&text))
+        .transpose()?;
+    let (no_baseline, no_instructions) = (HashMap::new(), HashMap::new());
+    let compared = print_table(
+        samples,
+        baseline.as_ref().unwrap_or(&no_baseline),
+        instructions.as_ref().unwrap_or(&no_instructions),
+        alloc::ENABLED,
+    );
+    println!();
+    if save || baseline.is_none() {
+        if !alloc::ENABLED {
+            return Err(Error::msg(format!(
+                "refusing to write {baseline_path} without allocation counts; \
+                 build with --features perf-alloc (`make perf-save` does)"
+            )));
+        }
+        write_samples(baseline_path, samples)?;
+        println!("Wrote {baseline_path}. Commit it to compare future runs.");
+    }
+    if save || instructions.is_none() {
+        if samples.iter().any(|s| s.instructions.is_some()) {
+            write_instructions(instructions_path, samples)?;
+            println!("Wrote {instructions_path}. Commit it to compare future runs.");
+        } else {
+            println!("Instructions were not counted, so {instructions_path} was not written.");
+        }
+    }
+    Ok(compared)
 }
 
 /// The environment every perf mode boots from: the bundled faces at all
@@ -161,8 +235,9 @@ fn boot() -> Result<(Fonts, i32, ImageStore)> {
     Ok((fonts, wrap, ImageStore::new(None)))
 }
 
-/// Measure every scenario against the embedded fixture and a warm font set.
-fn measure() -> Result<Vec<Sample>> {
+/// Measure every scenario against the embedded fixture and a warm font set, timing
+/// each over the given rounds. With no rounds it only counts allocations.
+fn measure(rounds: u32) -> Result<Vec<Sample>> {
     let (fonts, wrap, images) = boot()?;
     let text = fixture();
     let rope = Rope::from_str(&text);
@@ -176,7 +251,7 @@ fn measure() -> Result<Vec<Sample>> {
 
     // Full re-layout of the document. Guards the advance cache above all: if glyph
     // measuring went uncached again, this scenario balloons roughly 75x.
-    out.push(sample("layout_build", 50, || {
+    out.push(sample(rounds, "layout_build", 50, || {
         Layout::build(&fonts, &rope, MARGIN, MARGIN, wrap, FONT_SIZE, (0, 0))
             .lines()
             .len()
@@ -200,7 +275,7 @@ fn measure() -> Result<Vec<Sample>> {
         FoldMap::NONE,
         Scale::ONE,
     );
-    out.push(sample("layout_window", 500, || {
+    out.push(sample(rounds, "layout_window", 500, || {
         Layout::build_window(&window_ctx, MARGIN, MARGIN, &index, 0, band)
             .lines()
             .len()
@@ -224,7 +299,7 @@ fn measure() -> Result<Vec<Sample>> {
         Scale::ONE,
     );
     let table_band = 40.min(table_index.len());
-    out.push(sample("layout_table_window", 20, || {
+    out.push(sample(rounds, "layout_table_window", 20, || {
         Layout::build_window(&table_ctx, MARGIN, MARGIN, &table_index, 0, table_band)
             .lines()
             .len()
@@ -236,7 +311,7 @@ fn measure() -> Result<Vec<Sample>> {
     // is measurement scaffolding, since `update` mutates in place.)
     let edited = edited_middle(&text);
     let update_ctx = LayoutCtx::for_index(&fonts, &edited, wrap, FONT_SIZE, &images, Scale::ONE);
-    out.push(sample("index_update", 500, || {
+    out.push(sample(rounds, "index_update", 500, || {
         let mut idx = index.clone();
         idx.update(&update_ctx, &rope);
         idx.len()
@@ -261,7 +336,7 @@ fn measure() -> Result<Vec<Sample>> {
             .map_or((HEIGHT / 2) as f32, |l| l.baseline as f32)
     };
     let hit_x = (WIDTH / 2) as f32;
-    out.push(sample("offset_at", 2000, || {
+    out.push(sample(rounds, "offset_at", 2000, || {
         layout.offset_at(&fonts, &rope, hit_x, hit_y)
     }));
 
@@ -294,7 +369,7 @@ fn measure() -> Result<Vec<Sample>> {
     // regression in the rasterizer itself is visible independent of the cache. The
     // GPU path still rasterizes every glyph once, into its texture atlas.
     let face = fonts.face(FONT_SIZE, crate::platform::freetype::FontStyle::Regular);
-    out.push(sample("glyph_raster_ascii", 20, || {
+    out.push(sample(rounds, "glyph_raster_ascii", 20, || {
         let mut sum = 0usize;
         for c in 0x20u8..0x7f {
             sum += face.rasterize(c as char).coverage.len();
@@ -323,7 +398,7 @@ fn measure() -> Result<Vec<Sample>> {
         1.0,
         &mut gpu_frame,
     );
-    out.push(sample("gpu_batch_frame", 500, || {
+    out.push(sample(rounds, "gpu_batch_frame", 500, || {
         crate::render::gpu::build_frame(
             &fonts,
             &[&images],
@@ -344,10 +419,10 @@ fn measure() -> Result<Vec<Sample>> {
     // One Damage across the runs, as the presentation keeps one.
     let mut damage = crate::render::display::Damage::default();
     damage.diff(&frame_list, &scrolled, WIDTH, HEIGHT);
-    out.push(sample("damage_blink", 500, || {
+    out.push(sample(rounds, "damage_blink", 500, || {
         damage.diff(&frame_list, &blink, WIDTH, HEIGHT).len()
     }));
-    out.push(sample("damage_scroll", 50, || {
+    out.push(sample(rounds, "damage_scroll", 50, || {
         damage.diff(&frame_list, &scrolled, WIDTH, HEIGHT).len()
     }));
 
@@ -355,7 +430,7 @@ fn measure() -> Result<Vec<Sample>> {
     // allocator. One pass is a few nanoseconds, so a call is a hundred of them to
     // stay above the gate's rounding.
     let mut lanes = crate::lane::Lanes::start(None)?;
-    out.push(sample("lanes_empty_drain", 1_000, || {
+    out.push(sample(rounds, "lanes_empty_drain", 1_000, || {
         let mut taken = 0u32;
         for _ in 0..100 {
             let mut pass = crate::lane::Pass::default();
@@ -370,7 +445,7 @@ fn measure() -> Result<Vec<Sample>> {
     // folders eight to a level with 8,192 notes, in four batches. The listings are
     // built once and a merge only borrows them.
     let shape = vault_shape(Path::new("/home/user/notes"), 1_024, 8_192, 12);
-    out.push(sample("index_merge", 50, || {
+    out.push(sample(rounds, "index_merge", 50, || {
         indexed(Path::new("/home/user/notes"), &shape).folders()
     }));
 
@@ -392,7 +467,7 @@ fn measure() -> Result<Vec<Sample>> {
             })
             .collect(),
     );
-    out.push(sample("index_churn", 50, || {
+    out.push(sample(rounds, "index_churn", 50, || {
         let mut index = indexed(Path::new("/home/user/notes"), &shape);
         index.apply(&gone);
         index.apply(&renames);
@@ -408,7 +483,7 @@ fn measure() -> Result<Vec<Sample>> {
         .collect();
     let mut tree =
         crate::tree::Tree::new(indexed(Path::new("/home/user/notes"), &shape), open, false);
-    out.push(sample("tree_rebuild_from_index", 200, || {
+    out.push(sample(rounds, "tree_rebuild_from_index", 200, || {
         tree.rebuild();
         tree.rows().len()
     }));
@@ -417,7 +492,7 @@ fn measure() -> Result<Vec<Sample>> {
     // display size. It is cached per (source, size), so it runs off the frame path;
     // this guards the resampler itself (now used for color-emoji glyph strikes).
     let native: Vec<u32> = vec![0xff_30_60_90; 400 * 300];
-    out.push(sample("image_resample", 200, || {
+    out.push(sample(rounds, "image_resample", 200, || {
         crate::platform::pixel::resample_argb(&native, 400, 300, 200, 150).len()
     }));
 
@@ -434,7 +509,7 @@ fn measure() -> Result<Vec<Sample>> {
         FoldMap::NONE,
         Scale::ONE,
     );
-    out.push(sample("layout_reflow_image", 200, || {
+    out.push(sample(rounds, "layout_reflow_image", 200, || {
         Layout::build_with_images(&reflow_ctx, MARGIN, MARGIN).text_height()
     }));
 
@@ -443,7 +518,7 @@ fn measure() -> Result<Vec<Sample>> {
     // resize fix this is paid once per image, not once per drag event, because the
     // key is the native size rather than the changing display size.
     let image_list = build_display_list(&fonts, &image_layout, &image_rope, &params(0, None));
-    out.push(sample("image_upload_gpu", 200, || {
+    out.push(sample(rounds, "image_upload_gpu", 200, || {
         crate::render::gpu::build_frame(
             &fonts,
             &[&image_store],
@@ -526,72 +601,96 @@ fn params(scroll_y: i32, selection: Option<(usize, usize)>) -> PaintParams<'stat
 }
 
 /// Measure one Tier 1 scenario into a [`Sample`]: allocations from one clean
-/// (untimed) run, then the best time over a few rounds.
-fn sample<T>(name: &'static str, iters: u64, f: impl FnMut() -> T) -> Sample {
-    let (ns, allocs) = bench(iters, f);
-    Sample { name, ns, allocs }
+/// (untimed) run, then the best time over the rounds and the instructions.
+fn sample<T>(rounds: u32, name: &'static str, iters: u64, mut f: impl FnMut() -> T) -> Sample {
+    let (ns, allocs) = bench(rounds, iters, &mut f);
+    let instructions = if rounds > 0 {
+        instructions_per_op(f)
+    } else {
+        None
+    };
+    Sample {
+        name,
+        ns,
+        allocs,
+        instructions,
+    }
 }
 
-/// The best (minimum) ns per call over `rounds`, each timing `inner` calls, plus
-/// the allocations one call makes. The minimum is the least noisy time estimator
-/// for a micro-benchmark: the round least disturbed by the scheduler. The
-/// allocation count is taken from a single warmed run, untimed (after a reset so a
-/// first-call lazy init is not charged as steady state), so counting never skews
-/// the time. `black_box` stops the optimizer eliding the work as dead. Shared by
-/// the Tier 1 [`bench`] (many `inner` calls per round) and the Tier 2 [`lab`]
-/// (one whole-document call per round).
+/// The instructions one warm call retires, averaged over [`COUNTED_OPS`], or `None`
+/// where the kernel refuses to count.
+fn instructions_per_op<T>(mut f: impl FnMut() -> T) -> Option<u64> {
+    let mut counter = Counter::open()?;
+    black_box(f());
+    let start = counter.read()?;
+    for _ in 0..COUNTED_OPS {
+        black_box(f());
+    }
+    Some(counter.read()?.saturating_sub(start) / COUNTED_OPS)
+}
+
+/// The best ns per call over the rounds, each timing inner calls, and the
+/// allocations one warm, untimed call makes. The best round is the one the scheduler
+/// disturbed least. With no rounds it only counts, and the time is zero.
 fn best_of<T>(rounds: u32, inner: u64, mut f: impl FnMut() -> T) -> (u64, u64) {
     black_box(f());
     alloc::reset();
     black_box(f());
     let allocs = alloc::snapshot().allocs;
 
-    let mut best = u64::MAX;
-    for _ in 0..rounds.max(1) {
-        let start = Instant::now();
-        for _ in 0..inner.max(1) {
-            black_box(f());
-        }
-        best = best.min((start.elapsed().as_nanos() as u64) / inner.max(1));
-    }
+    let best = (0..rounds)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..inner.max(1) {
+                black_box(f());
+            }
+            (start.elapsed().as_nanos() as u64) / inner.max(1)
+        })
+        .min()
+        .unwrap_or(0);
     (best, allocs)
 }
 
-/// Time a Tier 1 scenario: warm the cache, then the best per-call ns over five
-/// rounds of `iters` calls each.
-fn bench<T>(iters: u64, mut f: impl FnMut() -> T) -> (u64, u64) {
+/// Time a Tier 1 scenario: warm the cache, then the best per-call ns over the
+/// rounds, each of iters calls.
+fn bench<T>(rounds: u32, iters: u64, mut f: impl FnMut() -> T) -> (u64, u64) {
     for _ in 0..iters.min(16) {
         black_box(f());
     }
-    best_of(5, iters, f)
+    best_of(rounds, iters, f)
 }
 
 /// How a measured number compares to its baseline: the one classification behind
-/// both the time and allocation columns and the regression gate, so all three
-/// agree by construction.
+/// both the printed columns and the gate, so they agree by construction.
 #[derive(Clone, Copy)]
 enum Delta {
-    /// At least [`REGRESSION_RATIO`] worse than the baseline.
     Regressed,
-    /// At least [`REGRESSION_RATIO`] better than the baseline.
     Improved,
-    /// Within the noise band either way.
     Flat,
 }
 
 impl Delta {
-    /// Classify `current` against `base` by the same ratio the gate uses.
-    fn classify(current: u64, base: u64) -> Delta {
-        if is_regression(current, base) {
+    /// A number with noise in it, where only a move of the ratio either way counts.
+    fn of_ratio(current: u64, base: u64, ratio: f64) -> Delta {
+        if current as f64 >= base.max(1) as f64 * ratio {
             Delta::Regressed
-        } else if base as f64 / current.max(1) as f64 >= REGRESSION_RATIO {
+        } else if base as f64 / current.max(1) as f64 >= ratio {
             Delta::Improved
         } else {
             Delta::Flat
         }
     }
 
-    /// The word printed beside the percentage, empty when flat.
+    /// An allocation count, the same on every run, so any change is real.
+    fn of_count(current: u64, base: u64) -> Delta {
+        match current.cmp(&base) {
+            Ordering::Greater => Delta::Regressed,
+            Ordering::Less => Delta::Improved,
+            Ordering::Equal => Delta::Flat,
+        }
+    }
+
+    /// The word printed beside the change, empty when flat.
     fn label(self) -> &'static str {
         match self {
             Delta::Regressed => "REGRESSION",
@@ -605,77 +704,95 @@ impl Delta {
     }
 }
 
-/// Print a current-vs-baseline table and return the names that regressed. Time is
-/// always compared; allocations are compared only when both the run and the
-/// baseline measured them (the `perf-alloc` feature was on for each), so an
-/// unmeasured run never reads as a spurious improvement to zero.
-fn print_table(samples: &[Sample], baseline: &HashMap<String, Base>) -> Vec<&'static str> {
+/// One compared number of a scenario: how it moved, and the text of its Δ column.
+struct Change {
+    delta: Delta,
+    text: String,
+}
+
+impl Change {
+    fn at_ratio(current: u64, base: u64, ratio: f64) -> Change {
+        let delta = Delta::of_ratio(current, base, ratio);
+        let text = format!("{:+.1}% {}", ratio_pct(current, base), delta.label());
+        Change { delta, text }
+    }
+
+    /// The signed difference, since a percentage of a zero baseline says nothing.
+    fn of_count(current: u64, base: u64) -> Change {
+        let delta = Delta::of_count(current, base);
+        let diff = i128::from(current) - i128::from(base);
+        let text = format!("{diff:+} {}", delta.label());
+        Change { delta, text }
+    }
+}
+
+/// Print a current-vs-baseline table and return what the comparison found. Time is
+/// always compared, allocations only when this run counted them, and instructions only
+/// where both sides hold a count, so an unmeasured number never reads as an improvement.
+fn print_table(
+    samples: &[Sample],
+    baseline: &HashMap<String, Base>,
+    instructions: &HashMap<String, u64>,
+    counted: bool,
+) -> Compared {
     let mut sorted: Vec<&Sample> = samples.iter().collect();
     sorted.sort_by_key(|s| s.name);
-    println!(
-        "\n{:<20} {:>11} {:>11} {:>8}   {:>10} {:>10} {:>8}",
-        "metric", "ns", "base ns", "Δ", "allocs", "base", "Δ"
+    let row = |name: &str, cells: [String; 9]| {
+        let [i, i_base, i_move, ns, ns_base, ns_move, a, a_base, a_move] = cells;
+        println!(
+            "{name:<24} {i:>10} {i_base:>10} {i_move:<17}  {ns:>9} {ns_base:>9} {ns_move:<17}  {a:>6} {a_base:>6} {a_move}"
+        );
+    };
+    println!();
+    row(
+        "metric",
+        [
+            "instr", "base", "Δ", "ns", "base", "Δ", "allocs", "base", "Δ",
+        ]
+        .map(String::from),
     );
-    let mut regressed = Vec::new();
+    let text = |n: Option<u64>| n.map_or("-".to_string(), |n| n.to_string());
+    let mut compared = Compared::default();
     for s in sorted {
         let base = baseline.get(s.name);
+        let instr_base = instructions.get(s.name).copied();
+        let allocs = counted.then_some(s.allocs);
+        let allocs_base = base.map(|b| b.allocs);
 
-        // Time column: always compared when a baseline row exists.
-        let ns_delta = base.map(|b| Delta::classify(s.ns, b.ns));
-        let (base_ns_col, ns_flag) = match (base, ns_delta) {
-            (Some(b), Some(delta)) => (
-                b.ns.to_string(),
-                format!("{:+.1}% {}", ratio_pct(s.ns, b.ns), delta.label()),
-            ),
-            _ => ("(new)".to_string(), String::new()),
-        };
-
-        // Allocation columns: shown when this run measured them; compared only when
-        // the baseline did too.
-        let base_allocs = base.and_then(|b| b.allocs);
-        let alloc_delta = base_allocs.map(|b| Delta::classify(s.allocs, b));
-        let (alloc_cur, alloc_base, alloc_col) = if alloc::ENABLED {
-            let col = match (base_allocs, alloc_delta) {
-                (Some(b), Some(Delta::Flat)) => format!("{:+.1}%", ratio_pct(s.allocs, b)),
-                (Some(b), Some(delta)) => {
-                    format!("{:+.1}% {}", ratio_pct(s.allocs, b), delta.label())
-                }
-                _ => String::new(),
-            };
-            (
-                s.allocs.to_string(),
-                base_allocs.map(|b| b.to_string()).unwrap_or_default(),
-                col,
-            )
-        } else {
-            ("-".to_string(), "-".to_string(), String::new())
-        };
-
-        // One scenario regresses if either its time or (when measured) its
-        // allocations did; both classifications are known here, so it is pushed
-        // once with no membership check.
-        let time_regressed = ns_delta.is_some_and(Delta::regressed);
-        let alloc_regressed = alloc::ENABLED && alloc_delta.is_some_and(Delta::regressed);
-        if time_regressed || alloc_regressed {
-            regressed.push(s.name);
+        let changes = [
+            s.instructions
+                .zip(instr_base)
+                .map(|(n, b)| Change::at_ratio(n, b, INSTRUCTION_RATIO)),
+            base.map(|b| Change::at_ratio(s.ns, b.ns, TIME_RATIO)),
+            allocs.zip(allocs_base).map(|(n, b)| Change::of_count(n, b)),
+        ];
+        compared.instructions |= changes[0].is_some();
+        if changes.iter().flatten().any(|c| c.delta.regressed()) {
+            compared.regressed.push(s.name);
         }
-
-        println!(
-            "{:<20} {:>11} {:>11} {:>8}   {:>10} {:>10} {:>8}",
-            s.name, s.ns, base_ns_col, ns_flag, alloc_cur, alloc_base, alloc_col
+        let [instr_move, ns_move, allocs_move] =
+            changes.map(|change| change.map_or(String::new(), |c| c.text));
+        row(
+            s.name,
+            [
+                text(s.instructions),
+                text(instr_base),
+                instr_move,
+                s.ns.to_string(),
+                text(base.map(|b| b.ns)),
+                ns_move,
+                text(allocs),
+                text(allocs_base),
+                allocs_move,
+            ],
         );
     }
-    regressed
+    compared
 }
 
 /// Percentage change of `current` over `base` (positive is a regression).
 fn ratio_pct(current: u64, base: u64) -> f64 {
     (current as f64 / base.max(1) as f64 - 1.0) * 100.0
-}
-
-/// Whether `current` is worse than `base` by at least [`REGRESSION_RATIO`].
-fn is_regression(current: u64, base: u64) -> bool {
-    current as f64 >= base.max(1) as f64 * REGRESSION_RATIO
 }
 
 /// Write samples to `path` (creating its directory), sorted by name for a stable,
@@ -698,40 +815,63 @@ fn write_samples(path: &str, samples: &[Sample]) -> Result<()> {
     std::fs::write(path, text).map_err(|e| Error::msg(format!("write {path}: {e}")))
 }
 
-/// Load a baseline file into a name -> entry map, or `None` if it does not exist.
-fn load_baseline(path: &str) -> Result<Option<HashMap<String, Base>>> {
+/// Write the instruction baseline, sorted by name. A scenario without a count has no
+/// line.
+fn write_instructions(path: &str, samples: &[Sample]) -> Result<()> {
+    ensure_parent(path)?;
+    let mut counts: Vec<(&str, u64)> = samples
+        .iter()
+        .filter_map(|s| Some((s.name, s.instructions?)))
+        .collect();
+    counts.sort_unstable();
+    let mut text = String::from(
+        "# bnknotes perf instructions: name, user-space instructions/op (lower is better)\n",
+    );
+    for (name, count) in counts {
+        let _ = writeln!(text, "{name}\t{count}");
+    }
+    std::fs::write(path, text).map_err(|e| Error::msg(format!("write {path}: {e}")))
+}
+
+/// The text of a file, or `None` if it does not exist.
+fn read_if_present(path: &str) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse_baseline(&text).map(Some),
+        Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::msg(format!("read {path}: {e}"))),
     }
 }
 
-/// Parse the `name<whitespace>ns[<whitespace>allocs]` baseline format, skipping
-/// blank and `#` lines. The allocation column is optional so an older two-column
-/// baseline still loads (its allocations simply read as unmeasured).
+/// Parse a baseline of a time and an allocation count per scenario.
 fn parse_baseline(text: &str) -> Result<HashMap<String, Base>> {
+    let rows = parse_rows(text)?.into_iter();
+    Ok(rows
+        .map(|(name, [ns, allocs])| (name, Base { ns, allocs }))
+        .collect())
+}
+
+/// Parse a baseline of one instruction count per scenario.
+fn parse_instructions(text: &str) -> Result<HashMap<String, u64>> {
+    let rows = parse_rows(text)?.into_iter();
+    Ok(rows.map(|(name, [count])| (name, count)).collect())
+}
+
+/// Parse lines of a name and exactly N numbers, skipping blank and # lines. A line
+/// short of a number is an error, since that number would go ungated.
+fn parse_rows<const N: usize>(text: &str) -> Result<HashMap<String, [u64; N]>> {
     let mut out = HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
+    for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut it = line.split_whitespace();
-        let (Some(name), Some(ns)) = (it.next(), it.next()) else {
-            return Err(Error::msg(format!("malformed perf line: {line:?}")));
-        };
-        let ns = ns
-            .parse::<u64>()
-            .map_err(|_| Error::msg(format!("malformed perf number: {ns:?}")))?;
-        let allocs = match it.next() {
-            Some(a) => Some(
-                a.parse::<u64>()
-                    .map_err(|_| Error::msg(format!("malformed alloc number: {a:?}")))?,
-            ),
-            None => None,
-        };
-        out.insert(name.to_string(), Base { ns, allocs });
+        let malformed = || Error::msg(format!("malformed perf line: {line:?}"));
+        let mut fields = line.split_whitespace();
+        let name = fields.next().ok_or_else(malformed)?;
+        let numbers: Vec<u64> = fields
+            .map(|field| field.parse().map_err(|_| malformed()))
+            .collect::<Result<_>>()?;
+        let row = <[u64; N]>::try_from(numbers).map_err(|_| malformed())?;
+        out.insert(name.to_string(), row);
     }
     Ok(out)
 }
@@ -1488,47 +1628,145 @@ mod tests {
     use crate::dev::perf::*;
 
     #[test]
-    fn parse_baseline_reads_pairs_and_skips_comments() {
-        let text = "# a comment\n\nlayout_build\t1234\ngpu_batch_frame   5678\n";
-        let map = parse_baseline(text).expect("valid baseline");
-        assert_eq!(map.get("layout_build").map(|b| b.ns), Some(1234));
-        assert_eq!(map.get("gpu_batch_frame").map(|b| b.ns), Some(5678));
-        assert_eq!(map.get("layout_build").and_then(|b| b.allocs), None);
+    fn a_baseline_line_holds_exactly_its_numbers() {
+        let map = parse_baseline("# a comment\n\nlayout_build\t1234\t42\noffset_at   5   0\n")
+            .expect("valid baseline");
         assert_eq!(map.len(), 2);
+        assert_eq!(
+            (map["layout_build"].ns, map["layout_build"].allocs),
+            (1234, 42)
+        );
+        let counts = parse_instructions("layout_build\t99\n").expect("valid counts");
+        assert_eq!(counts["layout_build"], 99);
+        for bad in [
+            "layout_build\t10",
+            "layout_build\t10\tnope",
+            "layout_build\t1\t2\t3",
+        ] {
+            assert!(parse_baseline(bad).is_err(), "{bad:?} parsed");
+        }
+        assert!(parse_instructions("layout_build\t1\t2\n").is_err());
     }
 
     #[test]
-    fn parse_baseline_reads_the_optional_alloc_column() {
-        let map = parse_baseline("layout_build\t1234\t42\n").expect("valid");
-        let base = map.get("layout_build").expect("present");
-        assert_eq!(base.ns, 1234);
-        assert_eq!(base.allocs, Some(42));
+    fn allocations_gate_exactly_and_instructions_and_time_at_their_ratios() {
+        let baseline = parse_baseline(
+            "first_alloc\t1000\t0\none_more\t1000\t2908\none_fewer\t1000\t2908\n\
+             slow\t1000\t5\nmoved_in_the_binary\t1000\t5\nmore_work\t1000\t5\n\
+             count_jitter\t1000\t5\nno_count_saved\t1000\t5\nnot_counted\t1000\t5\n",
+        )
+        .expect("valid baseline");
+        let instructions = parse_instructions(
+            "first_alloc\t1000\none_more\t1000\none_fewer\t1000\nslow\t1000\n\
+             moved_in_the_binary\t1000\nmore_work\t1000\ncount_jitter\t1000\nnot_counted\t1000\n",
+        )
+        .expect("valid counts");
+        let samples = [
+            ("first_alloc", 1000, 1, Some(1000)),
+            ("one_more", 1000, 2909, Some(1000)),
+            ("one_fewer", 1000, 2907, Some(1000)),
+            ("slow", 1251, 5, Some(1000)),
+            ("moved_in_the_binary", 1249, 5, Some(1000)),
+            ("more_work", 1000, 5, Some(1031)),
+            ("count_jitter", 1000, 5, Some(1029)),
+            ("no_count_saved", 1000, 5, Some(9000)),
+            ("not_counted", 1000, 5, None),
+        ]
+        .map(|(name, ns, allocs, instructions)| Sample {
+            name,
+            ns,
+            allocs,
+            instructions,
+        });
+        let regressed =
+            |counted| print_table(&samples, &baseline, &instructions, counted).regressed;
+        assert_eq!(
+            regressed(true),
+            ["first_alloc", "more_work", "one_more", "slow"]
+        );
+        assert_eq!(regressed(false), ["more_work", "slow"]);
+    }
+
+    /// The paths of a baseline and an instruction baseline in a fresh folder, the
+    /// first already written.
+    fn baseline_files(test: &str) -> (String, String) {
+        let dir = std::env::temp_dir().join(format!("bnknotes-gate-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |file: &str| dir.join(file).to_str().unwrap().to_string();
+        let paths = (path("baseline.txt"), path("instructions.txt"));
+        std::fs::write(&paths.0, "scenario\t100\t0\n").unwrap();
+        paths
+    }
+
+    fn scenario(instructions: Option<u64>) -> [Sample; 1] {
+        [Sample {
+            name: "scenario",
+            ns: 100,
+            allocs: 0,
+            instructions,
+        }]
     }
 
     #[test]
-    fn parse_baseline_rejects_a_bad_number() {
-        assert!(parse_baseline("layout_build\tnot_a_number\n").is_err());
-        assert!(parse_baseline("layout_build\t10\tnope\n").is_err());
+    fn a_run_that_cannot_count_leaves_the_instruction_baseline_alone() {
+        let (baseline, instructions) = baseline_files("uncounted");
+        gate(&scenario(None), false, &baseline, &instructions).unwrap();
+        assert!(!Path::new(&instructions).exists());
+
+        std::fs::write(&instructions, "scenario\t1000\n").unwrap();
+        let compared = gate(&scenario(None), false, &baseline, &instructions).unwrap();
+        assert!(!compared.instructions && compared.regressed.is_empty());
+        // Saving also needs a build that counts allocations.
+        let saved = gate(&scenario(None), true, &baseline, &instructions);
+        assert_eq!(saved.is_ok(), alloc::ENABLED);
+        let text = std::fs::read_to_string(&instructions).unwrap();
+        assert_eq!(text, "scenario\t1000\n");
     }
 
     #[test]
-    fn regression_uses_the_ratio_threshold() {
-        // 10% threshold: 1099/1000 is fine, 1100/1000 trips it.
-        assert!(!is_regression(1099, 1000));
-        assert!(is_regression(1100, 1000));
-        assert!(!is_regression(900, 1000), "faster is never a regression");
+    fn a_counting_run_starts_the_instruction_baseline_and_later_runs_compare_with_it() {
+        let (baseline, instructions) = baseline_files("counted");
+        let saved = || {
+            let text = std::fs::read_to_string(&instructions).unwrap();
+            parse_instructions(&text).unwrap()["scenario"]
+        };
+        let first = gate(&scenario(Some(1000)), false, &baseline, &instructions).unwrap();
+        assert!(!first.instructions && first.regressed.is_empty());
+        assert_eq!(saved(), 1000);
+
+        let more = gate(&scenario(Some(1031)), false, &baseline, &instructions).unwrap();
+        assert!(more.instructions);
+        assert_eq!(more.regressed, ["scenario"]);
+        assert_eq!(saved(), 1000, "a comparison does not rewrite the file");
     }
 
     #[test]
-    fn delta_classifies_around_the_ratio() {
-        // At/over the ratio worse is a regression; at/over it better is an
-        // improvement; the band between is flat. Same threshold as the gate.
-        assert!(Delta::classify(1100, 1000).regressed());
-        assert_eq!(Delta::classify(1100, 1000).label(), "REGRESSION");
-        assert!(!Delta::classify(1050, 1000).regressed());
-        assert_eq!(Delta::classify(1050, 1000).label(), "");
-        assert_eq!(Delta::classify(900, 1000).label(), "improved");
-        assert!(!Delta::classify(900, 1000).regressed());
+    fn instructions_per_op_follow_the_work_each_op_does() {
+        let work = |n: u64| {
+            instructions_per_op(move || (0..n).fold(0u64, |sum, i| black_box(sum.wrapping_add(i))))
+        };
+        // Where the kernel refuses performance events there is nothing to count.
+        let (Some(light), Some(heavy)) = (work(100), work(10_000)) else {
+            return;
+        };
+        assert!(heavy > 10_000, "at least one per iteration: {heavy}");
+        assert!(heavy > light * 20, "{light} for 100, {heavy} for 10000");
+    }
+
+    #[cfg(feature = "perf-alloc")]
+    #[test]
+    fn warm_frame_paths_allocate_nothing() {
+        let samples = measure(0).expect("measure the scenarios");
+        for name in [
+            "damage_blink",
+            "damage_scroll",
+            "gpu_batch_frame",
+            "lanes_empty_drain",
+            "offset_at",
+        ] {
+            let sample = samples.iter().find(|s| s.name == name).expect(name);
+            assert_eq!(sample.allocs, 0, "{name} allocated");
+        }
     }
 
     #[test]

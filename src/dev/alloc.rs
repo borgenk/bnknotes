@@ -1,22 +1,15 @@
-//! A process-wide allocation counter for the performance harness. It wraps the
-//! system allocator and bumps two relaxed atomics, so a scenario can report how
-//! many allocations (and how many bytes) an operation cost, deterministically,
-//! beside its wall-clock time. Allocation count is a clean signal that does not
-//! swing with inlining the way a stopwatch does, so it is the metric a
-//! regression gate can trust.
+//! An allocation counter per thread for the performance harness, wrapping the
+//! system allocator. The count is exact for a given code path and input, so the
+//! gate compares it at equality.
 //!
-//! It is compiled in as the global allocator only under the `perf-alloc` feature
-//! (`make perf` enables it), because a global allocator taxes every allocation
-//! in the whole process: the shipping editor never pays for it. When the feature
-//! is off the counters still exist but nothing writes them, so [`snapshot`]
-//! reads zero and the harness prints the allocation columns as unmeasured
-//! (that is what [`ENABLED`] distinguishes).
+//! Only the perf-alloc feature installs it, since a global allocator taxes every
+//! allocation in the process. Without the feature nothing writes the counter, and
+//! ENABLED tells that zero from a measured one.
 //!
-//! Only Rust-side allocations are counted. FreeType and HarfBuzz allocate on the
-//! C side, invisibly to Rust's global allocator, so a scenario dominated by FFI
-//! rasterization shows few Rust allocations by design.
+//! FreeType and HarfBuzz allocate on the C side, which Rust's global allocator does
+//! not see, so a scenario dominated by them shows few allocations.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::Cell;
 
 /// Whether the counting allocator is actually installed (the `perf-alloc`
 /// feature is on). The harness uses this to tell a measured zero from an
@@ -26,10 +19,11 @@ pub const ENABLED: bool = true;
 #[cfg(not(feature = "perf-alloc"))]
 pub const ENABLED: bool = false;
 
-/// The counter is add-only within a scenario (reset zeroes it, alloc adds,
-/// dealloc is not tracked), so it never underflows and is exactly reproducible
-/// for a given code path and input, independent of the machine.
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// The allocations this thread made since the last reset. Const-initialized and
+    /// without a destructor, so the allocator can touch it without allocating.
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+}
 
 /// The counts read out after a scenario: the number of allocation calls.
 #[derive(Clone, Copy, Debug, Default)]
@@ -37,16 +31,23 @@ pub struct Stats {
     pub allocs: u64,
 }
 
-/// Zero the counter before measuring a scenario.
+/// Zero this thread's counter before measuring a scenario.
 pub fn reset() {
-    ALLOCS.store(0, Relaxed);
+    ALLOCS.set(0);
 }
 
-/// Read the counter after a scenario.
+/// Read this thread's counter after a scenario.
 pub fn snapshot() -> Stats {
     Stats {
-        allocs: ALLOCS.load(Relaxed),
+        allocs: ALLOCS.get(),
     }
+}
+
+/// Count one allocation. A thread being torn down may have lost its counter, and
+/// what it allocates then goes uncounted.
+#[cfg(feature = "perf-alloc")]
+fn bump() {
+    let _ = ALLOCS.try_with(|count| count.set(count.get() + 1));
 }
 
 /// The allocator: delegate every call to the system allocator, counting on the
@@ -61,7 +62,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let ptr = unsafe { std::alloc::System.alloc(layout) };
         if !ptr.is_null() {
-            ALLOCS.fetch_add(1, Relaxed);
+            bump();
         }
         ptr
     }
@@ -73,7 +74,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         let ptr = unsafe { std::alloc::System.alloc_zeroed(layout) };
         if !ptr.is_null() {
-            ALLOCS.fetch_add(1, Relaxed);
+            bump();
         }
         ptr
     }
@@ -83,7 +84,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !new_ptr.is_null() {
             // A realloc that grows is a fresh allocation's worth of work; count it
             // so growing a Vec in a loop shows the churn it really is.
-            ALLOCS.fetch_add(1, Relaxed);
+            bump();
         }
         new_ptr
     }
@@ -92,3 +93,28 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 #[cfg(feature = "perf-alloc")]
 #[global_allocator]
 static GLOBAL: Counting = Counting;
+
+#[cfg(all(test, feature = "perf-alloc"))]
+mod tests {
+    use crate::dev::alloc::*;
+    use std::hint::black_box;
+    use std::sync::Barrier;
+
+    #[test]
+    fn counts_only_the_calling_threads_allocations() {
+        let (go, done) = (Barrier::new(2), Barrier::new(2));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                go.wait();
+                black_box(vec![0u8; 64]);
+                done.wait();
+            });
+            reset();
+            go.wait();
+            done.wait();
+            let from_sibling = snapshot().allocs;
+            black_box(vec![0u8; 64]);
+            assert_eq!((from_sibling, snapshot().allocs), (0, 1));
+        });
+    }
+}

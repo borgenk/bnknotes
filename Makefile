@@ -77,12 +77,14 @@ TEST_TMPDIR := $(CURDIR)/target/test-tmp
 
 # Format check, lint, and tests. Clippy runs twice: the test build counts anything a
 # test calls as used, so only the shipping build finds code nothing else reaches.
+# The last line runs the tests that need the counting allocator installed.
 test:
 	cargo fmt --check
 	cargo clippy --all --benches --tests --examples --all-features -- -D clippy::all -D warnings
 	cargo clippy -- -D clippy::all -D warnings
 	mkdir -p $(TEST_TMPDIR)
 	TMPDIR=$(TEST_TMPDIR) cargo test
+	TMPDIR=$(TEST_TMPDIR) cargo test --lib --features perf-alloc -- dev::perf:: dev::alloc::
 
 # The installer, over file:// URLs, with no network.
 test-install:
@@ -105,11 +107,12 @@ shaders:
 	glslc -O shaders/quad.vert -o shaders/quad.vert.spv
 	glslc -O shaders/quad.frag -o shaders/quad.frag.spv
 
-# Measure the Tier 1 gate against perf/baseline.txt (allocations counted too)
+# Measure the Tier 1 gate against perf/baseline.txt and perf/instructions.txt:
+# instructions and time at a ratio, allocations exactly
 perf:
 	cargo run --release --features perf-alloc -- --perf
 
-# Accept current perf numbers as the new baseline
+# Accept current perf numbers as the new baselines
 perf-save:
 	cargo run --release --features perf-alloc -- --perf --save
 

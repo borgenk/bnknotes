@@ -1,0 +1,17 @@
+# bnknotes perf instructions: name, user-space instructions/op (lower is better)
+damage_blink	5459
+damage_scroll	127494
+glyph_raster_ascii	4616387
+gpu_batch_frame	243531
+image_resample	14496394
+image_upload_gpu	10728
+index_churn	32368823
+index_merge	14938827
+index_update	179664
+lanes_empty_drain	4031
+layout_build	9475581
+layout_reflow_image	34292
+layout_table_window	10943103
+layout_window	962635
+offset_at	37499
+tree_rebuild_from_index	455598

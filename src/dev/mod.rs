@@ -2,7 +2,8 @@
 //!
 //! The performance harness (`perf`, its Tier 1 gate and Tier 2 lab), the stress
 //! corpora it runs over (`corpus`), the counting global allocator (`alloc`, only
-//! installed under the `perf-alloc` feature), the OS timing/memory probes (`sys`),
+//! installed under the `perf-alloc` feature), the instruction counter
+//! (`instructions`), the OS timing/memory probes (`sys`),
 //! the slow-storage harness's driver and report (`slowio`), and the Unicode table
 //! generator (`gen_tables`). Only the dev feature and tests compile it.
 
@@ -16,6 +17,7 @@ pub(crate) mod corpus;
 pub(crate) mod gen_tables;
 #[cfg(test)]
 mod golden;
+pub(crate) mod instructions;
 pub(crate) mod perf;
 pub(crate) mod slowio;
 pub(crate) mod sys;

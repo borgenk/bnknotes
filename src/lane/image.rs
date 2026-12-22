@@ -133,7 +133,7 @@ impl crate::lane::Core for Core {
 /// Decode the first of candidates that is a picture under limits. A missing file
 /// is passed over. So is one that is too large, not a regular file, or not a
 /// picture, with its reason kept, so a later candidate can still answer.
-pub(crate) fn decode_first(candidates: &[PathBuf], limits: Limits) -> Decoded {
+fn decode_first(candidates: &[PathBuf], limits: Limits) -> Decoded {
     let mut failed = None;
     for path in candidates {
         match disk::read_regular(path, MAX_PICTURE_BYTES) {
@@ -148,12 +148,12 @@ pub(crate) fn decode_first(candidates: &[PathBuf], limits: Limits) -> Decoded {
     failed.map_or(Decoded::Missing, Decoded::Failed)
 }
 
-pub(crate) fn decode_bytes(bytes: &[u8], limits: Limits) -> Result<Image, String> {
+fn decode_bytes(bytes: &[u8], limits: Limits) -> Result<Image, String> {
     Image::decode(bytes, limits).map_err(|e| e.to_string())
 }
 
 /// The bytes of the picture file at path, under the same cap a decode reads at.
-pub(crate) fn read_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
+fn read_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
     match disk::read_regular(path, MAX_PICTURE_BYTES) {
         Ok(Some((bytes, _))) => Ok(bytes),
         Ok(None) => Err(format!("{} is gone", path.display())),
@@ -162,7 +162,7 @@ pub(crate) fn read_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
 }
 
 /// The absolute path of the file at path, with symlinks and climbs resolved.
-pub(crate) fn real_path(path: &std::path::Path) -> Result<PathBuf, String> {
+fn real_path(path: &std::path::Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(path).map_err(|e| e.to_string())
 }
 

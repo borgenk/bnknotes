@@ -663,6 +663,10 @@ fn settle(notes: usize, pending: u32, noted: u32) -> Below {
 /// The vault at root read whole on the calling thread, each folder with the
 /// listing the vault lane builds for it.
 #[cfg(any(test, feature = "dev"))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "only tests and the tooling call it, with no frame to hold up"
+)]
 pub(crate) fn read(root: &Path) -> Index {
     let caps = Caps::VAULT;
     let mut index = Index::new(root.to_path_buf(), caps);

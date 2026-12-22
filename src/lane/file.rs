@@ -312,7 +312,7 @@ impl crate::lane::Core for Core {
 /// Read the note at path. A path with no file opens empty, so a note named before
 /// it exists can be written by its first save. Anything that is not a regular file
 /// is refused.
-pub(crate) fn load(path: &Path) -> std::result::Result<Loaded, String> {
+fn load(path: &Path) -> std::result::Result<Loaded, String> {
     read(path).map_err(|e| e.to_string())
 }
 
@@ -335,7 +335,7 @@ fn read(path: &Path) -> Result<Loaded> {
 /// Write job's text, atomically and in the file's own format. The file's identity
 /// is checked here, right before the write, so a change made after the job was cut
 /// is still caught and the other writer's bytes are left alone.
-pub(crate) fn save(job: &SaveJob) -> SaveOutcome {
+fn save(job: &SaveJob) -> SaveOutcome {
     match DiskSnapshot::look(&job.path) {
         Ok(Some(current)) if Some(current) != job.expect => return SaveOutcome::Conflict(current),
         Ok(Some(_)) => {}
@@ -358,7 +358,7 @@ pub(crate) fn save(job: &SaveJob) -> SaveOutcome {
 /// Compare the file at path with known, the identity the buffer last agreed with.
 /// clean says the buffer had no edits when the check was asked for, and then a
 /// changed file's text comes back with the answer.
-pub(crate) fn check(path: &Path, known: Option<DiskSnapshot>, clean: bool) -> Seen {
+fn check(path: &Path, known: Option<DiskSnapshot>, clean: bool) -> Seen {
     let Ok(current) = DiskSnapshot::look(path) else {
         return Seen::Unknown;
     };
@@ -377,7 +377,7 @@ pub(crate) fn check(path: &Path, known: Option<DiskSnapshot>, clean: bool) -> Se
 /// Whether a move from from to to carried the file known: nothing is left at from,
 /// and the file at to has its device, inode, size and mtime, since a deleted file's
 /// inode number can pass to a new one. With no file known, any file at to is read.
-pub(crate) fn follow(from: &Path, to: &Path, known: Option<&DiskSnapshot>) -> bool {
+fn follow(from: &Path, to: &Path, known: Option<&DiskSnapshot>) -> bool {
     std::fs::symlink_metadata(from).is_err()
         && DiskSnapshot::of(to).is_some_and(|s| known.is_none_or(|k| s == *k))
 }
@@ -406,14 +406,14 @@ pub(crate) fn entry(op: &EntryOp) -> std::result::Result<PathBuf, EntryError> {
 
 /// What a file: link reaches on disk, as the opener is handed it, or why it is
 /// refused: a launcher, a program, or nothing at all.
-pub(crate) fn link_target(url: &str) -> std::result::Result<String, String> {
+fn link_target(url: &str) -> std::result::Result<String, String> {
     browser::vet(url).map_err(|e| e.to_string())
 }
 
 /// File job's picture in the attachment folder its vault keeps, under a name no
 /// file there has yet, and return that name and the file's path. The write is
 /// atomic.
-pub(crate) fn write_picture(job: &PictureJob) -> std::result::Result<(String, PathBuf), String> {
+fn write_picture(job: &PictureJob) -> std::result::Result<(String, PathBuf), String> {
     let dir = attachment_dir(&job.vault);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (name, path) = free_attachment_name(&dir, &job.stamp, job.ext)

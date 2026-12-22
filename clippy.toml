@@ -52,4 +52,11 @@ disallowed-methods = [
     { path = "bnknotes::platform::ffi::rename_no_replace", reason = "file I/O runs on a lane" },
     { path = "bnknotes::platform::ffi::wait_exited", reason = "waiting on another process runs off the frame thread" },
     { path = "bnknotes::platform::browser::vet", reason = "checking a link target touches the filesystem" },
+    { path = "bnknotes::lane::file::serve", reason = "the lane's own thread does this work" },
+    { path = "bnknotes::lane::file::entry", reason = "the lane's own thread does this work" },
+    { path = "bnknotes::lane::image::serve", reason = "the lane's own thread does this work" },
+    { path = "bnknotes::lane::resolve::resolve", reason = "the lane's own thread does this work" },
+    { path = "bnknotes::lane::search::scan_notes", reason = "the lane's own thread does this work" },
+    { path = "bnknotes::lane::vault::read_listing", reason = "the lane's own thread does this work" },
+    { path = "bnknotes::lane::state::startup", reason = "the config and state files are read only before the first frame" },
 ]

@@ -45,13 +45,13 @@ use crate::theme::{
     SCROLL_INSET, SCROLL_MIN_THUMB, SCROLL_NEAR, SCROLL_THIN, SCROLL_THUMB_COVER,
     SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER, SCROLL_WIDE, SELECTION_COLOR, SELECTION_RADIUS,
     SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT, TAB_BUTTON_HOVER_BG, TAB_BUTTON_RADIUS,
-    TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_DIRTY_COLOR, TAB_HOVER_BG, TAB_INACTIVE_TEXT, TAB_MAX_W,
-    TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W, TAB_VPAD, TABLE_BORDER_COLOR, TABLE_HEADER_BG,
-    TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET, TREE_FIELD_BORDER,
-    TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X,
-    TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_GAP, TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT,
-    TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS,
-    TREE_TEXT_COLOR, VAULT_PAD_X,
+    TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_HOVER_BG, TAB_INACTIVE_TEXT, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W,
+    TAB_PAD_X, TAB_PINNED_W, TAB_UNSAVED_COLOR, TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR,
+    TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET,
+    TREE_FIELD_BORDER, TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP,
+    TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_GAP, TREE_FOOTER_VPAD, TREE_HOVER_BG,
+    TREE_INDENT, TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD,
+    TREE_ROW_RADIUS, TREE_TEXT_COLOR, VAULT_PAD_X,
 };
 
 /// The per-frame inputs [`build_display_list`] needs beyond the layout itself:
@@ -2909,11 +2909,11 @@ fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
     }
 }
 
-/// Draw one tab's contents: its active or hover background, the label, and the one
-/// glyph in its close slot: a pin badge when the tab is pinned, else the close
-/// cross (active or hovered tab) or the unsaved dot (a resting modified tab). A pin
-/// owns the slot outright, since a pinned tab shows a pin badge in place of its
-/// close cross and cannot be closed by the click there. The inter-tab hairline is
+/// Draw one tab's contents: its active or hover background, the unsaved dot in the
+/// padding before the label, the label, and the close slot's glyph: a pin badge when
+/// the tab is pinned, else the close cross on the active or hovered tab. A pin owns
+/// the slot outright, since a pinned tab shows a pin badge in place of its close
+/// cross and cannot be closed by the click there. The inter-tab hairline is
 /// the strip's business, not a tab's, so it stays out of here. Everything is
 /// scissored to `clip` (a window x-range): the fill clamps to it, the label glyphs
 /// slide under its edges, and the close box, pin, or dot draws only while it sits
@@ -2989,32 +2989,34 @@ fn push_tab_body(
             });
         }
     }
-    // The close box, pin, and dot are small targets, so they show only while wholly
-    // inside the viewport rather than as a sheared sliver. A pin badge owns the slot
-    // whenever the tab is pinned, standing where the close cross would so the click
-    // there unpins rather than closes.
+    // The dot, the close box and the pin are small, so they show only while wholly
+    // inside the viewport.
+    if view.unsaved {
+        let dot = scale.px(TAB_UNSAVED_DOT);
+        let rect = Rect {
+            x: tab.rect.x + (pad - dot) / 2,
+            y: tab.rect.y + (tab.rect.h - dot) / 2,
+            w: dot,
+            h: dot,
+        };
+        if rect.x >= clip[0] && rect.x + rect.w <= clip[1] {
+            list.push(DrawCmd::RoundRect {
+                rect,
+                color: TAB_UNSAVED_COLOR,
+                radius: dot / 2,
+                corners: display::RoundedCorners::ALL,
+            });
+        }
+    }
+    // A pin badge stands where the close cross would, so the click there unpins the
+    // tab.
     let close_in = tab.close.x >= clip[0] && tab.close.x + tab.close.w <= clip[1];
     if view.hold == Hold::Pinned {
         if close_in {
             push_pin_badge(list, ctx, tab.close, active || close_hover, close_hover);
         }
-    } else if active || hovered {
-        if close_in {
-            push_glyph_button(list, ctx, tab.close, "×", close_hover);
-        }
-    } else if view.dirty && close_in {
-        let dot = scale.px(7);
-        list.push(DrawCmd::RoundRect {
-            rect: Rect {
-                x: tab.close.x + (tab.close.w - dot) / 2,
-                y: tab.close.y + (tab.close.h - dot) / 2,
-                w: dot,
-                h: dot,
-            },
-            color: TAB_DIRTY_COLOR,
-            radius: dot / 2,
-            corners: display::RoundedCorners::ALL,
-        });
+    } else if (active || hovered) && close_in {
+        push_glyph_button(list, ctx, tab.close, "×", close_hover);
     }
 }
 
@@ -5180,13 +5182,13 @@ mod tests {
 
     /// Tab views from labels plus their unsaved flags and holds, padded with false
     /// and Open, for the strip painting and geometry tests.
-    fn views<'a>(labels: &[&'a str], dirty: &[bool], holds: &[Hold]) -> Vec<TabView<'a>> {
+    fn views<'a>(labels: &[&'a str], unsaved: &[bool], holds: &[Hold]) -> Vec<TabView<'a>> {
         labels
             .iter()
             .enumerate()
             .map(|(i, label)| TabView {
                 label,
-                dirty: dirty.get(i).copied().unwrap_or(false),
+                unsaved: unsaved.get(i).copied().unwrap_or(false),
                 hold: holds.get(i).copied().unwrap_or(Hold::Open),
                 gone: false,
             })
@@ -5548,8 +5550,8 @@ mod tests {
             w: 594,
             h: top,
         };
-        // Two tabs, the second active, the first unsaved.
-        let tabs = views(&["intro", "todo"], &[true, false], &[]);
+        // Two tabs, the second active.
+        let tabs = views(&["intro", "todo"], &[], &[]);
         let strips = [
             Some(TabStrip {
                 rect: strip_rect,
@@ -5585,10 +5587,6 @@ mod tests {
             list.iter()
                 .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == s))
         };
-        let has_round = |color: u32| {
-            list.iter()
-                .any(|c| matches!(c, DrawCmd::RoundRect { color: c2, .. } if *c2 == color))
-        };
         // The strip fill, the vault label, and both tab labels reach the list.
         assert!(
             list.iter()
@@ -5599,8 +5597,7 @@ mod tests {
         assert!(has_text("intro"), "resting tab label");
         assert!(has_text("todo"), "active tab label");
         // The active tab (index 1) melts into the pane background over its whole
-        // square box and shows a close glyph; the resting unsaved tab (index 0) shows
-        // a dirty dot instead.
+        // square box and shows a close glyph.
         let hits = tab_rects(strip_rect, &tabs, Scale::ONE, 0);
         let active = hits[1].rect;
         assert!(
@@ -5610,10 +5607,6 @@ mod tests {
             "active tab highlight"
         );
         assert!(has_text("×"), "close glyph on the active tab");
-        assert!(
-            has_round(TAB_DIRTY_COLOR),
-            "dirty dot on the resting unsaved tab"
-        );
         // The new-tab button sits at the end of the strip.
         assert!(has_text("+"), "new-tab button");
     }
@@ -5628,10 +5621,9 @@ mod tests {
             w: 400,
             h: top,
         };
-        // Two tabs: the first pinned and unsaved, the second active. The pin owns the
-        // slot, so the pinned tab shows no unsaved dot and no close cross even though
-        // it is dirty, and the badge sits in its close box.
-        let tabs = views(&["ref", "todo"], &[true, false], &[Hold::Pinned]);
+        // Two tabs: the first pinned, the second active. The pin owns the slot, so the
+        // badge sits in the pinned tab's close box, with no close cross.
+        let tabs = views(&["ref", "todo"], &[], &[Hold::Pinned]);
         let strips = [
             Some(TabStrip {
                 rect: strip_rect,
@@ -5662,22 +5654,65 @@ mod tests {
                 .any(|c| matches!(c, DrawCmd::Pin { rect, .. } if inside(rect, hits[0].close))),
             "pin badge on the pinned tab"
         );
-        // The pinned tab is dirty, but the pin owns the slot, so no dirty dot is drawn
-        // in its close box.
-        assert!(
-            !list.iter().any(|c| matches!(
-                c,
-                DrawCmd::RoundRect { rect, color, .. }
-                    if *color == TAB_DIRTY_COLOR && inside(rect, hits[0].close)
-            )),
-            "no dirty dot behind the pin badge"
-        );
         // The active tab (index 1) is not pinned, so it still shows its close cross.
         assert!(
             list.iter()
                 .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "×")),
             "close cross on the unpinned active tab"
         );
+    }
+
+    #[test]
+    fn an_unsaved_tab_has_a_dot_before_its_label_in_every_state() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            w: 500,
+            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+        };
+        // Where the dots and the labels are drawn: pinned, active, hovered, resting.
+        let drawn = |unsaved: bool, scroll_x: i32| -> (Vec<Rect>, Vec<i32>) {
+            let labels = ["ref", "todo", "ideas", "log"];
+            let tabs = views(&labels, &[unsaved; 4], &[Hold::Pinned]);
+            let strips = [
+                Some(TabStrip {
+                    rect: strip,
+                    tabs: &tabs,
+                    active: 1,
+                    hovered: Some(2),
+                    close_hover: None,
+                    new_hover: false,
+                    scroll_x,
+                    drag: None,
+                }),
+                None,
+            ];
+            let mut list: DisplayList = Vec::new();
+            let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+            push_top_bar(&mut list, &ctx, strip, None, strips, &[]);
+            let dots = list.iter().filter_map(|c| match c {
+                DrawCmd::RoundRect { rect, color, .. } if *color == TAB_UNSAVED_COLOR => {
+                    Some(*rect)
+                }
+                _ => None,
+            });
+            let xs = list.iter().filter_map(|c| match c {
+                DrawCmd::Text { text, x, .. } if labels.contains(&text.as_str()) => Some(*x),
+                _ => None,
+            });
+            (dots.collect(), xs.collect())
+        };
+        let (none, bare) = drawn(false, 0);
+        assert!(none.is_empty());
+        let (dots, labels) = drawn(true, 0);
+        assert_eq!((dots.len(), labels.len()), (4, 4));
+        assert_eq!(labels, bare, "the labels stay put");
+        for (dot, label) in dots.iter().zip(&labels) {
+            assert!(dot.x >= label - TAB_PAD_X && dot.x + dot.w < *label);
+        }
+        // Cut by the strip's left edge, the first is left out.
+        assert_eq!(drawn(true, dots[0].x + 1).0.len(), 3);
     }
 
     #[test]

@@ -170,8 +170,10 @@ pub(crate) const TAB_ACTIVE_TEXT: u32 = FOREGROUND;
 pub(crate) const TAB_INACTIVE_TEXT: u32 = 0x008c_a0b3;
 /// The soft highlight behind a hovered inactive tab (the tree's hover tone).
 pub(crate) const TAB_HOVER_BG: u32 = 0x0028_2c34;
-/// The unsaved-changes dot shown on a tab that is neither active nor hovered.
-pub(crate) const TAB_DIRTY_COLOR: u32 = 0x008c_a0b3;
+/// The dot in front of an unsaved tab's label. It sits inside [`TAB_PAD_X`], so the
+/// label stays put as the dot comes and goes.
+pub(crate) const TAB_UNSAVED_COLOR: u32 = LINK_COLOR;
+pub(crate) const TAB_UNSAVED_DOT: i32 = 6;
 /// The rounded button that lights up behind a tab's close glyph or the new-tab
 /// (+) button under the pointer, and its corner radius.
 pub(crate) const TAB_BUTTON_HOVER_BG: u32 = 0x0039_3f47;

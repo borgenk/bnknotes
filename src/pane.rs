@@ -2145,22 +2145,32 @@ impl EditorPane {
     /// text of a scratch tab, or edits held back by a change on disk, by the file
     /// being gone, or by a failed save.
     pub(crate) fn at_risk(&self) -> Option<AtRisk> {
-        if !self.is_ready() {
+        if !self.is_at_risk() {
             return None;
+        }
+        Some(if self.path.is_none() {
+            AtRisk::Scratch
+        } else if let Some(why) = &self.save_error {
+            AtRisk::SaveFailed(why.clone())
+        } else if self.conflict == Some(DiskConflict::Changed) {
+            AtRisk::Changed
+        } else {
+            AtRisk::Deleted
+        })
+    }
+
+    /// Whether at_risk names a risk, without building the reason.
+    fn is_at_risk(&self) -> bool {
+        if !self.is_ready() {
+            return false;
         }
         if self.path.is_none() {
-            return (self.text.rope().len() > 0).then_some(AtRisk::Scratch);
+            return self.text.rope().len() > 0;
         }
-        if !self.text.is_modified() {
-            return None;
-        }
-        if let Some(why) = &self.save_error {
-            return Some(AtRisk::SaveFailed(why.clone()));
-        }
-        if self.conflict == Some(DiskConflict::Changed) {
-            return Some(AtRisk::Changed);
-        }
-        self.held_back().then_some(AtRisk::Deleted)
+        self.text.is_modified()
+            && (self.save_error.is_some()
+                || self.conflict == Some(DiskConflict::Changed)
+                || self.held_back())
     }
 
     /// The tab's label: the file's name without its .md suffix (matching the
@@ -3930,8 +3940,9 @@ pub(crate) enum TabContent {
 #[derive(Clone, Copy)]
 pub(crate) struct TabView<'a> {
     pub label: &'a str,
-    /// Whether the tab has unsaved edits, for the strip's dot.
-    pub dirty: bool,
+    /// Whether the tab holds text that no autosave will write, which puts the unsaved
+    /// dot before its label.
+    pub unsaved: bool,
     /// How the tab holds its place: a pinned tab takes the compact width and wears
     /// a pin badge in its close slot, and a preview draws its label in italics.
     pub hold: Hold,
@@ -4036,13 +4047,10 @@ impl Tab {
         }
     }
 
-    /// Whether the strip marks the tab with an unsaved-changes dot. A diff carries no
-    /// file, so it is never dirty.
-    fn is_dirty(&self) -> bool {
-        match &self.content {
-            TabContent::Doc(doc) => doc.text.is_modified(),
-            TabContent::Diff(_) => false,
-        }
+    /// Whether the tab holds text that stays unsaved until the user acts. Edits the
+    /// autosave has in hand do not count. A diff carries no file.
+    fn is_unsaved(&self) -> bool {
+        self.as_doc().is_some_and(EditorPane::is_at_risk)
     }
 
     /// Whether the tab's file is no longer on disk. A diff carries no file.
@@ -4327,7 +4335,7 @@ impl PaneGroup {
     pub(crate) fn tab_views(&self) -> impl Iterator<Item = TabView<'_>> {
         self.tabs.iter().map(|t| TabView {
             label: t.title(),
-            dirty: t.is_dirty(),
+            unsaved: t.is_unsaved(),
             hold: t.hold,
             gone: t.is_gone(),
         })
@@ -5490,6 +5498,52 @@ mod tests {
         ed.forget_disk();
         assert!(ed.file_gone());
         assert_eq!(ed.text.text(), "mine");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_tab_shows_the_dot_only_for_text_no_autosave_writes() {
+        let dots = |g: &PaneGroup| g.tab_views().map(|t| t.unsaved).collect::<Vec<_>>();
+        let path = tmp_note("tab-dot", "v1\n");
+        let mut group = PaneGroup::with_seed(0);
+        group.open_loaded(&path);
+        group.push_doc(EditorPane::empty(), Hold::Open);
+        group.activate(0);
+        group.active_doc_mut().text.insert_str("mine ");
+        // The autosave has the edits in hand, also behind another tab.
+        assert_eq!(dots(&group), [false, false]);
+        group.activate(1);
+        assert_eq!(dots(&group), [false, false]);
+        group.want_saves();
+        group.serve_inline();
+        assert_eq!(dots(&group), [false, false]);
+
+        // A blank tab's text has no file to go to, and an emptied one has no text.
+        group.active_doc_mut().text.insert_str("x");
+        assert_eq!(dots(&group), [false, true]);
+        group.active_doc_mut().text.backspace();
+        group.activate(0);
+        assert_eq!(dots(&group), [false, false]);
+
+        // The file goes: nothing is unsaved until something is typed, and Ctrl+S
+        // clears the mark.
+        std::fs::remove_file(&path).unwrap();
+        assert!(group.recheck_now());
+        assert_eq!(dots(&group), [false, false]);
+        group.active_doc_mut().text.insert_str("more ");
+        assert_eq!(dots(&group), [true, false]);
+        group.activate(1);
+        assert_eq!(dots(&group), [true, false], "behind another tab");
+        group.activate(0);
+        group.active_doc_mut().save_on_request();
+        group.serve_inline();
+        assert_eq!(dots(&group), [false, false]);
+
+        // Another program's change holds the edits back until the user chooses.
+        group.active_doc_mut().text.insert_str("and ");
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        assert!(group.recheck_now());
+        assert_eq!(dots(&group), [true, false]);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

@@ -19,6 +19,7 @@ use core::ptr::{self, NonNull};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::hash::Hash;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
@@ -487,9 +488,17 @@ impl std::ops::Deref for GlyphFace<'_> {
 /// for one that would not open.
 type SystemFaces = HashMap<(usize, u32), Option<Rc<Face>>>;
 
-/// Most characters SystemFallback remembers a font for; it forgets them all at
-/// this many, since each answer can be found again.
-const MAX_SYSTEM_CHARS: usize = 1 << 16;
+/// Most answers one of the font caches holds. A full cache forgets them all, since
+/// each can be found again.
+pub(super) const MAX_CACHED: usize = 1 << 16;
+
+/// Keep value in a font cache, which starts over when it is full.
+pub(super) fn remember<K: Eq + Hash, V>(cache: &mut HashMap<K, V>, key: K, value: V) {
+    if cache.len() >= MAX_CACHED {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
 
 /// The fonts fontconfig finds for characters no configured face has, in its
 /// fallback order for the prose family. The choice for a character depends only on
@@ -528,11 +537,7 @@ impl SystemFallback {
             Some(at) => at,
             None => {
                 let at = self.fonts().and_then(|fonts| fonts.covering(ch));
-                let mut by_char = self.by_char.borrow_mut();
-                if by_char.len() >= MAX_SYSTEM_CHARS {
-                    by_char.clear();
-                }
-                by_char.insert(ch, at);
+                remember(&mut self.by_char.borrow_mut(), ch, at);
                 at
             }
         }?;
@@ -680,11 +685,13 @@ impl Face {
         // `measure_advance` reads only FreeType state, never this cache, so filling
         // a miss while the cache is borrowed cannot reenter this borrow. The
         // resolution it does is paid once per character; every later ask is a hit.
-        *self
-            .advances
-            .borrow_mut()
-            .entry(ch)
-            .or_insert_with(|| self.measure_advance(ch))
+        let mut cache = self.advances.borrow_mut();
+        if let Some(&hit) = cache.get(&ch) {
+            return hit;
+        }
+        let advance = self.measure_advance(ch);
+        remember(&mut cache, ch, advance);
+        advance
     }
 
     /// The face that draws `ch`: this one when its character map covers the scalar,
@@ -1326,6 +1333,18 @@ mod tests {
         assert_eq!(first, second);
         assert!(first > 0.0);
         assert_eq!(face.advances.borrow().len(), 1, "one cached character");
+    }
+
+    #[test]
+    fn a_full_advance_cache_starts_over() {
+        let face = open();
+        let wide = face.advance('M');
+        *face.advances.borrow_mut() = ('\u{10000}'..)
+            .take(MAX_CACHED)
+            .map(|ch| (ch, 0.0))
+            .collect();
+        assert_eq!(face.advance('M'), wide, "measured again");
+        assert_eq!(face.advances.borrow().len(), 1, "the rest is forgotten");
     }
 
     #[test]

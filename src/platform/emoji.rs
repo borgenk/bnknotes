@@ -14,6 +14,7 @@ use std::rc::Rc;
 use crate::platform::fontconfig::{self, FontFile};
 use crate::platform::freetype::{
     FT_LOAD_COLOR, FT_LOAD_RENDER, FT_Load_Glyph, FT_PIXEL_MODE_BGRA, Face, FontStyle, FtBitmap,
+    remember,
 };
 use crate::platform::grapheme;
 use crate::platform::pixel::{premultiplied_over, resample_argb, straight_from_premultiplied};
@@ -134,7 +135,7 @@ impl EmojiFont {
         let advance = self
             .shaped(cluster)
             .map(|glyphs| glyphs.iter().map(|g| g.x_advance).sum::<f32>() * self.scale(target));
-        by_cluster.insert(cluster.into(), advance);
+        remember(by_cluster, cluster.into(), advance);
         advance
     }
 
@@ -351,6 +352,7 @@ fn copy_bgra(bitmap: &FtBitmap) -> (usize, usize, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use crate::platform::emoji::*;
+    use crate::platform::freetype::MAX_CACHED;
 
     /// composite indexes a strike's pixels by the size the copy reports, so the two
     /// must agree: no buffer is no pixels and no size. A negative pitch stores the
@@ -431,6 +433,20 @@ mod tests {
             "scaled to the 32px em square, not the strike ({rows} rows)"
         );
         assert_eq!(glyph_advance, advance, "measure and raster agree");
+    }
+
+    #[test]
+    fn a_full_cluster_cache_starts_over() {
+        let font = emoji();
+        let wide = font.advance("😀", 32);
+        let full = (0..MAX_CACHED).map(|i| (i.to_string().into(), None));
+        font.advances.borrow_mut().insert(32, full.collect());
+        assert_eq!(font.advance("😀", 32), wide, "measured again");
+        assert_eq!(
+            font.advances.borrow()[&32].len(),
+            1,
+            "the rest is forgotten"
+        );
     }
 
     #[test]

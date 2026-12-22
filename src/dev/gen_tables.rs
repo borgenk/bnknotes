@@ -12,7 +12,7 @@
 //!
 //! The inputs are vendored and version-pinned, so a regeneration is a pure,
 //! offline, deterministic function of the tree: `--gen-tables` reproduces the
-//! committed file byte-for-byte, and the output is validated against the official
+//! committed files byte for byte, which a test here holds, and the output is validated against the official
 //! `ucd/GraphemeBreakTest.txt` conformance suite (see `grapheme.rs`). The emitted
 //! source is already rustfmt-canonical, so no formatting pass is needed.
 //!
@@ -26,15 +26,25 @@ const GRAPHEME_TABLES: &str = "src/platform/grapheme_tables.rs";
 const LINK_TABLES: &str = "src/platform/link_tables.rs";
 
 pub fn run(_args: &[String]) -> Result<()> {
+    let (version, tables) = generate()?;
+    for (path, source) in tables {
+        std::fs::write(path, source).map_err(|e| Error::msg(format!("write {path}: {e}")))?;
+    }
+    println!("wrote {GRAPHEME_TABLES} and {LINK_TABLES} from Unicode {version}");
+    Ok(())
+}
+
+/// The Unicode version of ucd/, and each table file's path with the source generated
+/// for it.
+fn generate() -> Result<(String, [(&'static str, String); 2])> {
     // Every vendored file is one Unicode version; read it off the one whose header
     // carries it (emoji-data.txt's does not).
     let version = read_version(&ucd("GraphemeBreakProperty.txt"))?;
-    std::fs::write(GRAPHEME_TABLES, gen_grapheme(&version)?)
-        .map_err(|e| Error::msg(format!("write {GRAPHEME_TABLES}: {e}")))?;
-    std::fs::write(LINK_TABLES, gen_link(&version)?)
-        .map_err(|e| Error::msg(format!("write {LINK_TABLES}: {e}")))?;
-    println!("wrote {GRAPHEME_TABLES} and {LINK_TABLES} from Unicode {version}");
-    Ok(())
+    let tables = [
+        (GRAPHEME_TABLES, gen_grapheme(&version)?),
+        (LINK_TABLES, gen_link(&version)?),
+    ];
+    Ok((version, tables))
 }
 
 /// The tables link.rs reads, all non-ASCII (ASCII is classified by hand there).
@@ -377,6 +387,22 @@ fn emit_tagged(out: &mut String, name: &str, ty: &str, ranges: &[(u32, u32, &'st
 #[cfg(test)]
 mod tests {
     use crate::dev::gen_tables::*;
+
+    #[test]
+    fn the_committed_tables_are_what_the_generator_writes() {
+        let (_, tables) = generate().unwrap();
+        for (path, generated) in tables {
+            let committed = read(path).unwrap();
+            let same = (committed.lines().zip(generated.lines()))
+                .take_while(|(c, g)| c == g)
+                .count();
+            assert!(
+                committed == generated,
+                "{path} differs from what make tables writes, from line {}",
+                same + 1
+            );
+        }
+    }
 
     #[test]
     fn parses_the_version_from_a_ucd_header() {

@@ -147,7 +147,7 @@ deps:
 # Regenerate the committed Unicode property tables (src/platform/grapheme_tables.rs and link_tables.rs)
 # from the vendored ucd/ data. Deterministic and offline; only needed when ucd/ is
 # refreshed for a new Unicode version (`make deps`, then copy /usr/share/unicode/ into
-# ucd/). The output is guarded by the conformance test over ucd/GraphemeBreakTest.txt.
+# ucd/). Tests hold the committed files to this output and to ucd/GraphemeBreakTest.txt.
 tables:
 	cargo run --release --features dev -- --gen-tables
 

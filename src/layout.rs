@@ -2391,6 +2391,8 @@ struct Laid {
     /// one whose markup fits the rows it already has. A revealed image's source
     /// rows are not counted here; [`LineIndex::measure_line`] prices those.
     wrap_extra: i32,
+    /// Whether the line carries an unescaped pipe.
+    table_row: bool,
 }
 
 /// Lay out one logical line `[ls, le)` starting at content-space top `box_top`,
@@ -2446,6 +2448,7 @@ fn lay_line(
     // may claim it: a YAML value carrying a `|` is not a table row, and one shaped
     // like `![alt](path)` is not a picture.
     let frontmatter = ctx.in_frontmatter(line_no);
+    let table_row = markdown::is_table_row(&line);
     carry.end_dedented_fence(&line);
     if carry.fence.is_none() && !frontmatter {
         // A table renders as a grid of widget rows: its delimiter row draws
@@ -2453,9 +2456,7 @@ fn lay_line(
         // open list. TableMemo::locate finds the table by scanning the rope, so no
         // table state threads the carry. Every row of a table carries an unescaped
         // pipe, so the text in hand rules a line out before the rope is read again.
-        if markdown::is_table_row(&line)
-            && let Some((span, role)) = tables.locate(ctx.rope, line_no)
-        {
+        if table_row && let Some((span, role)) = tables.locate(ctx.rope, line_no) {
             carry.list_depth = None;
             // A table cell wraps against its source, so a row's height is the same
             // revealed or not and there is nothing for a reveal to reflow.
@@ -2468,6 +2469,7 @@ fn lay_line(
             return Laid {
                 height,
                 wrap_extra: 0,
+                table_row,
             };
         }
         if let Some(link) = markdown::standalone_image(&line)
@@ -2505,6 +2507,7 @@ fn lay_line(
                 return Laid {
                     height: y - box_top,
                     wrap_extra: 0,
+                    table_row,
                 };
             }
         }
@@ -2658,6 +2661,7 @@ fn lay_line(
     Laid {
         height: y - box_top,
         wrap_extra: reveal_rows as i32 * metrics.line_height,
+        table_row,
     }
 }
 
@@ -2730,6 +2734,8 @@ struct LineRec {
     /// with the carry state in hand, so a `#` inside a code fence reads as the
     /// code it is. [`crate::fold`] resolves heading sections from this.
     heading: u8,
+    /// Whether the line carries an unescaped pipe, so a table can reach across it.
+    table_row: bool,
 }
 
 /// What is revealed right now, on top of the base [`LineIndex`] geometry: the
@@ -2868,6 +2874,7 @@ impl LineIndex {
             fence_in: carry_in.fence.map_or(0, |f| f.packed()),
             depth_in: carry_in.list_depth.map_or(-1, |d| d as i16),
             heading: heading_level,
+            table_row: laid.table_row,
         }
     }
 
@@ -3035,7 +3042,8 @@ impl LineIndex {
     /// from the first changed line until the carry state entering a line re-syncs
     /// with the old index past the changed text: from there on, identical text fed
     /// identical state yields identical records, so the untouched tail is reused
-    /// (only its position shifts, recomputed by `from_recs`). A change that never
+    /// (only its position shifts, recomputed by `from_recs`). A table's rows share
+    /// their columns, so an edit to one re-measures them all. A change that never
     /// re-syncs (an unterminated fence flipping every following line) re-measures to
     /// EOF, exactly as a full rebuild would. If `prev` does not match this index,
     /// it falls back to a full rebuild.
@@ -3078,6 +3086,16 @@ impl LineIndex {
         let delta = new_n as isize - old_n as isize;
         // First line of the unchanged suffix; re-measurement may converge here.
         let resync = new_n - back;
+        // Rows above the edit belong to its table when the edited line is a row, or
+        // was one.
+        let was_row = |line: usize| self.recs.get(line).is_some_and(|rec| rec.table_row);
+        let below_row = front > 0 && was_row(front - 1);
+        let front = if below_row && (was_row(front) || crate::table::row_has_pipe(new, front)) {
+            let above = self.recs[..front].iter().rposition(|rec| !rec.table_row);
+            above.map_or(0, |line| line + 1)
+        } else {
+            front
+        };
 
         let (fence, list_depth) = self.entry_state(front);
         let mut carry = LineCarry::new(fence, list_depth);
@@ -3088,13 +3106,16 @@ impl LineIndex {
         let mut i = front;
         let converge_old = loop {
             let old_i = i as isize - delta;
-            // Converge only once past the changed text (i in the suffix) and the
-            // incoming carry state matches the old index there; then the rest is
-            // provably identical and reused.
+            // Converge only once past the changed text (i in the suffix), clear of a
+            // table that reaches up into it, and with the incoming carry state the old
+            // index has there; then the rest is provably identical and reused.
             if i >= resync && old_i >= front as isize && (old_i as usize) < old_n {
-                let old_state = self.entry_state(old_i as usize);
-                if carry.pair() == old_state {
-                    break old_i as usize;
+                let old_i = old_i as usize;
+                let joins_table = was_row(old_i)
+                    && (mid.last().is_some_and(|rec| rec.table_row)
+                        || (old_i > 0 && was_row(old_i - 1)));
+                if !joins_table && carry.pair() == self.entry_state(old_i) {
+                    break old_i;
                 }
             }
             if i >= new_n {
@@ -5368,6 +5389,47 @@ mod tests {
             );
             assert_eq!(index.tops, rebuilt.tops, "prefix sums after {needle:?}");
         }
+    }
+
+    #[test]
+    fn an_edit_in_a_table_re_measures_every_row_it_reaches() {
+        // Each pair is one edit, checked in both directions.
+        let f = fonts();
+        let no_images = ImageStore::new(None);
+        let w = 300;
+        let long = "a cell long enough to wrap in its own column";
+        let table = format!("| a | b |\n| - | - |\n| 1 | {long} |\n| 2 | 3 |");
+        let edits = [
+            // The delimiter row makes or breaks the table.
+            (table.clone(), table.replace("| - | - |", "| - | x |")),
+            // A cell takes width from the other rows' columns.
+            (
+                table.clone(),
+                table.replace("| 2 |", "| 2 and a good deal more |"),
+            ),
+            // The last row leaves the table.
+            (table.clone(), table.replace("| 2 | 3 |", "2 3")),
+            // A blank line cuts the table in two.
+            (table.clone(), table.replace("- |\n", "- |\n\n")),
+            (table.clone(), table.replace("| b |\n", "| b |\n\n")),
+            // The header row goes.
+            (table.clone(), table.replace("| a | b |\n", "")),
+        ];
+        let mut stale = Vec::new();
+        for (one, other) in &edits {
+            for (before, after) in [(one, other), (other, one)] {
+                let prev = Rope::from_str(&format!("above\n\n{before}\nbelow\n"));
+                let next = Rope::from_str(&format!("above\n\n{after}\nbelow\n"));
+                let mut index = LineIndex::build(&f, &prev, w, BODY, &no_images, Scale::ONE);
+                let ctx = LayoutCtx::for_index(&f, &next, w, BODY, &no_images, Scale::ONE);
+                index.update(&ctx, &prev);
+                let rebuilt = LineIndex::build(&f, &next, w, BODY, &no_images, Scale::ONE);
+                if index.recs != rebuilt.recs || index.tops != rebuilt.tops {
+                    stale.push(format!("{before:?} -> {after:?}"));
+                }
+            }
+        }
+        assert!(stale.is_empty(), "stale after:\n{}", stale.join("\n"));
     }
 
     #[test]

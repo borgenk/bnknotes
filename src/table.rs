@@ -48,7 +48,7 @@ fn line_text(rope: &Rope, line: usize) -> Cow<'_, str> {
 /// walks to both ends of the run, so it reads the rope's own bytes: a line inside
 /// one leaf is a borrow, and one that straddles feeds its chunks to the same
 /// predicate rather than being copied out.
-fn row_has_pipe(rope: &Rope, line: usize) -> bool {
+pub fn row_has_pipe(rope: &Rope, line: usize) -> bool {
     let (s, e) = rope.line_content_range(line);
     let slice = rope.slice(s..e);
     match slice.as_str() {

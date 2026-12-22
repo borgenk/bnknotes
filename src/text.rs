@@ -697,10 +697,9 @@ impl TextBuffer {
 
     /// Nest the cursor's list item one level deeper, or `outdent` it one level
     /// shallower, by adding or removing one indentation unit of leading spaces.
-    /// Indenting is capped one level past the preceding item, so a nested item
-    /// always has a parent above it. The cursor rides with the text so the editing
-    /// position is preserved. Returns whether the buffer changed.
-    pub fn nest_list_item(&mut self, outdent: bool) -> bool {
+    /// Indenting stops at level `deepest`. The cursor rides with the text so the
+    /// editing position is preserved. Returns whether the buffer changed.
+    pub fn nest_list_item(&mut self, outdent: bool, deepest: usize) -> bool {
         if self.locked {
             return false;
         }
@@ -719,10 +718,7 @@ impl TextBuffer {
             }
             -(remove as i64)
         } else {
-            // Cap one past the preceding item, so an item never nests without a
-            // parent above it.
-            let cap = self.prev_list_depth(line_idx).map_or(0, |d| d + 1);
-            if cur_indent / unit >= cap {
+            if cur_indent / unit >= deepest {
                 return false;
             }
             unit as i64
@@ -831,23 +827,6 @@ impl TextBuffer {
         } else {
             SOFT_TAB.len()
         }
-    }
-
-    /// The nesting depth of the nearest list item above line `line_idx`, skipping
-    /// blank lines; `None` if a non-list line (or the buffer top) comes first.
-    fn prev_list_depth(&self, line_idx: usize) -> Option<usize> {
-        let mut i = line_idx;
-        while i > 0 {
-            i -= 1;
-            let (ls, le) = self.text.line_content_range(i);
-            let line = self.text.byte_slice(ls..le);
-            if line.trim().is_empty() {
-                continue;
-            }
-            return is_list(&line)
-                .then(|| markdown::leading_indent(&line) / markdown::LIST_INDENT_SPACES);
-        }
-        None
     }
 
     /// The line-start byte offsets of a list item's subtree: the line at
@@ -2256,7 +2235,7 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("- [ ] a\n- [x] b");
         assert!(b.cursor_on_list_item(), "a task line is a list item");
-        assert!(b.nest_list_item(false));
+        assert!(b.nest_list_item(false, 1));
         assert_eq!(b.text(), "- [ ] a\n  - [x] b");
     }
 
@@ -3407,16 +3386,16 @@ mod tests {
         b.insert_str("- a\n- b"); // cursor ends on the second item
         assert!(b.cursor_on_list_item());
         // Tab nests "- b" under "- a".
-        assert!(b.nest_list_item(false));
+        assert!(b.nest_list_item(false, 1));
         assert_eq!(b.text(), "- a\n  - b");
-        // Tab again is capped: a depth-2 child has no depth-1 parent.
-        assert!(!b.nest_list_item(false));
+        // Tab again is capped at the deepest level given.
+        assert!(!b.nest_list_item(false, 1));
         assert_eq!(b.text(), "- a\n  - b");
         // Shift+Tab outdents it back to the top level.
-        assert!(b.nest_list_item(true));
+        assert!(b.nest_list_item(true, 1));
         assert_eq!(b.text(), "- a\n- b");
         // Shift+Tab at depth 0 has nothing to remove.
-        assert!(!b.nest_list_item(true));
+        assert!(!b.nest_list_item(true, 1));
     }
 
     #[test]
@@ -3425,10 +3404,10 @@ mod tests {
         b.insert_str("- a\n  - b\n    - c"); // a > b > c, each one deeper
         b.set_cursor(8, false); // on the middle item "  - b"
         // Outdenting b carries its child c along, so c stays nested under b.
-        b.nest_list_item(true);
+        b.nest_list_item(true, 1);
         assert_eq!(b.text(), "- a\n- b\n  - c");
         // Indenting b again carries c back down: the subtree moves as a unit.
-        b.nest_list_item(false);
+        b.nest_list_item(false, 1);
         assert_eq!(b.text(), "- a\n  - b\n    - c");
     }
 
@@ -3437,7 +3416,7 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("- a\n- item");
         let before = b.cursor();
-        b.nest_list_item(false); // inserts two spaces at the line start
+        b.nest_list_item(false, 1); // inserts two spaces at the line start
         assert_eq!(
             b.cursor(),
             before + 2,

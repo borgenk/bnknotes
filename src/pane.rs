@@ -3288,6 +3288,19 @@ impl EditorPane {
         self.text.enter()
     }
 
+    /// Tab on a list item: nest it one level deeper, or `outdent` it. It goes no
+    /// deeper than the layout would still draw it as an item.
+    pub(crate) fn nest_list_item(&mut self, fonts: &Fonts, rect: Rect, outdent: bool) -> bool {
+        self.ensure_index(fonts, rect);
+        let rope = self.text.rope();
+        let line = rope.byte_to_line(self.text.cursor());
+        let deepest = self
+            .line_index
+            .as_ref()
+            .map_or(0, |index| index.deepest_nesting(rope, line));
+        self.text.nest_list_item(outdent, deepest)
+    }
+
     /// One of the delete keys. On a selected picture any of them removes the
     /// picture with its line. From a neighboring line, a delete that would reach a
     /// collapsed picture's line stops at the line break, and with nothing left to

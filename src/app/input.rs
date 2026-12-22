@@ -122,7 +122,7 @@ fn apply_editor_action(
             } else if ed.text.selection_spans_lines() {
                 ed.text.indent_block(extend)
             } else if ed.text.cursor_on_list_item() {
-                ed.text.nest_list_item(extend)
+                ed.nest_list_item(fonts, rect, extend)
             } else if extend {
                 ed.text.indent_block(true)
             } else {
@@ -2454,6 +2454,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use crate::app::input::*;
+    use crate::layout::Gutter;
     use crate::markdown;
     use crate::render::image::{Image, ImageStore};
     use crate::scale::Scale;
@@ -2500,6 +2501,61 @@ mod tests {
         let layout = ed.layout_cache.as_ref().expect("a built layout");
         let rows: Vec<_> = layout.lines().iter().filter(|l| l.start == ls).collect();
         rows.len() == 1 && rows[0].image.is_some()
+    }
+
+    #[test]
+    fn tab_nests_an_item_where_the_item_above_is_still_open() {
+        let nested = |between: &str| {
+            let text = format!("- a\n{between}\n- b");
+            let (mut ed, fonts, rect) = pane(&text, text.len());
+            // The second press has no parent to nest under.
+            press(
+                &mut ed,
+                &fonts,
+                rect,
+                false,
+                &[KeyAction::Tab, KeyAction::Tab],
+            );
+            let nested = ed.text.text() == format!("- a\n{between}\n  - b");
+            assert!(nested || ed.text.text() == text, "{between:?}");
+            ed.ensure_layout(&fonts, rect);
+            let layout = ed.layout_cache.as_ref().expect("a built layout");
+            let row = layout.lines().last().expect("the item's row");
+            assert_eq!(row.gutter, Gutter::Bullet, "drawn as an item: {between:?}");
+            nested
+        };
+        for between in [
+            "  text",
+            "\n  text",
+            "  ```\n  x\n  ```",
+            "  ```yaml\n  - x: 1\n    - y: 2\n  ```",
+            "  - c\n    ```\n    unclosed",
+        ] {
+            assert!(nested(between), "{between:?} is part of the item above");
+        }
+        for between in [
+            "text",
+            "```\nx\n```",
+            "  | a | b |\n  | - | - |",
+            "  ![x](cat.png)",
+            "  ```\n  unclosed",
+        ] {
+            assert!(!nested(between), "{between:?} leaves nothing to nest under");
+        }
+    }
+
+    #[test]
+    fn tab_indents_a_list_marker_in_code_with_no_parent_above_it() {
+        for (before, line) in [
+            ("```yaml\nkey:\n", "- x"),
+            ("- a\n  ```yaml\n  key:\n", "  - x"),
+            ("---\ntags:\n", "- x\n---"),
+        ] {
+            let text = format!("{before}{line}");
+            let (mut ed, fonts, rect) = pane(&text, before.len());
+            press(&mut ed, &fonts, rect, false, &[KeyAction::Tab]);
+            assert_eq!(ed.text.text(), format!("{before}  {line}"));
+        }
     }
 
     #[test]

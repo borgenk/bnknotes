@@ -3225,6 +3225,21 @@ impl LineIndex {
             .map_or((0, -1), |rec| (rec.fence_in, rec.depth_in))
     }
 
+    /// The deepest level the list item on `line` can nest to and still be an item:
+    /// one past the item open above it, and not into a block left open there. A list
+    /// marker in a code block or frontmatter is text, which nothing limits.
+    pub fn deepest_nesting(&self, rope: &Rope, line: usize) -> usize {
+        let (fence, list_depth) = self.entry_state(line);
+        let mut carry = LineCarry::new(fence, list_depth);
+        let (start, end) = rope.line_content_range(line);
+        let block_item = fence.and_then(|fence| carry.fence_item(fence));
+        carry.end_dedented_fence(&rope.slice(start..end).as_cow());
+        if carry.fence.is_some() || self.frontmatter.is_some_and(|end| line < end) {
+            return usize::MAX;
+        }
+        block_item.unwrap_or(carry.list_depth.map_or(0, |depth| depth + 1))
+    }
+
     /// How many logical lines the document's frontmatter block covers, if it has
     /// one: lines `0..end` are raw metadata. Recorded at build time so the fold
     /// resolution and the layout agree on one answer.
@@ -6838,7 +6853,7 @@ mod tests {
         let mut buf = crate::text::TextBuffer::new();
         buf.insert_str("- a\n  - b\n    - c");
         buf.set_cursor(8, false); // on the middle item "  - b"
-        buf.nest_list_item(true); // Shift+Tab: outdent b
+        buf.nest_list_item(true, 0); // Shift+Tab: outdent b
         let l = Layout::build(&f, buf.rope(), LEFT, TOP, 1_000_000, BODY, (0, 0));
         let third = &l.lines()[2];
         assert_eq!(

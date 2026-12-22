@@ -241,6 +241,20 @@ pub fn leading_indent(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ').count()
 }
 
+/// The column the text of `line` starts at, a tab reaching the next multiple of
+/// four.
+pub fn indent_columns(line: &str) -> usize {
+    let mut columns = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => columns += 1,
+            b'\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+    }
+    columns
+}
+
 /// Marker length if `line` is a bullet item: optional leading indentation (for
 /// nesting), then `-`, `+`, or `*` followed by a space. The returned length spans
 /// the indentation and the marker. The space is required, so `*italic*` is not

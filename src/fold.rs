@@ -220,7 +220,7 @@ struct HiddenSpan {
     /// The cross-line carry entering `end` (packed fence, list depth), so a
     /// windowed layout that jumps this span resumes in the state the skipped lines
     /// would have left it. Without it a fence opened inside a fold would leak.
-    exit: (u16, i16),
+    exit: (u32, i16),
     hide: Hide,
 }
 
@@ -331,7 +331,7 @@ impl FoldMap {
 
     /// The end of the span hiding `line`, with the carry state entering it, for a
     /// layout walk that needs to jump the whole run at once.
-    pub fn skip_from(&self, line: usize) -> Option<(usize, (u16, i16))> {
+    pub fn skip_from(&self, line: usize) -> Option<(usize, (u32, i16))> {
         self.span_containing(line).map(|s| (s.end, s.exit))
     }
 

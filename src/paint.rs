@@ -5,8 +5,8 @@ use crate::config::{Vault, VaultKind};
 use crate::confirm::Confirm;
 use crate::find::{self, FindState};
 use crate::layout::{
-    CellLine, Gutter, Layout, TABLE_BORDER, TABLE_CELL_PAD_Y, TableRow, aligned_x, cell_line_top,
-    face_key, image_button_rect, is_code_marker, row_max_lines,
+    CellLine, Gutter, Layout, TABLE_BORDER, TABLE_CELL_PAD_Y, TableRow, VisualLine, aligned_x,
+    cell_line_top, face_key, image_button_rect, is_code_marker, row_max_lines,
 };
 use crate::markdown;
 use crate::menu::{Menu, MenuLayout};
@@ -3182,8 +3182,8 @@ impl<'a> Painter<'a> {
     }
 
     /// Block backgrounds paint first, beneath both the selection highlight and the
-    /// text: a fenced code block sits on a full-width tinted panel, one line box
-    /// tall so consecutive lines tile into a continuous block, and that panel must
+    /// text: a fenced code block sits on a tinted panel that runs to the column's
+    /// right edge, one line box tall so consecutive lines tile, and that panel must
     /// sit behind the selection rather than cover it (otherwise a selection inside
     /// the block would vanish). A collapsed fence row still paints, so an unfocused
     /// block keeps blank top and bottom rows that read as vertical padding. The
@@ -3198,15 +3198,20 @@ impl<'a> Painter<'a> {
             }
             let m = self.fonts.metrics(line.size);
             let Some(rect) = self.screen(Rect {
-                x: self.left,
+                x: self.left + line.panel_inset,
                 y: line.baseline - m.ascent,
-                w: panel_w,
+                w: (panel_w - line.panel_inset).max(0),
                 h: m.line_height,
             }) else {
                 continue;
             };
-            let first = i == 0 || !lines[i - 1].code_block;
-            let last = i + 1 >= lines.len() || !lines[i + 1].code_block;
+            // A row of the same panel. Blocks that touch at different insets are
+            // two panels.
+            let joins = |other: Option<&VisualLine>| {
+                other.is_some_and(|l| l.code_block && l.panel_inset == line.panel_inset)
+            };
+            let first = !joins(i.checked_sub(1).and_then(|above| lines.get(above)));
+            let last = !joins(lines.get(i + 1));
             self.list.push(DrawCmd::RoundRect {
                 rect,
                 color: CODE_BG,
@@ -6733,6 +6738,48 @@ mod tests {
             assert!(texts.contains(cell), "cell {cell:?} drawn, got {texts:?}");
         }
         assert!(!texts.contains('|'), "the pipes are not drawn");
+    }
+
+    #[test]
+    fn a_list_items_code_panel_runs_from_the_items_text_to_the_columns_edge() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        // The block in the item is left open, so the fence at the margin ends it and
+        // the two panels touch.
+        let src = "- a\n  b\n  ```\n  x\n```\ny\n```";
+        let rope = Rope::from_str(src);
+        let (w, h) = (600, 300);
+        let wrap = w - 2 * MARGIN;
+        let layout = Layout::build(&fonts, &rope, MARGIN, MARGIN, wrap, FONT_SIZE, (0, 0));
+        let list = build_display_list(&fonts, &layout, &rope, &paint_params(w, h));
+        let rows: Vec<(i32, i32, bool, bool)> = list
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::RoundRect {
+                    rect,
+                    color,
+                    corners,
+                    ..
+                } if *color == CODE_BG => Some((
+                    rect.x,
+                    rect.x + rect.w,
+                    corners.top_left,
+                    corners.bottom_left,
+                )),
+                _ => None,
+            })
+            .collect();
+        let (text, _, _) = layout.caret(&fonts, &rope, src.find('b').unwrap());
+        let right = MARGIN + wrap;
+        assert_eq!(
+            rows,
+            [
+                (text, right, true, false),
+                (text, right, false, true),
+                (MARGIN, right, true, false),
+                (MARGIN, right, false, false),
+                (MARGIN, right, false, true),
+            ]
+        );
     }
 
     #[test]

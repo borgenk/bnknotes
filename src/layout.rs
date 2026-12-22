@@ -60,10 +60,14 @@
 //! boundaries: a ``` line opens a block and a later ``` closes it, and every line
 //! between is code, not markdown. So `build` carries a fence flag down the loop,
 //! and a line inside a fence (`VisualLine::code_block`) skips the inline pass
-//! entirely, rendering in the distinct code face on a full-width padded panel.
-//! The ``` fence lines hide their backticks off the cursor's line, like a heading
-//! hides its `#`, so an unfocused block reads without visible fences; the panel
-//! still draws those rows, leaving blank top and bottom padding.
+//! entirely, rendering in the distinct code face on a padded panel as wide as the
+//! column. The ``` fence lines hide their backticks off the cursor's line, like a
+//! heading hides its `#`, so an unfocused block reads without visible fences; the
+//! panel still draws those rows, leaving blank top and bottom padding.
+//!
+//! A fence indented under a list item belongs to the item: its panel starts at the
+//! item's text, the item's indentation is drawn left of the code, and the block
+//! also ends at a line indented less than that text.
 
 use std::ops::Range;
 
@@ -172,9 +176,12 @@ pub struct VisualLine {
     /// on ordinary lines and on the cursor's own line (which shows its raw marker).
     pub gutter: Gutter,
     /// True for a line inside a fenced code block (the ``` fences and the code
-    /// between them). It is drawn on a full-width tinted panel and its text is
-    /// not parsed as inline markdown.
+    /// between them). It is drawn on a tinted panel and its text is not parsed as
+    /// inline markdown.
     pub code_block: bool,
+    /// Pixels a code line's panel starts past the layout's left edge: where the
+    /// fence's indentation puts it in a list item, else 0.
+    pub panel_inset: i32,
     /// The ATX heading level (1..=6) if this line is a heading, else `None`. The
     /// app colors heading text by level, and the pixel `size` already carries the
     /// heading's scale.
@@ -233,6 +240,7 @@ impl VisualLine {
             indent: 0,
             gutter: Gutter::None,
             code_block: false,
+            panel_inset: 0,
             heading: None,
             fold: None,
             task: None,
@@ -756,33 +764,46 @@ impl LogicalLine {
     }
 }
 
-/// An open code fence carried across the lines of its block: how many backticks
-/// opened it (a close needs at least as many) and the language its info string
-/// selected, so every line inside is highlighted the same way.
+/// An open code fence carried across the lines of its block. A count past its
+/// field's range is held at the maximum.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fence {
-    ticks: usize,
+    /// How many backticks opened it. A close needs at least as many.
+    ticks: u8,
+    /// The language its info string selected, which every line is highlighted in.
     lang: crate::syntax::Lang,
+    /// Its leading spaces under a list item, which are the item's, not the code's.
+    indent: u16,
 }
 
 impl Fence {
-    /// Pack the fence into the line index's `u16` carry: ticks in the low byte,
-    /// language in the high byte. Ticks are never zero inside a fence, so a zero
-    /// packed value cleanly means "no open fence".
-    fn packed(self) -> u16 {
-        (self.ticks as u16 & 0xff) | ((self.lang as u16) << 8)
+    /// Pack the fence into the line index's `u32` carry: ticks in the low byte, then
+    /// the language, then the indentation. Ticks are never zero inside a fence, so a
+    /// zero packed value cleanly means "no open fence".
+    fn packed(self) -> u32 {
+        let [low, high] = self.indent.to_le_bytes();
+        u32::from_le_bytes([self.ticks, self.lang as u8, low, high])
     }
 
     /// The fence a non-zero packed carry value describes.
-    fn unpack(packed: u16) -> Option<Self> {
+    fn unpack(packed: u32) -> Option<Self> {
+        let [ticks, lang, low, high] = packed.to_le_bytes();
         (packed != 0).then(|| Fence {
-            ticks: (packed & 0xff) as usize,
-            lang: crate::syntax::Lang::from_u8((packed >> 8) as u8),
+            ticks,
+            lang: crate::syntax::Lang::from_u8(lang),
+            indent: u16::from_le_bytes([low, high]),
         })
+    }
+
+    /// How many leading bytes of a line in the block are the list item's
+    /// indentation. A line indented less than the fence has only what is there.
+    fn item_indent(self, line: &str) -> usize {
+        markdown::leading_indent(line).min(usize::from(self.indent))
     }
 }
 
-/// Cross-line parser state for constructs that carry over logical lines.
+/// Cross-line parser state for constructs that carry over logical lines. A fence
+/// open together with a list is inside one of its items.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct LineCarry {
     fence: Option<Fence>,
@@ -796,7 +817,7 @@ impl LineCarry {
 
     /// The carry in the form [`LineIndex::entry_packed`] hands back, so a build
     /// that jumps a folded span resumes in the state its lines would have left.
-    fn from_packed((fence, depth): (u16, i16)) -> Self {
+    fn from_packed((fence, depth): (u32, i16)) -> Self {
         Self {
             fence: Fence::unpack(fence),
             list_depth: (depth >= 0).then_some(depth as usize),
@@ -805,6 +826,46 @@ impl LineCarry {
 
     fn pair(self) -> (Option<Fence>, Option<usize>) {
         (self.fence, self.list_depth)
+    }
+
+    /// Open the block `line` starts, if it is a fence: one at the margin, which ends
+    /// any list, or one indented under an open list, which leaves the list as it is.
+    fn open_fence(&mut self, line: &str) -> Option<Fence> {
+        let indent = markdown::leading_indent(line);
+        let in_item = indent >= markdown::LIST_INDENT_SPACES && self.list_depth.is_some();
+        if indent > 0 && !in_item {
+            return None;
+        }
+        let ticks = markdown::opens_code_fence(&line[indent..])?;
+        if !in_item {
+            self.list_depth = None;
+        }
+        let fence = Fence {
+            ticks: u8::try_from(ticks).unwrap_or(u8::MAX),
+            lang: crate::syntax::Lang::from_info(&line[indent + ticks..]),
+            indent: u16::try_from(indent).unwrap_or(u16::MAX),
+        };
+        self.fence = Some(fence);
+        Some(fence)
+    }
+
+    /// The depth of the list item `fence` is in, the deepest open one whose text it
+    /// reaches, or `None` for a fence at the margin.
+    fn fence_item(self, fence: Fence) -> Option<usize> {
+        let levels = usize::from(fence.indent) / markdown::LIST_INDENT_SPACES;
+        Some(self.list_depth?.min(levels.checked_sub(1)?))
+    }
+
+    /// End a list item's open block at a `line` whose text starts left of the
+    /// item's: it is markdown again, with the list still open. A blank line stays
+    /// in the block.
+    fn end_dedented_fence(&mut self, line: &str) {
+        if let Some(depth) = self.fence.and_then(|fence| self.fence_item(fence))
+            && markdown::indent_columns(line) < (depth + 1) * markdown::LIST_INDENT_SPACES
+            && !line.trim().is_empty()
+        {
+            self.fence = None;
+        }
     }
 }
 
@@ -2034,6 +2095,8 @@ struct LineClass {
     /// Pixels the block marker reserves past its glyphs: a task's column pad from
     /// task_column_pad, zero on every other line.
     column_pad: u16,
+    /// Where a code line's panel starts ([`VisualLine::panel_inset`]).
+    panel_inset: i32,
 }
 
 impl LineClass {
@@ -2087,16 +2150,17 @@ impl LineClass {
     }
 
     /// The left inset shared by every segment, and how much it narrows the wrap
-    /// width: a code block pads both sides inside its panel; a list item shifts
-    /// right by a small indent (one side only).
-    fn seg_pad_and_wrap_reduce(&self, scale: Scale) -> (i32, i32) {
+    /// width: a code block pads both sides inside its panel and hangs a list item's
+    /// indentation left of the code; a list item shifts right by a small indent.
+    fn seg_pad_and_wrap_reduce(&self, fonts: &Fonts, line: &str, scale: Scale) -> (i32, i32) {
         if self.code_block {
             let pad = scale.px(CODE_PAD_X);
-            (pad, 2 * pad)
+            let left = self.panel_inset + pad - self.marker_hang(fonts, line);
+            (left, left + pad)
         } else if self.is_list() || self.list_continuation {
             // A continuation takes the same left indent as its item, so its own
             // leading spaces then carry the text under the item's content.
-            let pad = scale.px(LIST_INDENT) + self.list_depth as i32 * scale.px(LIST_NEST_INDENT);
+            let pad = list_inset(self.list_depth, scale);
             (pad, pad)
         } else {
             (0, 0)
@@ -2111,11 +2175,8 @@ impl LineClass {
     /// unbounded, so a deeper one wraps at the list indent, where its rows keep
     /// room for whole words.
     fn block_indent(&self, fonts: &Fonts, line: &str, wrap_width: i32) -> i32 {
-        let face = fonts.face(self.size, FontStyle::Regular);
-        if self.block_persists && self.block_marker > 0 {
-            let marker = shape::text_advance(face, &line[..self.block_marker]).round() as i32;
-            marker + i32::from(self.column_pad)
-        } else if self.list_continuation {
+        if self.list_continuation {
+            let face = fonts.face(self.size, FontStyle::Regular);
             let spaces = markdown::leading_indent(line);
             let hang = shape::text_advance(face, &line[..spaces]).round() as i32;
             if wrap_width > 0 && 2 * hang > wrap_width {
@@ -2124,9 +2185,24 @@ impl LineClass {
                 hang
             }
         } else {
-            0
+            self.marker_hang(fonts, line)
         }
     }
+
+    /// The width of a block marker that persists, its column pad included, else 0.
+    fn marker_hang(&self, fonts: &Fonts, line: &str) -> i32 {
+        if !self.block_persists || self.block_marker == 0 {
+            return 0;
+        }
+        let face = fonts.face(self.size, FontStyle::Regular);
+        let marker = shape::text_advance(face, &line[..self.block_marker]).round() as i32;
+        marker + i32::from(self.column_pad)
+    }
+}
+
+/// The left inset of a list item at `depth`, before its marker.
+fn list_inset(depth: usize, scale: Scale) -> i32 {
+    scale.px(LIST_INDENT) + depth as i32 * scale.px(LIST_NEST_INDENT)
 }
 
 /// Where a task item's label starts, in pixels from the start of its block marker:
@@ -2180,54 +2256,21 @@ fn classify_line(
         // carries into the document below, which starts fresh past the block.
         carry.fence = None;
         carry.list_depth = None;
-        code_block_spans_into(line, false, crate::syntax::Lang::Yaml, &mut pool.spans);
-        LineClass {
-            style: markdown::LineStyle::Body,
-            size: markdown::code_size(ctx.body_size),
-            block_marker: 0,
-            block_persists: false,
-            revealed: true,
-            code_block: true,
-            list_depth: 0,
-            list_continuation: false,
-            column_pad: 0,
-        }
+        code_block_spans_into(line, 0, false, crate::syntax::Lang::Yaml, &mut pool.spans);
+        code_line_class(ctx, 0, 0, true)
     } else if let Some(fence) = carry.fence {
         // Inside a fence: literal code, not markdown. Only a delimiter line has
         // backticks to hide, and it reveals them on the cursor's own line.
-        carry.list_depth = None;
-        let delimiter = markdown::closes_code_fence(line, fence.ticks);
+        let code = &line[fence.item_indent(line)..];
+        let delimiter = markdown::closes_code_fence(code, usize::from(fence.ticks));
         if delimiter {
             carry.fence = None;
         }
-        code_block_spans_into(line, delimiter, fence.lang, &mut pool.spans);
-        LineClass {
-            style: markdown::LineStyle::Body,
-            size: markdown::code_size(ctx.body_size),
-            block_marker: 0,
-            block_persists: false,
-            revealed: !delimiter || on_line,
-            code_block: true,
-            list_depth: 0,
-            list_continuation: false,
-            column_pad: 0,
-        }
-    } else if let Some(ticks) = markdown::opens_code_fence(line) {
-        carry.list_depth = None;
-        let lang = crate::syntax::Lang::from_info(&line[ticks..]);
-        carry.fence = Some(Fence { ticks, lang });
-        code_block_spans_into(line, true, lang, &mut pool.spans);
-        LineClass {
-            style: markdown::LineStyle::Body,
-            size: markdown::code_size(ctx.body_size),
-            block_marker: 0,
-            block_persists: false,
-            revealed: on_line,
-            code_block: true,
-            list_depth: 0,
-            list_continuation: false,
-            column_pad: 0,
-        }
+        let item = carry.fence_item(fence);
+        fence_line(ctx, line, on_line, delimiter, fence, item, pool)
+    } else if let Some(fence) = carry.open_fence(line) {
+        let item = carry.fence_item(fence);
+        fence_line(ctx, line, on_line, true, fence, item, pool)
     } else {
         // Ordinary markdown. Resolve list nesting across lines: an item deeper than
         // one past the previous item has no parent and renders as body.
@@ -2250,7 +2293,54 @@ fn classify_line(
             list_depth: carry.list_depth.unwrap_or(0),
             list_continuation: continuation,
             column_pad,
+            panel_inset: 0,
         }
+    }
+}
+
+/// Classify one line of a fenced block (`delimiter` on a ``` line) and fill
+/// `pool.spans`. In a list item the panel starts as far in as the fence, except that
+/// one past half the column stays at the list indent and draws its spaces as code.
+fn fence_line(
+    ctx: &LayoutCtx,
+    line: &str,
+    on_line: bool,
+    delimiter: bool,
+    fence: Fence,
+    item: Option<usize>,
+    pool: &mut LayoutScratch,
+) -> LineClass {
+    let (panel_inset, indent) = match item {
+        None => (0, 0),
+        Some(depth) => {
+            let list = list_inset(depth, ctx.scale);
+            let space = shape::text_advance(ctx.fonts.face(ctx.body_size, FontStyle::Regular), " ");
+            let hang = (space * f32::from(fence.indent)).round() as i32;
+            if ctx.wrap_width > 0 && 2 * hang > ctx.wrap_width - list {
+                (list, 0)
+            } else {
+                (list + hang, fence.item_indent(line))
+            }
+        }
+    };
+    code_block_spans_into(line, indent, delimiter, fence.lang, &mut pool.spans);
+    code_line_class(ctx, panel_inset, indent, !delimiter || on_line)
+}
+
+/// The class of a line drawn as code on a panel starting at `panel_inset`, its
+/// first `indent` bytes a list item's indentation.
+fn code_line_class(ctx: &LayoutCtx, panel_inset: i32, indent: usize, revealed: bool) -> LineClass {
+    LineClass {
+        style: markdown::LineStyle::Body,
+        size: markdown::code_size(ctx.body_size),
+        block_marker: indent,
+        block_persists: true,
+        revealed,
+        code_block: true,
+        list_depth: 0,
+        list_continuation: false,
+        column_pad: 0,
+        panel_inset,
     }
 }
 
@@ -2356,6 +2446,7 @@ fn lay_line(
     // may claim it: a YAML value carrying a `|` is not a table row, and one shaped
     // like `![alt](path)` is not a picture.
     let frontmatter = ctx.in_frontmatter(line_no);
+    carry.end_dedented_fence(&line);
     if carry.fence.is_none() && !frontmatter {
         // A table renders as a grid of widget rows: its delimiter row draws
         // nothing, and every other row is one table widget line. A table ends any
@@ -2433,6 +2524,7 @@ fn lay_line(
         size,
         revealed,
         code_block,
+        panel_inset,
         ..
     } = class;
     let metrics = ctx.fonts.metrics(size);
@@ -2464,7 +2556,7 @@ fn lay_line(
         .map(|_| ctx.folds.is_folded(line_no));
     let task = class.task();
     let rule = class.rule();
-    let (seg_pad, wrap_reduce) = class.seg_pad_and_wrap_reduce(ctx.scale);
+    let (seg_pad, wrap_reduce) = class.seg_pad_and_wrap_reduce(ctx.fonts, &line, ctx.scale);
     let line_wrap = if ctx.wrap_width > 0 {
         (ctx.wrap_width - wrap_reduce).max(1)
     } else {
@@ -2538,6 +2630,7 @@ fn lay_line(
             indent,
             gutter,
             code_block,
+            panel_inset,
             heading,
             fold: if k == 0 { fold } else { None },
             task,
@@ -2629,8 +2722,8 @@ struct LineRec {
     /// already has. The same overlay applies it, over the whole active range rather
     /// than its ends, since every line the range touches reveals.
     wrap_extra: i32,
-    /// Open code-fence backtick count entering this line (0 = not in a fence).
-    fence_in: u16,
+    /// The packed code fence open entering this line (0 = not in a fence).
+    fence_in: u32,
     /// List nesting depth entering this line (-1 = not in a list).
     depth_in: i16,
     /// ATX heading level 1..=6, or 0 on a line that is not a heading. Recorded
@@ -3111,7 +3204,8 @@ impl LineIndex {
     }
 
     /// The cross-line carry state entering logical line `line`: the open fence (its
-    /// backtick count and language) and the list nesting depth. Used to seed a
+    /// backtick count, language and indentation) and the list nesting depth. Used to
+    /// seed a
     /// mid-document window and to detect re-sync during an incremental update.
     fn entry_state(&self, line: usize) -> (Option<Fence>, Option<usize>) {
         match self.recs.get(line) {
@@ -3125,7 +3219,7 @@ impl LineIndex {
 
     /// [`Self::entry_state`] in its stored form, for a [`crate::fold::FoldMap`] to
     /// carry across a span it hides and hand back to the layout walk.
-    pub fn entry_packed(&self, line: usize) -> (u16, i16) {
+    pub fn entry_packed(&self, line: usize) -> (u32, i16) {
         self.recs
             .get(line)
             .map_or((0, -1), |rec| (rec.fence_in, rec.depth_in))
@@ -3302,33 +3396,44 @@ fn line_spans_into(
     }
 }
 
-/// Fill `out` with the spans of a line inside a fenced code block: a whole-line
-/// code run, or, on a fence delimiter line (the opening or closing ```), a
-/// whole-line marker run so the fence and any info string read as dimmed syntax.
-/// No inline parsing happens inside a code block. An empty line has no runs (the
-/// panel still draws). Reuses the pooled `out` buffer.
+/// Fill `out` with the spans of a line inside a fenced code block: a marker over
+/// the list item's `indent` bytes, then the code, or one more marker on a fence line
+/// (`delimiter`). An empty line has no runs (the panel still draws).
 fn code_block_spans_into(
     line: &str,
+    indent: usize,
     delimiter: bool,
     lang: crate::syntax::Lang,
     out: &mut Vec<markdown::Span>,
 ) {
     out.clear();
-    if line.is_empty() {
+    if indent > 0 {
+        out.push(markdown::Span {
+            start: 0,
+            end: indent,
+            kind: markdown::SpanKind::Marker,
+        });
+    }
+    if indent == line.len() {
         return;
     }
     if delimiter {
-        // The ``` fence line (with its info string) is one whole-line marker, drawn
-        // dimmed as syntax and hidden off the cursor's own line.
+        // The ``` fence with its info string is one marker, drawn dimmed as syntax
+        // and hidden off the cursor's own line.
         out.push(markdown::Span {
-            start: 0,
+            start: indent,
             end: line.len(),
             kind: markdown::SpanKind::Marker,
         });
     } else {
         // A code line is tokenized into colored spans; an unknown language yields
-        // a single plain span, the same flat look as before highlighting.
-        crate::syntax::lex_into(lang, line, out);
+        // a single plain span.
+        let base = out.len();
+        crate::syntax::lex_into(lang, &line[indent..], out);
+        for span in &mut out[base..] {
+            span.start += indent;
+            span.end += indent;
+        }
     }
 }
 
@@ -3964,6 +4069,7 @@ fn lay_table_row(
             indent: 0,
             gutter: Gutter::None,
             code_block: false,
+            panel_inset: 0,
             heading: None,
             fold: None,
             task: None,
@@ -4079,6 +4185,7 @@ fn build_cell(
         list_depth: 0,
         list_continuation: false,
         column_pad: 0,
+        panel_inset: 0,
     };
     let mut lines = Vec::new();
     for (ps, pe) in br_pieces(cell_text) {
@@ -4421,6 +4528,7 @@ mod tests {
         indent: i32,
         gutter: Gutter,
         code_block: bool,
+        panel_inset: i32,
         heading: Option<u8>,
         task: Option<bool>,
         rule: bool,
@@ -4460,6 +4568,7 @@ mod tests {
                 indent: v.indent,
                 gutter: v.gutter,
                 code_block: v.code_block,
+                panel_inset: v.panel_inset,
                 heading: v.heading,
                 task: v.task,
                 rule: v.rule,
@@ -4512,6 +4621,8 @@ mod tests {
         "> a quote long enough to wrap across a narrow column of pixels here now\n",
         "```\ncode line\nmore code\n```\nafter the fence\n",
         "```rust\nunterminated fence runs to EOF\nstill code\nand more\n",
+        "- a\n   ```rust\n   let long = \"enough to wrap in a narrow column of pixels\";\n\n  x\n   ```\n  - b\n    ```\n    y\n- c\n",
+        "# One\n- a\n  ```\n  # code\n  unterminated\n# Two\nprose\n",
         "---\n***\n___\n",
         "---\ntitle: Work log\ntags: [Notebooks/Work]\nlist: - not a bullet\n---\n\n# Monday\nran the numbers\n",
         "a\nb\nc\nd\ne\nf\ng\nh\n",
@@ -5219,6 +5330,9 @@ mod tests {
             ("intro", "INTRO"),                                  // in-line replace
             ("INTRO paragraph", "INTRO paragraph\nsecond line"), // insert a newline
             ("- beta\n", ""),                                    // delete a whole line
+            ("- alpha\n", "- alpha\n  ```\n  x\n  y\n"),         // open a fence in an item
+            ("  ```\n  x", "   ```\n  x"),                       // indent that fence further
+            ("  y\n", "  y\n  ```\n"),                           // close it
             ("```\nlet", "````\nlet"),                           // change the fence marker
             ("tail line\nlast", "taillast"),                     // join two lines
             ("# Title", "```\n# Title"),                         // open a fence: state to EOF
@@ -7289,6 +7403,138 @@ mod tests {
             rects[0].x > LEFT + CODE_PAD_X,
             "a mid-line start begins at the text"
         );
+    }
+
+    /// Which visual lines of `src` are code, with nothing revealed.
+    fn code_lines(f: &Fonts, src: &str) -> Vec<bool> {
+        let l = Layout::build(f, &rope(src), LEFT, TOP, 1_000_000, BODY, NO_REVEAL);
+        l.lines().iter().map(|line| line.code_block).collect()
+    }
+
+    #[test]
+    fn a_fence_indented_under_a_list_item_is_a_code_block() {
+        let f = fonts();
+        // Each fence sits where Shift+Enter puts the caret under that item, and the
+        // lines inside it would each be markdown outside one.
+        for (item, pad) in [
+            ("- a", "  "),
+            ("1. a", "   "),
+            ("- [ ] a", "      "),
+            ("10. a", "    "),
+        ] {
+            let src = format!("{item}\n{pad}```rust\n{pad}- x\n{pad}# y\n{pad}```\n  - b\n- c");
+            assert_eq!(
+                code_lines(&f, &src),
+                [false, true, true, true, true, false, false],
+                "{src:?}"
+            );
+            let l = Layout::build(&f, &rope(&src), LEFT, TOP, 1_000_000, BODY, NO_REVEAL);
+            let depths: Vec<i32> = l.lines()[5..].iter().map(|line| line.indent).collect();
+            assert_eq!(
+                depths,
+                [LIST_INDENT + LIST_NEST_INDENT, LIST_INDENT],
+                "the list is still open after the block: {src:?}"
+            );
+        }
+        // A block under the parent item keeps the nested list open too, as a line of
+        // text there does.
+        let src = "- a\n  - b\n  ```\n  x\n  ```\n    - c\n  - d";
+        let l = Layout::build(&f, &rope(src), LEFT, TOP, 1_000_000, BODY, NO_REVEAL);
+        let after: Vec<(Gutter, i32)> = l.lines()[5..]
+            .iter()
+            .map(|line| (line.gutter, line.indent - LIST_INDENT))
+            .collect();
+        assert_eq!(
+            after,
+            [
+                (Gutter::Bullet, 2 * LIST_NEST_INDENT),
+                (Gutter::Bullet, LIST_NEST_INDENT),
+            ]
+        );
+        // With no list open, an indented fence is text.
+        assert_eq!(code_lines(&f, "a\n  ```\n  x\n  ```"), [false; 4]);
+    }
+
+    #[test]
+    fn a_list_items_code_block_ends_at_a_line_left_of_the_items_text() {
+        let f = fonts();
+        // A blank line and a tab-indented one are still inside the item.
+        let open = "- a\n  ```\n  x\n\n\ty\n";
+        for (next, size) in [("- b", BODY), ("text", BODY), ("# h", h1_size())] {
+            let src = format!("{open}{next}\nafter");
+            assert_eq!(
+                code_lines(&f, &src),
+                [false, true, true, true, true, false, false],
+                "{src:?}"
+            );
+            let l = layout(&f, &rope(&src));
+            assert_eq!(l.lines()[5].size, size, "{next:?} is markdown again");
+        }
+        // The line that ends the block can itself be a table row.
+        let table = format!("{open}| a | b |\n| - | - |\n| 1 | 2 |");
+        let l = layout(&f, &rope(&table));
+        assert!(l.lines()[5].table.is_some(), "the header row is a table");
+
+        // A fence belongs to the deepest item whose text it reaches, so one under a
+        // nested item ends where that item does and one left of it does not.
+        assert_eq!(
+            code_lines(&f, "- a\n  - b\n    ```\n    x\n  y"),
+            [false, false, true, true, false]
+        );
+        assert_eq!(
+            code_lines(&f, "- a\n  - b\n  ```\n  x\n  y"),
+            [false, false, true, true, true]
+        );
+    }
+
+    #[test]
+    fn code_in_a_list_item_lines_up_past_the_items_indentation() {
+        let f = fonts();
+        // The fence is one space deeper than the item needs, and a line indented
+        // less than the fence still starts at the code's own left edge.
+        let src = "- a\n   b\n   ```\n   one\n  two\n     three\n   ```";
+        let r = rope(src);
+        let at = |needle: &str| src.find(needle).unwrap();
+        for active in [NO_REVEAL, (at("one"), at("one")), (0, src.len())] {
+            let l = Layout::build(&f, &r, LEFT, TOP, 1_000_000, BODY, active);
+            let x = |needle: &str| l.caret(&f, &r, at(needle)).0;
+            let code = x("b") + CODE_PAD_X;
+            assert!((x("one") - code).abs() <= 1, "code starts past the padding");
+            assert!((x("two") - code).abs() <= 1, "as does a shallower line");
+            let extra = shape::text_advance(f.code_face(markdown::code_size(BODY)), "  ");
+            assert!(
+                (x("three") - code - extra.round() as i32).abs() <= 1,
+                "spaces past the fence's own are the code's"
+            );
+            // The indentation is drawn, so each of its offsets has its own place.
+            let row = &l.lines()[3];
+            for off in row.start..=row.end {
+                let (x, _, _) = l.caret(&f, &r, off);
+                assert_eq!(l.offset_at(&f, &r, x as f32, row.baseline as f32), off);
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_code_in_a_list_item_stays_inside_the_panel() {
+        let f = fonts();
+        let words = "aaaa bbbb cccc dddd eeee ffff gggg";
+        let wrap = 200;
+        let face = f.code_face(markdown::code_size(BODY));
+        // Two spaces, and an indentation wider than the column can give up.
+        for spaces in [2, 40] {
+            let pad = " ".repeat(spaces);
+            let r = rope(&format!("- a\n{pad}```\n{pad}{words}"));
+            let l = Layout::build(&f, &r, LEFT, TOP, wrap, BODY, NO_REVEAL);
+            let rows = &l.lines()[2..];
+            assert!(rows.len() > 2, "the code wraps");
+            for row in &rows[1..] {
+                assert_eq!(row.indent, row.panel_inset + CODE_PAD_X);
+                let text = r.slice(row.start..row.end).as_cow().trim_end().to_string();
+                let right = row.indent as f32 + shape::text_advance(face, &text);
+                assert!(right <= (wrap - CODE_PAD_X) as f32, "{text:?} fits its row");
+            }
+        }
     }
 
     #[test]

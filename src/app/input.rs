@@ -11,7 +11,8 @@ use crate::menu::{Menu, MenuLayout};
 use crate::paint::{BannerButton, BarCtx, ConfirmLayout, conflict_banner_layout};
 use crate::palette::{Palette, PaletteLayout, Rows, Submit};
 use crate::pane::{
-    CaretAnim, Columns, DeleteKey, DiskConflict, EditorPane, Focus, Hit, ImagePress, SPLITTER,
+    CaretAnim, Columns, DeleteKey, DiskConflict, EditorPane, Focus, Hit, ImagePress, Opening,
+    SPLITTER,
 };
 use crate::paste::Modifiers;
 use crate::platform::error::{Error, Result};
@@ -1339,8 +1340,8 @@ impl State {
         if let Some(naming) = &mut self.tree.naming {
             naming.dragging = false;
         }
-        if let Some(path) = &end.tree_click {
-            self.tree_click(path);
+        if let Some((path, opening)) = &end.tree_click {
+            self.tree_click(path, *opening);
         }
         if let Some((from, dir)) = &end.tree_drop {
             self.drop_tree_entry(from, dir);
@@ -1498,9 +1499,9 @@ impl State {
     /// Open path as a tab in the last-focused content pane and focus it, or focus
     /// the tab already holding it. The tab shows at once and its text follows from
     /// the file lane.
-    pub(super) fn open_file(&mut self, path: &Path) {
+    pub(super) fn open_file(&mut self, path: &Path, opening: Opening) {
         let i = self.last_editor;
-        self.editors[i].open_or_focus(path);
+        self.editors[i].open_or_focus(path, opening);
         self.focus_pane(i);
         self.save_session();
     }
@@ -1570,7 +1571,7 @@ impl State {
                 }
                 let (is_dir, expanded, path) = (row.is_dir, row.expanded, row.path.clone());
                 if matches!(action, KeyAction::Enter) && !is_dir {
-                    self.open_file(&path);
+                    self.open_file(&path, Opening::Preview);
                     return;
                 }
                 let toggle = match action {
@@ -1905,7 +1906,7 @@ impl State {
                 self.focus_pane(i);
                 self.editor_press(i, rect, px, py);
             }
-            Hit::Tab(g, i) => self.press_tab(g, i, px),
+            Hit::Tab(g, i) => self.press_tab(g, i, px, py),
             // The pin badge stands where the close cross would: a pinned tab's slot
             // unpins rather than closes, so an accidental click cannot lose the tab.
             Hit::TabClose(g, i) => {
@@ -1973,10 +1974,14 @@ impl State {
         self.save_session();
     }
 
-    /// A press on tab `i` of pane `g`: select it, and arm a reorder drag anchored at
-    /// pointer x `px`. The drag only starts moving tabs once the pointer crosses the
-    /// click threshold, so a plain click still just selects.
-    fn press_tab(&mut self, g: usize, i: usize, px: f32) {
+    /// A press on tab `i` of pane `g`: select it, keep it on a double-click, and arm
+    /// a reorder drag anchored at pointer x `px`. The drag moves tabs only once the
+    /// pointer crosses the click threshold, so a plain click still just selects.
+    fn press_tab(&mut self, g: usize, i: usize, px: f32, py: f32) {
+        let (count, _) = self.tab_clicks.register(px, py, Instant::now());
+        if count >= 2 && self.editors[g].keep(i) {
+            self.dirty = true;
+        }
         self.select_tab(g, i);
         let grab_dx = self
             .tab_strip_rects(g)
@@ -2005,6 +2010,9 @@ impl State {
                 return;
             }
             drag.moved = true;
+            // Moving a preview keeps it, so it also crosses the split as an
+            // ordinary tab.
+            self.editors[drag.pane].keep(drag.tab);
         }
         let over = self.tab_target_pane(px).unwrap_or(drag.pane);
         // A diff review re-homes to no document, so it cannot cross the split; it stays
@@ -2125,6 +2133,7 @@ impl State {
         let Some(idx) = self.tree_row_at(rect, py) else {
             return;
         };
+        let (count, _) = self.tree.clicks.register(px, py, Instant::now());
         let Some(row) = self.tree.rows().get(idx) else {
             return;
         };
@@ -2134,14 +2143,19 @@ impl State {
             grab: (px, py),
             moved: false,
             target: None,
+            opening: if count >= 2 {
+                Opening::Keep
+            } else {
+                Opening::Preview
+            },
         });
         self.tree.selected = Some(idx);
     }
 
-    /// A tree row pressed and let go without moving: toggle a folder's expansion,
-    /// or open a note into the last-focused editor. The row is found again by its
+    /// A tree row pressed and let go without moving: toggle a folder, or open a note
+    /// into the last-focused editor as opening asks. The row is found again by its
     /// path, as the rows may have been rebuilt while the button was down.
-    fn tree_click(&mut self, path: &Path) {
+    fn tree_click(&mut self, path: &Path, opening: Opening) {
         let Some(row) = self
             .tree
             .index_of(path)
@@ -2155,7 +2169,7 @@ impl State {
             self.dirty = true;
             self.save_session();
         } else {
-            self.open_file(path);
+            self.open_file(path, opening);
         }
     }
 

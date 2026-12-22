@@ -412,6 +412,7 @@ impl State {
     /// pointing at it (a browser's "Copy Image"). So plain text wins over an image,
     /// and an image wins over rich text alone.
     pub(super) fn paste(&mut self, mode: PasteMode) {
+        self.keep_shown(self.active_editor());
         if self.clipboard_offers_image() && !self.clipboard_offers_plain_text() {
             // A paste that cannot be filed says so and stops, rather than quietly
             // pasting an <img> tag's markup instead of the picture it names.

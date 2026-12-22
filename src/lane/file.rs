@@ -969,7 +969,7 @@ mod tests {
 
     use crate::confirm::{Subject, save_and_ask, save_the_rest};
     use crate::lane::file::*;
-    use crate::pane::{AtRisk, Closing, DiskConflict, PendingView, restore_group};
+    use crate::pane::{AtRisk, Closing, DiskConflict, Opening, PendingView, restore_group};
     use crate::store::PaneSession;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1191,7 +1191,7 @@ mod tests {
         groups[0].active_doc_mut().text.insert_str("edited ");
         groups[0].want_saves();
         // A tab still loading, and a closed tab held for its save.
-        groups[1].open_or_focus(&notes.join("b.md"));
+        groups[1].open_or_focus(&notes.join("b.md"), Opening::Keep);
         let mut gone = PaneGroup::with_seed(2);
         gone.open_loaded(&notes.join("c.md"));
         gone.active_doc_mut().text.insert_str("closed ");
@@ -1937,8 +1937,8 @@ mod tests {
         desk.leave(old_a, 0);
         desk.leave(old_b, 1);
         desk.switched(Instant::now());
-        new[0].open_or_focus(&other);
-        new[0].open_or_focus(&path);
+        new[0].open_or_focus(&other, Opening::Keep);
+        new[0].open_or_focus(&path, Opening::Keep);
         let first = pump(&mut desk, &mut new);
         assert!(
             matches!(first.as_slice(), [Request::Load { path: read, .. }, Request::Save(job)]
@@ -2226,7 +2226,7 @@ mod tests {
             from: link.join("b.md"),
             to: link.join("c.md"),
         }]));
-        groups[0].open_or_focus(&link.join("a.md"));
+        groups[0].open_or_focus(&link.join("a.md"), Opening::Keep);
         let asked = pump(&mut desk, &mut groups);
         assert_eq!(asked.len(), 2, "a follow and a read are in flight");
         // The link resolves, and the tabs go on under the folder's real path.

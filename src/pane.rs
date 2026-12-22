@@ -3796,9 +3796,31 @@ pub(crate) struct TabView<'a> {
     pub label: &'a str,
     /// Whether the tab has unsaved edits, for the strip's dot.
     pub dirty: bool,
-    /// Whether the tab is pinned, so it takes the compact width and wears a pin
-    /// badge in its close slot.
-    pub pinned: bool,
+    /// How the tab holds its place: a pinned tab takes the compact width and wears
+    /// a pin badge in its close slot, and a preview draws its label in italics.
+    pub hold: Hold,
+}
+
+/// How a tab holds its place in its pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// Opened from the tree and not yet worked in. The next open from the tree takes
+    /// its place, and a pane has at most one.
+    Preview,
+    /// Stays until closed.
+    #[default]
+    Open,
+    /// Kept where it is and guarded against the click and the Ctrl+W that would
+    /// otherwise close it.
+    Pinned,
+}
+
+/// How an open asks for its note: as the pane's preview, which the next preview
+/// open replaces, or as a tab that stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Opening {
+    Preview,
+    Keep,
 }
 
 /// One tab: its content, kept apart from the strip identity (the title and unsaved
@@ -3806,19 +3828,17 @@ pub(crate) struct TabView<'a> {
 /// answers what the strip needs through [`Self::title`] and [`Self::is_dirty`].
 pub(crate) struct Tab {
     content: TabContent,
-    /// Whether the tab is pinned: kept where it is, marked with a pin badge instead
-    /// of a close cross, and guarded against the click and the Ctrl+W that would
-    /// otherwise close it. Only a document tab is ever pinned; a diff review is
-    /// transient. Persisted with the tab.
-    pinned: bool,
+    /// Only a document tab is ever pinned or a preview; a diff review is transient
+    /// and always Open. Persisted with the tab.
+    hold: Hold,
 }
 
 impl Tab {
     /// A document tab.
-    fn doc(doc: EditorPane) -> Self {
+    fn doc(doc: EditorPane, hold: Hold) -> Self {
         Self {
             content: TabContent::Doc(Box::new(doc)),
-            pinned: false,
+            hold,
         }
     }
 
@@ -3826,7 +3846,7 @@ impl Tab {
     fn diff(view: DiffView) -> Self {
         Self {
             content: TabContent::Diff(Box::new(view)),
-            pinned: false,
+            hold: Hold::Open,
         }
     }
 
@@ -3885,6 +3905,15 @@ impl Tab {
             TabContent::Doc(doc) => doc.text.is_modified(),
             TabContent::Diff(_) => false,
         }
+    }
+
+    /// Whether the tab is a preview whose document has been worked in: edited, or
+    /// with a save out. Such a tab is kept rather than replaced.
+    fn is_worked_preview(&self) -> bool {
+        self.hold == Hold::Preview
+            && self
+                .as_doc()
+                .is_some_and(|doc| doc.text.is_modified() || doc.saving())
     }
 }
 
@@ -3958,9 +3987,9 @@ impl PaneGroup {
     /// place a brand-new document joins the pane, so id assignment lives here rather
     /// than at each call site. A tab arriving from the sibling pane (see
     /// [`Self::insert_tab`]) keeps the id it was already stamped with.
-    fn push_doc(&mut self, mut doc: EditorPane) -> usize {
+    fn push_doc(&mut self, mut doc: EditorPane, hold: Hold) -> usize {
         doc.id = self.mint_id();
-        self.tabs.push(Tab::doc(doc));
+        self.tabs.push(Tab::doc(doc, hold));
         self.tabs.len() - 1
     }
 
@@ -4143,38 +4172,95 @@ impl PaneGroup {
         }
     }
 
-    /// Each tab as the strip sees it, in order: its label, whether it has unsaved
-    /// edits (the dot), and whether it is pinned (the badge, and the compact width).
-    /// Borrowed, so composing a frame costs no string per tab.
+    /// Each tab as the strip sees it, in order: its label, its unsaved dot, and its
+    /// hold (the pin badge, or the preview's italics). Borrowed, so composing a frame
+    /// costs no string per tab.
     pub(crate) fn tab_views(&self) -> impl Iterator<Item = TabView<'_>> {
         self.tabs.iter().map(|t| TabView {
             label: t.title(),
             dirty: t.is_dirty(),
-            pinned: t.pinned,
+            hold: t.hold,
         })
     }
 
     /// Whether tab `i` is pinned. An out-of-range index reads as unpinned, so a
     /// close or a Ctrl+W on a pane with no tabs falls through to its normal no-op.
     pub(crate) fn is_pinned(&self, i: usize) -> bool {
-        self.tabs.get(i).is_some_and(|t| t.pinned)
+        self.tabs.get(i).is_some_and(|t| t.hold == Hold::Pinned)
     }
 
-    /// Flip tab `i`'s pinned state. A diff review is transient and never re-homed,
-    /// so it is never pinned; the toggle ignores one (and any out-of-range index).
+    /// Pin tab `i`, or unpin it when it is pinned. Pinning a preview keeps it, and
+    /// an unpinned tab is Open. A diff review is transient and never re-homed, so it
+    /// is never pinned; the toggle ignores one (and any out-of-range index).
     pub(crate) fn toggle_pin(&mut self, i: usize) {
         if let Some(tab) = self.tabs.get_mut(i)
             && tab.as_doc().is_some()
         {
-            tab.pinned = !tab.pinned;
+            tab.hold = match tab.hold {
+                Hold::Pinned => Hold::Open,
+                Hold::Preview | Hold::Open => Hold::Pinned,
+            };
         }
     }
 
-    /// Set tab `i`'s pinned state, for carrying a pin across the split when a tab is
-    /// dragged into this pane (where it arrives as a fresh, unpinned tab).
+    /// Set tab `i`'s pin, for carrying a pin across the split when a tab is dragged
+    /// into this pane (where it arrives Open).
     pub(crate) fn set_pinned(&mut self, i: usize, pinned: bool) {
-        if let Some(tab) = self.tabs.get_mut(i) {
-            tab.pinned = pinned;
+        if let Some(tab) = self.tabs.get_mut(i)
+            && tab.as_doc().is_some()
+        {
+            if pinned {
+                tab.hold = Hold::Pinned;
+            } else if tab.hold == Hold::Pinned {
+                tab.hold = Hold::Open;
+            }
+        }
+    }
+
+    /// Keep tab `i` when it is the preview, so the next preview open leaves it.
+    /// Reports whether it was one.
+    pub(crate) fn keep(&mut self, i: usize) -> bool {
+        match self.tabs.get_mut(i) {
+            Some(tab) if tab.hold == Hold::Preview => {
+                tab.hold = Hold::Open;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep the preview once its document has been worked in, and report whether it
+    /// was. Run each pass, so every kind of edit counts without reporting itself. A
+    /// reload from disk leaves the buffer unmodified, so it does not count.
+    pub(crate) fn keep_edited(&mut self) -> bool {
+        let mut kept = false;
+        for tab in &mut self.tabs {
+            if tab.is_worked_preview() {
+                tab.hold = Hold::Open;
+                kept = true;
+            }
+        }
+        kept
+    }
+
+    /// The pane's preview tab, if it has one.
+    fn preview_index(&self) -> Option<usize> {
+        self.tabs.iter().position(|t| t.hold == Hold::Preview)
+    }
+
+    /// Keep the first preview that holds a file and read any other as Open, for a
+    /// pane built from tabs that did not come through an open: a restored session,
+    /// or tabs carried across a vault rename.
+    fn settle_previews(&mut self) {
+        let mut seen = false;
+        for tab in &mut self.tabs {
+            if tab.hold == Hold::Preview {
+                let file = tab.as_doc().is_some_and(|d| d.path.is_some());
+                if seen || !file {
+                    tab.hold = Hold::Open;
+                }
+                seen |= file;
+            }
         }
     }
 
@@ -4252,18 +4338,24 @@ impl PaneGroup {
         let mut doc = EditorPane::empty();
         doc.set_scale(scale, body_size);
         doc.set_vault_root(self.vault.as_deref());
-        self.active = self.push_doc(doc);
+        self.active = self.push_doc(doc, Hold::Open);
     }
 
-    /// Open path: focus an existing tab holding it, replace a blank scratch tab in
-    /// place, or stack a new tab and focus it, and return the tab's index. A new
-    /// document's text is read by the file lane; the tab shows at once.
-    pub(crate) fn open_or_focus(&mut self, path: &Path) -> usize {
+    /// Open path into the first of: the tab already holding it (kept, for a kept
+    /// open), the active blank scratch tab, the pane's preview (for a preview open),
+    /// or a new tab. Focus it and return its index; the file lane reads the text.
+    pub(crate) fn open_or_focus(&mut self, path: &Path, opening: Opening) -> usize {
+        // An edit can reach the preview in the same pass as this open, before the
+        // pass checks for one, and a preview holding edits must not be replaced.
+        self.keep_edited();
         if let Some(i) = self
             .tabs
             .iter()
             .position(|t| t.as_doc().is_some_and(|d| d.path.as_deref() == Some(path)))
         {
+            if opening == Opening::Keep {
+                self.keep(i);
+            }
             self.active = i;
             self.active_doc_mut().request_caret_snap();
             return i;
@@ -4271,19 +4363,32 @@ impl PaneGroup {
         let mut doc = EditorPane::pending(path, PendingView::default());
         doc.set_scale(self.scale, self.body_size);
         doc.set_vault_root(self.vault.as_deref());
-        // Replace a lone blank scratch tab (a just-opened new tab); otherwise stack.
-        // A pinned blank tab is left alone, since pinning it asks to keep it.
+        doc.id = self.mint_id();
+        let (hold, preview) = match opening {
+            Opening::Preview => (Hold::Preview, self.preview_index()),
+            Opening::Keep => (Hold::Open, None),
+        };
+        let tab = Tab::doc(doc, hold);
+        // A blank scratch tab (a just-opened new tab) is there to be filled, unless
+        // it is pinned, which asks to keep it. A preview open that fills it closes
+        // the old preview, so the pane keeps one.
         let blank = self
             .tabs
-            .get(self.active)
-            .is_some_and(|t| !t.pinned && t.as_doc().is_some_and(EditorPane::is_blank));
-        if blank {
-            doc.id = self.mint_id();
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                *tab = Tab::doc(doc);
+            .get_mut(self.active)
+            .filter(|t| t.hold != Hold::Pinned && t.as_doc().is_some_and(EditorPane::is_blank));
+        if let Some(slot) = blank {
+            *slot = tab;
+            if let Some(old) = preview {
+                self.close(old);
             }
+        } else if let Some((at, slot)) =
+            preview.and_then(|at| self.tabs.get_mut(at).map(|slot| (at, slot)))
+        {
+            *slot = tab;
+            self.active = at;
         } else {
-            self.active = self.push_doc(doc);
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
         }
         self.active
     }
@@ -4345,7 +4450,9 @@ impl PaneGroup {
             let slot = restored.and_then(|at| self.tabs.get_mut(at).map(|slot| (at, slot)));
             let at = match slot {
                 Some((at, slot)) => {
-                    tab.pinned |= slot.pinned;
+                    if slot.hold == Hold::Pinned {
+                        tab.hold = Hold::Pinned;
+                    }
                     *slot = tab;
                     taken.push(at);
                     at
@@ -4359,13 +4466,14 @@ impl PaneGroup {
                 self.active = at;
             }
         }
+        self.settle_previews();
     }
 
     /// Add doc as the last tab, leaving the active one where it is, so keys typed
     /// in it keep going there. An empty pane shows it.
     pub(crate) fn push_behind(&mut self, mut doc: EditorPane) {
         doc.set_scale(self.scale, self.body_size);
-        self.tabs.push(Tab::doc(doc));
+        self.tabs.push(Tab::doc(doc, Hold::Open));
         if self.tabs.len() == 1 {
             self.active = 0;
         }
@@ -4377,7 +4485,7 @@ impl PaneGroup {
     pub(crate) fn insert_tab(&mut self, i: usize, mut doc: EditorPane) -> usize {
         doc.set_scale(self.scale, self.body_size);
         let i = i.min(self.tabs.len());
-        self.tabs.insert(i, Tab::doc(doc));
+        self.tabs.insert(i, Tab::doc(doc, Hold::Open));
         self.active = i;
         i
     }
@@ -4444,14 +4552,14 @@ impl PaneGroup {
                             cursor: view.cursor.unwrap_or(0) as u64,
                             scroll_y: view.scroll_y,
                             folds: view.folds.clone(),
-                            pinned: t.pinned,
+                            hold: t.hold,
                         },
                         None => store::PaneSession {
                             path: d.path.clone(),
                             cursor: d.text.cursor() as u64,
                             scroll_y: d.scroll_y,
                             folds: d.folds.lines().map(|l| l as u32).collect(),
-                            pinned: t.pinned,
+                            hold: t.hold,
                         },
                     })
                 })
@@ -4540,7 +4648,7 @@ impl EditorPane {
 impl PaneGroup {
     /// Open path and read its text inline.
     pub(crate) fn open_loaded(&mut self, path: &Path) {
-        self.open_or_focus(path);
+        self.open_or_focus(path, Opening::Keep);
         self.active_doc_mut().serve_inline();
     }
 
@@ -4883,9 +4991,9 @@ pub(crate) fn restore_group(
     for saved in tabs {
         let mut doc = restore_doc(saved);
         doc.set_vault_root(vault);
-        let idx = group.push_doc(doc);
-        group.tabs[idx].pinned = saved.pinned;
+        group.push_doc(doc, saved.hold);
     }
+    group.settle_previews();
     group.active = active.min(group.tabs.len() - 1);
     group
 }
@@ -5715,7 +5823,7 @@ ran the numbers
             cursor: 0,
             scroll_y: 0,
             folds: vec![0],
-            pinned: false,
+            hold: Hold::Open,
         };
         let mut group = restore_group(&[saved], 0, None, 0);
         let hit: usize = text.lines().take(150).map(|line| line.len() + 1).sum();
@@ -5915,7 +6023,7 @@ ran the numbers
                 cursor: 0,
                 scroll_y: 0,
                 folds: Vec::new(),
-                pinned: false,
+                hold: Hold::Open,
             }],
             0,
             None,
@@ -6606,7 +6714,12 @@ ran the numbers
 
     /// Which tabs are pinned, in order.
     fn pinned_flags(g: &PaneGroup) -> Vec<bool> {
-        g.tab_views().map(|t| t.pinned).collect()
+        g.tab_views().map(|t| t.hold == Hold::Pinned).collect()
+    }
+
+    /// Each tab's hold, in order.
+    fn holds(g: &PaneGroup) -> Vec<Hold> {
+        g.tab_views().map(|t| t.hold).collect()
     }
 
     #[test]
@@ -7423,6 +7536,199 @@ ran the numbers
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A fresh folder holding one note per name, each its name as text.
+    fn tmp_notes(tag: &str, names: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let dir =
+            std::env::temp_dir().join(format!("bnknotes-preview-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = names
+            .iter()
+            .map(|name| {
+                let path = dir.join(format!("{name}.md"));
+                std::fs::write(&path, format!("{name}\n")).unwrap();
+                path
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    /// Open path as opening asks and read its text inline.
+    fn open_as(group: &mut PaneGroup, path: &Path, opening: Opening) {
+        group.open_or_focus(path, opening);
+        group.serve_inline();
+    }
+
+    #[test]
+    fn a_preview_open_takes_the_previews_slot_whether_or_not_it_is_active() {
+        let (dir, notes) = tmp_notes("slot", &["a", "b", "c", "d", "e"]);
+        let mut group = PaneGroup::empty();
+        open_as(&mut group, &notes[0], Opening::Keep);
+        open_as(&mut group, &notes[1], Opening::Preview);
+        open_as(&mut group, &notes[2], Opening::Keep);
+        assert_eq!(tab_labels(&group), vec!["a", "b", "c"]);
+        assert_eq!(holds(&group), vec![Hold::Open, Hold::Preview, Hold::Open]);
+        // The preview sits behind the active tab: the next preview takes its slot
+        // and comes to the front.
+        open_as(&mut group, &notes[3], Opening::Preview);
+        assert_eq!(tab_labels(&group), vec!["a", "d", "c"]);
+        assert_eq!(group.active_index(), 1);
+        // The preview is the active tab: the same.
+        open_as(&mut group, &notes[4], Opening::Preview);
+        assert_eq!(tab_labels(&group), vec!["a", "e", "c"]);
+        assert_eq!(holds(&group), vec![Hold::Open, Hold::Preview, Hold::Open]);
+        assert_eq!(group.active_index(), 1);
+        assert_eq!(group.text.text(), "e\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_kept_open_stacks_beside_the_preview_and_keeps_the_previews_own_note() {
+        let (dir, notes) = tmp_notes("kept", &["a", "b", "c"]);
+        let mut group = PaneGroup::empty();
+        open_as(&mut group, &notes[0], Opening::Preview);
+        open_as(&mut group, &notes[1], Opening::Keep);
+        assert_eq!(tab_labels(&group), vec!["a", "b"]);
+        assert_eq!(holds(&group), vec![Hold::Preview, Hold::Open]);
+        // A preview open of a note already open focuses its tab and changes nothing.
+        open_as(&mut group, &notes[1], Opening::Preview);
+        assert_eq!(holds(&group), vec![Hold::Preview, Hold::Open]);
+        // A kept open of the preview's note (a double-click on its row) keeps it,
+        // so the next preview stacks a tab of its own.
+        open_as(&mut group, &notes[0], Opening::Keep);
+        assert_eq!(group.active_index(), 0);
+        assert_eq!(holds(&group), vec![Hold::Open, Hold::Open]);
+        open_as(&mut group, &notes[2], Opening::Preview);
+        assert_eq!(tab_labels(&group), vec!["a", "b", "c"]);
+        assert_eq!(holds(&group), vec![Hold::Open, Hold::Open, Hold::Preview]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preview_open_into_a_blank_tab_closes_the_old_preview() {
+        let (dir, notes) = tmp_notes("blank", &["a", "b", "c"]);
+        let mut group = PaneGroup::empty();
+        open_as(&mut group, &notes[0], Opening::Preview);
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        // A kept open fills the blank and leaves the preview.
+        open_as(&mut group, &notes[1], Opening::Keep);
+        assert_eq!(tab_labels(&group), vec!["a", "b"]);
+        assert_eq!(holds(&group), vec![Hold::Preview, Hold::Open]);
+        // A preview open fills the blank and the old preview goes, so the pane
+        // keeps one, and the filled tab stays the active one.
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        open_as(&mut group, &notes[2], Opening::Preview);
+        assert_eq!(tab_labels(&group), vec!["b", "c"]);
+        assert_eq!(holds(&group), vec![Hold::Open, Hold::Preview]);
+        assert_eq!(group.active_index(), 1);
+        assert_eq!(group.text.text(), "c\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_edited_preview_is_kept_rather_than_replaced() {
+        let (dir, notes) = tmp_notes("edited", &["a", "b"]);
+        let mut group = PaneGroup::empty();
+        open_as(&mut group, &notes[0], Opening::Preview);
+        // An edit and a tree click in one pass: the open sees the edit before the
+        // pass's check has kept the tab, and must not drop the typed text.
+        group.text.insert_str("typed ");
+        open_as(&mut group, &notes[1], Opening::Preview);
+        assert_eq!(tab_labels(&group), vec!["a", "b"]);
+        assert_eq!(holds(&group), vec![Hold::Open, Hold::Preview]);
+        let a = group.docs().next().expect("a's tab");
+        assert!(a.text.is_modified());
+        assert_eq!(a.text.text(), "typed a\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pass_check_keeps_an_edited_preview_and_not_a_reloaded_one() {
+        let (dir, notes) = tmp_notes("pass", &["a"]);
+        let mut group = PaneGroup::empty();
+        open_as(&mut group, &notes[0], Opening::Preview);
+        assert!(!group.keep_edited(), "a fresh preview has no edits");
+        // Another writer changes the note: the clean preview reloads, which is no
+        // edit of the user's.
+        std::fs::write(&notes[0], "rewritten from elsewhere\n").unwrap();
+        assert!(group.recheck_now(), "the change is read");
+        assert_eq!(group.text.text(), "rewritten from elsewhere\n");
+        assert!(!group.keep_edited(), "a reload does not keep the preview");
+        assert_eq!(holds(&group), vec![Hold::Preview]);
+        // An edit does, and the tab stays kept once the edit is undone.
+        group.text.insert_str("x");
+        assert!(group.keep_edited());
+        group.text.undo();
+        assert!(!group.keep_edited());
+        assert_eq!(holds(&group), vec![Hold::Open]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinning_keeps_a_preview_and_unpinning_leaves_it_open() {
+        let (dir, notes) = tmp_notes("pin", &["a", "b"]);
+        let mut group = PaneGroup::empty();
+        open_as(&mut group, &notes[0], Opening::Preview);
+        group.toggle_pin(0);
+        assert_eq!(holds(&group), vec![Hold::Pinned]);
+        group.toggle_pin(0);
+        assert_eq!(holds(&group), vec![Hold::Open]);
+        open_as(&mut group, &notes[1], Opening::Preview);
+        assert_eq!(tab_labels(&group), vec!["a", "b"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_pane_keeps_its_first_preview_and_saves_it() {
+        let saved = |name: &str, hold| store::PaneSession {
+            path: Some(PathBuf::from(format!("/home/user/notes/{name}.md"))),
+            hold,
+            ..Default::default()
+        };
+        // Only an open makes a preview, and only of a file, so a blank one or two in
+        // one pane come from a state file written by hand; the first with a file
+        // stays a preview.
+        let blank = store::PaneSession {
+            hold: Hold::Preview,
+            ..Default::default()
+        };
+        let tabs = [
+            blank,
+            saved("a", Hold::Open),
+            saved("b", Hold::Preview),
+            saved("c", Hold::Preview),
+            saved("d", Hold::Pinned),
+        ];
+        let group = restore_group(&tabs, 0, None, 0);
+        let want = vec![
+            Hold::Open,
+            Hold::Open,
+            Hold::Preview,
+            Hold::Open,
+            Hold::Pinned,
+        ];
+        assert_eq!(holds(&group), want);
+        let session = group.to_session();
+        assert_eq!(
+            session.tabs.iter().map(|t| t.hold).collect::<Vec<_>>(),
+            want
+        );
+    }
+
+    #[test]
+    fn a_blank_tab_saved_as_a_preview_is_filled_by_the_next_open() {
+        let (dir, notes) = tmp_notes("blank-preview", &["a"]);
+        let blank = store::PaneSession {
+            hold: Hold::Preview,
+            ..Default::default()
+        };
+        let mut group = restore_group(&[blank], 0, None, 0);
+        open_as(&mut group, &notes[0], Opening::Preview);
+        assert_eq!(tab_labels(&group), vec!["a"]);
+        assert_eq!(holds(&group), vec![Hold::Preview]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn to_session_carries_each_tabs_pin() {
         let mut group = PaneGroup::empty();
@@ -7431,8 +7737,8 @@ ran the numbers
         group.toggle_pin(0);
         let session = group.to_session();
         assert_eq!(
-            session.tabs.iter().map(|t| t.pinned).collect::<Vec<_>>(),
-            vec![true, false]
+            session.tabs.iter().map(|t| t.hold).collect::<Vec<_>>(),
+            vec![Hold::Pinned, Hold::Open]
         );
     }
 
@@ -8883,10 +9189,10 @@ ran the numbers
         (real, link)
     }
 
-    fn saved_tab(path: PathBuf, pinned: bool) -> store::PaneSession {
+    fn saved_tab(path: PathBuf, hold: Hold) -> store::PaneSession {
         store::PaneSession {
             path: Some(path),
-            pinned,
+            hold,
             ..Default::default()
         }
     }
@@ -8904,8 +9210,8 @@ ran the numbers
         let b = old.id;
         // The real path remembers b pinned, and d shown.
         let tabs = [
-            saved_tab(real.join("b.md"), true),
-            saved_tab(real.join("d.md"), false),
+            saved_tab(real.join("b.md"), Hold::Pinned),
+            saved_tab(real.join("d.md"), Hold::Open),
         ];
         let mut group = restore_group(&tabs, 1, Some(&real), old.next_seed());
         group.carry(old, &link, &real);
@@ -8984,7 +9290,7 @@ ran the numbers
         old.active_doc_mut().text.insert_str("one ");
         old.open_loaded(&real.join("a.md"));
         old.active_doc_mut().text.insert_str("two ");
-        let tabs = [saved_tab(real.join("a.md"), false)];
+        let tabs = [saved_tab(real.join("a.md"), Hold::Open)];
         let mut group = restore_group(&tabs, 0, Some(&real), old.next_seed());
         group.carry(old, &link, &real);
         let texts: Vec<String> = group.docs().map(|d| d.text.text()).collect();
@@ -8996,8 +9302,8 @@ ran the numbers
     fn a_blank_tab_gives_way_to_the_tabs_the_real_path_remembers() {
         let (real, link) = linked_vault("carry-blank", &["d.md", "e.md"]);
         let tabs = [
-            saved_tab(real.join("d.md"), false),
-            saved_tab(real.join("e.md"), false),
+            saved_tab(real.join("d.md"), Hold::Open),
+            saved_tab(real.join("e.md"), Hold::Open),
         ];
         let mut old = restore_group(&[], 0, Some(&link), 0);
         old.new_tab(Scale::ONE, FONT_SIZE);
@@ -9021,7 +9327,7 @@ ran the numbers
             cursor: 9,
             scroll_y: 40,
             folds: vec![2],
-            pinned: false,
+            hold: Hold::Open,
         };
         let mut group = restore_group(&[saved], 0, None, 0);
         assert!(!group.is_ready());
@@ -9043,7 +9349,7 @@ ran the numbers
             cursor: 120,
             scroll_y: 300,
             folds: vec![4, 9],
-            pinned: true,
+            hold: Hold::Pinned,
         };
         let group = restore_group(std::slice::from_ref(&saved), 0, None, 0);
         assert_eq!(group.to_session().tabs, vec![saved]);
@@ -9054,7 +9360,7 @@ ran the numbers
     fn a_loading_tab_is_never_saved() {
         let path = tmp_note("loading-unsaved", "keep me\n");
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
-        groups[0].open_or_focus(&path);
+        groups[0].open_or_focus(&path, Opening::Keep);
         // Autosave and Ctrl+S ask for a save, and the window's close asks every
         // document; none of them has anything to write.
         assert!(!groups[0].want_saves());

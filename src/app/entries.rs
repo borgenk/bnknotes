@@ -8,7 +8,7 @@ use crate::lane::file::FileDesk;
 use crate::lane::vault::Moved;
 use crate::menu::{MenuAction, MenuItem};
 use crate::paint::tree_field_offset_at;
-use crate::pane::{Focus, Hit, Naming, PaneGroup, TreeNotice, TreePane};
+use crate::pane::{Focus, Hit, Naming, Opening, PaneGroup, TreeNotice, TreePane};
 use crate::platform::geom::Rect;
 use crate::tree::{self, EntryEdit, EntryError, EntryOp, Row};
 
@@ -526,7 +526,7 @@ impl State {
                 if shown {
                     self.tree.reveal(&path, false);
                     self.select_tree_path(&path);
-                    self.open_file(&path);
+                    self.open_file(&path, Opening::Keep);
                 }
             }
             EntryOp::NewFolder(_) => {
@@ -621,7 +621,7 @@ mod tests {
     fn a_press_off_the_field_is_swallowed_by_kind_not_by_result() {
         let root = PathBuf::from("/home/user/vault");
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
-        groups[0].open_or_focus(&root.join("alpha/a.md"));
+        groups[0].open_or_focus(&root.join("alpha/a.md"), Opening::Keep);
         let rows = Hit::Tree(Rect {
             x: 0,
             y: 0,

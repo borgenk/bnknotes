@@ -11,7 +11,7 @@ use crate::layout::{
 use crate::markdown;
 use crate::menu::{Menu, MenuLayout};
 use crate::palette::{self, Palette, PaletteLayout};
-use crate::pane::{DiffColumns, DiffView, DiskConflict, Naming, TabView, TreePane};
+use crate::pane::{DiffColumns, DiffView, DiskConflict, Hold, Naming, TabView, TreePane};
 use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metrics};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
@@ -2505,7 +2505,7 @@ impl TabLayout {
     /// The width tab `i` takes: the compact pinned width for a pinned tab, else the
     /// shared unpinned width.
     fn width_of(&self, tabs: &[TabView], i: usize) -> i32 {
-        if tabs.get(i).is_some_and(|t| t.pinned) {
+        if tabs.get(i).is_some_and(|t| t.hold == Hold::Pinned) {
             self.pinned_w
         } else {
             self.unpinned_w
@@ -2530,7 +2530,7 @@ pub(crate) fn tab_layout(strip: Rect, tabs: &[TabView], scale: Scale) -> TabLayo
     let new_lane = scale.px(TAB_CLOSE_GAP) + scale.px(TAB_NEW_W);
     let avail = (strip.w - new_lane).max(0);
     let pinned_w = scale.px(TAB_PINNED_W);
-    let pinned_count = tabs.iter().filter(|t| t.pinned).count() as i32;
+    let pinned_count = tabs.iter().filter(|t| t.hold == Hold::Pinned).count() as i32;
     let unpinned_count = tabs.len() as i32 - pinned_count;
     let pinned_total = pinned_w * pinned_count;
     // The unpinned tabs share the space the pins leave; a strip that is all pins
@@ -2668,6 +2668,13 @@ impl<'a> BarCtx<'a> {
         FaceKey::Prose {
             size: self.body_size,
             style: FontStyle::Regular,
+        }
+    }
+
+    fn italic(&self) -> FaceKey {
+        FaceKey::Prose {
+            size: self.body_size,
+            style: FontStyle::Italic,
         }
     }
 }
@@ -2946,9 +2953,14 @@ fn push_tab_body(
     // The label hard-cuts at the gap before the close box (no ellipsis), and never
     // past the viewport, so a long name fills the space and slides under both edges.
     let label_right = (tab.close.x - scale.px(TAB_CLOSE_GAP)).min(clip[1]);
+    let face = if view.hold == Hold::Preview {
+        ctx.italic()
+    } else {
+        ctx.regular()
+    };
     list.push(clip_text_x(
         text_cmd(
-            ctx.regular(),
+            face,
             tab.rect.x + pad,
             baseline,
             label_right,
@@ -2964,7 +2976,7 @@ fn push_tab_body(
     // whenever the tab is pinned, standing where the close cross would so the click
     // there unpins rather than closes.
     let close_in = tab.close.x >= clip[0] && tab.close.x + tab.close.w <= clip[1];
-    if view.pinned {
+    if view.hold == Hold::Pinned {
         if close_in {
             push_pin_badge(list, ctx, tab.close, active || close_hover, close_hover);
         }
@@ -5147,16 +5159,16 @@ mod tests {
         }
     }
 
-    /// Tab views from labels plus their unsaved and pinned flags, both padded with
-    /// false, for the strip painting and geometry tests.
-    fn views<'a>(labels: &[&'a str], dirty: &[bool], pinned: &[bool]) -> Vec<TabView<'a>> {
+    /// Tab views from labels plus their unsaved flags and holds, padded with false
+    /// and Open, for the strip painting and geometry tests.
+    fn views<'a>(labels: &[&'a str], dirty: &[bool], holds: &[Hold]) -> Vec<TabView<'a>> {
         labels
             .iter()
             .enumerate()
             .map(|(i, label)| TabView {
                 label,
                 dirty: dirty.get(i).copied().unwrap_or(false),
-                pinned: pinned.get(i).copied().unwrap_or(false),
+                hold: holds.get(i).copied().unwrap_or(Hold::Open),
             })
             .collect()
     }
@@ -5599,7 +5611,7 @@ mod tests {
         // Two tabs: the first pinned and unsaved, the second active. The pin owns the
         // slot, so the pinned tab shows no unsaved dot and no close cross even though
         // it is dirty, and the badge sits in its close box.
-        let tabs = views(&["ref", "todo"], &[true, false], &[true, false]);
+        let tabs = views(&["ref", "todo"], &[true, false], &[Hold::Pinned]);
         let strips = [
             Some(TabStrip {
                 rect: strip_rect,
@@ -5649,6 +5661,48 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_tab_draws_its_label_in_italics() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let top = top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE);
+        let strip_rect = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: top,
+        };
+        let tabs = views(&["glance", "work"], &[], &[Hold::Preview, Hold::Open]);
+        let strips = [
+            Some(TabStrip {
+                rect: strip_rect,
+                tabs: &tabs,
+                active: 1,
+                hovered: None,
+                close_hover: None,
+                new_hover: false,
+                scroll_x: 0,
+                drag: None,
+            }),
+            None,
+        ];
+        let mut list: DisplayList = Vec::new();
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        push_top_bar(&mut list, &ctx, strip_rect, None, strips, &[]);
+
+        let style_of = |label: &str| {
+            list.iter().find_map(|c| match c {
+                DrawCmd::Text {
+                    text,
+                    face: FaceKey::Prose { style, .. },
+                    ..
+                } if text == label => Some(*style),
+                _ => None,
+            })
+        };
+        assert_eq!(style_of("glance"), Some(FontStyle::Italic));
+        assert_eq!(style_of("work"), Some(FontStyle::Regular));
+    }
+
+    #[test]
     fn tabs_share_one_width_that_shrinks_with_the_count() {
         let strip = Rect {
             x: 0,
@@ -5695,7 +5749,7 @@ mod tests {
         );
         // Pin the first: it takes the fixed compact width, and the one unpinned tab
         // takes all the lane the pin left.
-        let one_pinned = tab_layout(strip, &views(&["", ""], &[], &[true, false]), Scale::ONE);
+        let one_pinned = tab_layout(strip, &views(&["", ""], &[], &[Hold::Pinned]), Scale::ONE);
         assert_eq!(one_pinned.pinned_w, TAB_PINNED_W);
         assert_eq!(one_pinned.unpinned_w, 300 - TAB_PINNED_W);
         assert!(
@@ -5706,7 +5760,7 @@ mod tests {
         // begins where it ends.
         let tabs = tab_rects(
             strip,
-            &views(&["ref", "work"], &[], &[true, false]),
+            &views(&["ref", "work"], &[], &[Hold::Pinned]),
             Scale::ONE,
             0,
         );

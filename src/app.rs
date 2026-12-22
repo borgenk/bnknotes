@@ -41,7 +41,7 @@ use crate::paint::{
 use crate::palette::{Palette, PaletteAction, PaletteRow, Rows};
 use crate::pane::{
     CaretAnim, CaretBlink, CaretFrame, CaretOwner, ClickChain, Closing, Columns, EditorPane, Focus,
-    Hit, PaneGroup, PaneLayout, TreePane, restore_group,
+    Hit, Opening, PaneGroup, PaneLayout, TreePane, restore_group,
 };
 use crate::paste;
 use crate::platform::conn::{self, Connection, Fill};
@@ -348,6 +348,8 @@ struct TreeDrag {
     grab: (f32, f32),
     moved: bool,
     target: Option<PathBuf>,
+    /// How a click on the row opens its note: a double-click keeps it.
+    opening: Opening,
 }
 
 /// The wl_seat globals the compositor announced, and which one is bound. One is
@@ -467,8 +469,9 @@ struct DragEnd {
     settle: bool,
     /// The vault of a chip pressed and released without moving.
     switch_vault: Option<usize>,
-    /// The tree row pressed and released without moving, a click on it.
-    tree_click: Option<PathBuf>,
+    /// The tree row pressed and released without moving, a click on it, and how
+    /// it opens.
+    tree_click: Option<(PathBuf, Opening)>,
     /// A tree entry let go of over a folder it can move into, and that folder.
     tree_drop: Option<(PathBuf, PathBuf)>,
 }
@@ -500,7 +503,7 @@ impl Drags {
             && released
         {
             if !row.moved {
-                end.tree_click = Some(row.path);
+                end.tree_click = Some((row.path, row.opening));
             } else if let Some(dir) = row.target {
                 end.tree_drop = Some((row.path, dir));
             }
@@ -693,6 +696,8 @@ struct State {
     /// clamped and nudged to keep the active tab in view each frame (see
     /// [`Self::sync_tab_scroll`]).
     tab_scroll: [i32; 2],
+    /// Chains presses on the tab strips, so a double-click on a preview keeps it.
+    tab_clicks: ClickChain,
     /// The (active index, tab count) each strip's scroll was last reconciled for,
     /// so a tab switch or an open/close reveals the active tab while free wheeling
     /// leaves the offset alone.
@@ -1093,6 +1098,7 @@ impl State {
             },
             hovered_tab: None,
             tab_scroll: [0, 0],
+            tab_clicks: ClickChain::new(),
             tab_anchor: [(0, 0); 2],
             drags: Drags::default(),
             title: String::new(),
@@ -2130,7 +2136,7 @@ impl State {
     /// Open `path` and select the match at `offset`, the way the find bar lands on
     /// one: the caret goes there and the view scrolls to show it.
     fn open_match(&mut self, path: &Path, offset: usize) {
-        self.open_file(path);
+        self.open_file(path, Opening::Keep);
         let i = self.active_editor();
         // A note that changed under the scan can be shorter than the hit's offset, so
         // the caret clamps into the text. A note still loading takes the place when
@@ -2223,6 +2229,7 @@ impl State {
         if span.0 >= span.1 {
             return;
         }
+        self.keep_shown(pane);
         let original = self.editors[pane].text.rope().byte_slice(span.0..span.1);
         let version = self.editors[pane].text.version();
         // The document the answer applies back to, pinned now so a tab switch while the
@@ -2843,6 +2850,7 @@ impl State {
             // writes. Both cost a version compare per open tab when nothing is
             // pending, which is the idle case.
             let now = Instant::now();
+            self.keep_edited_previews();
             if self.quit.is_running() {
                 self.poll_autosave(now);
                 self.fire_autosave(now);
@@ -3843,6 +3851,7 @@ impl State {
     /// one place a user asked in so many words, so it is the one place that says so.
     fn save(&mut self) {
         let i = self.active_editor();
+        self.keep_shown(i);
         let doc = self.editors[i].active_doc_mut();
         if doc.path.is_none() {
             eprintln!("bnknotes: no file to save to; start bnknotes with a path");
@@ -4046,6 +4055,31 @@ impl State {
                 }
             }
             Closing::Kept => {}
+        }
+    }
+
+    /// Keep the tab pane g shows when it is the preview: Ctrl+S asks to keep it, and
+    /// an AI answer or a paste lands in it later, after an open from the tree could
+    /// have replaced it.
+    pub(super) fn keep_shown(&mut self, g: usize) {
+        let active = self.editors[g].active_index();
+        if self.editors[g].keep(active) {
+            self.dirty = true;
+            self.save_session();
+        }
+    }
+
+    /// Keep each pane's preview once it has been edited, so the next open from the
+    /// tree leaves it. Called once per loop pass, after the pass's events are in the
+    /// buffers.
+    fn keep_edited_previews(&mut self) {
+        let mut kept = false;
+        for group in &mut self.editors {
+            kept |= group.keep_edited();
+        }
+        if kept {
+            self.dirty = true;
+            self.save_session();
         }
     }
 
@@ -4396,6 +4430,7 @@ mod tests {
             grab: (0.0, 0.0),
             moved,
             target: target.map(PathBuf::from),
+            opening: Opening::Preview,
         }
     }
 
@@ -4412,7 +4447,7 @@ mod tests {
             end
         };
         let clicked = DragEnd {
-            tree_click: Some(readme.clone()),
+            tree_click: Some((readme.clone(), Opening::Preview)),
             ..DragEnd::default()
         };
         assert_eq!(end(tree_row(false, None), true), clicked);

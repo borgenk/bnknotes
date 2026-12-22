@@ -653,6 +653,9 @@ struct State {
     bakes: usize,
     /// What the vault answers of the current pass came to.
     vault_pass: VaultPass,
+    /// Whether the primary selection is used (config primary_selection). Off, it is
+    /// never bound, so nothing is offered and a middle click has nothing to paste.
+    primary_selection: bool,
     /// Whether the context menu offers AI transforms over a selection (config `ai`).
     ai_enabled: bool,
     /// The command-line backend the AI actions run through (config `ai provider`).
@@ -1072,6 +1075,7 @@ impl State {
             bake_refused: false,
             bakes: 0,
             vault_pass: VaultPass::default(),
+            primary_selection: config.primary_selection,
             ai_enabled: config.ai.enabled,
             ai_provider: config.ai.provider,
             ai_jobs: lane::ai::Running::default(),
@@ -3744,7 +3748,7 @@ impl State {
                 self.selections[Which::Clipboard]
                     .set_manager(id, version.min(protocol::VERSION_DATA_DEVICE_MANAGER));
             }
-            protocol::IFACE_PRIMARY_SELECTION => {
+            protocol::IFACE_PRIMARY_SELECTION if self.primary_selection => {
                 let max = protocol::VERSION_PRIMARY_SELECTION;
                 let id = self.bind_capped(name, interface, version, max);
                 self.selections[Which::Primary].set_manager(id, version.min(max));

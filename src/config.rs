@@ -6,7 +6,7 @@
 //! in a line-based format: one `field value` per line, `#` comments and blank
 //! lines ignored, an unknown field skipped rather than refused so a config
 //! written for a later version still loads, and a repeating field accumulating.
-//! Two fields are read:
+//! Three fields are read:
 //!
 //! ```text
 //! # bnknotes config
@@ -14,6 +14,7 @@
 //! vault ~/work/journal
 //! ai off
 //! ai provider codex
+//! primary_selection off
 //! ```
 //!
 //! Nothing here is fatal: a missing, oversized, or unreadable file leaves the
@@ -234,10 +235,12 @@ pub fn absolute(path: &Path) -> PathBuf {
 /// keeps the value [`Config::default`] gave it, so a config naming one thing does
 /// not blank the rest.
 pub(crate) fn parse(text: &str) -> Config {
+    let defaults = Config::default();
     Config {
         vaults: vaults(vault_paths(text)),
         ai: ai_config(text),
-        ..Config::default()
+        primary_selection: switch(text, "primary_selection").unwrap_or(defaults.primary_selection),
+        ..defaults
     }
 }
 
@@ -251,15 +254,29 @@ fn fields(text: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|(field, value)| (field, value.trim()))
 }
 
+/// The last on or off a config gives the named field. A value that is neither counts
+/// for nothing.
+fn switch(text: &str, name: &str) -> Option<bool> {
+    fields(text)
+        .filter(|(field, _)| *field == name)
+        .filter_map(|(_, value)| match value {
+            "on" | "true" => Some(true),
+            "off" | "false" => Some(false),
+            _ => None,
+        })
+        .last()
+}
+
 /// The AI settings a config names, laid over the defaults. Every `ai ...` line is
 /// applied in file order, so a later line overrides an earlier one; a value that
 /// names nothing recognized leaves the default standing.
 fn ai_config(text: &str) -> AiConfig {
     let mut ai = AiConfig::default();
+    if let Some(enabled) = switch(text, "ai") {
+        ai.enabled = enabled;
+    }
     for (_, value) in fields(text).filter(|(field, _)| *field == "ai") {
         match value {
-            "on" | "true" => ai.enabled = true,
-            "off" | "false" => ai.enabled = false,
             "provider claude" => ai.provider = crate::ai::Provider::Claude,
             "provider codex" => ai.provider = crate::ai::Provider::Codex,
             _ => {}
@@ -354,6 +371,9 @@ pub struct Config {
     /// AI text actions: the settings for the subscription-backed transforms offered
     /// over a selection.
     pub ai: AiConfig,
+    /// Whether text selected in a note is offered to other programs, and a middle
+    /// click pastes what was last selected anywhere.
+    pub primary_selection: bool,
 }
 
 /// AI text-action settings: whether the feature is offered and which backend runs it.
@@ -441,6 +461,7 @@ impl Default for Config {
             // save.
             vaults: Vec::new(),
             ai: AiConfig::default(),
+            primary_selection: true,
         }
     }
 }
@@ -811,6 +832,17 @@ mod tests {
         assert!(parse("ai off\nai on").ai.enabled);
         // A value that is neither on nor off leaves the default standing.
         assert!(parse("ai maybe").ai.enabled);
+    }
+
+    #[test]
+    fn the_primary_selection_is_on_by_default_and_the_config_can_turn_it_off() {
+        assert!(parse("ai off").primary_selection);
+        assert!(!parse("primary_selection off").primary_selection);
+        assert!(parse("primary_selection off\nprimary_selection on").primary_selection);
+        // A value that is neither changes nothing, and the other settings stand.
+        let c = parse("primary_selection off\nprimary_selection maybe");
+        assert!(!c.primary_selection);
+        assert!(c.ai.enabled);
     }
 
     #[test]

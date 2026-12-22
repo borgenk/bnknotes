@@ -1693,6 +1693,7 @@ mod tests {
     /// first already written.
     fn baseline_files(test: &str) -> (String, String) {
         let dir = std::env::temp_dir().join(format!("bnknotes-gate-{test}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let path = |file: &str| dir.join(file).to_str().unwrap().to_string();
         let paths = (path("baseline.txt"), path("instructions.txt"));

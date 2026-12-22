@@ -2973,6 +2973,22 @@ fn push_tab_body(
         clip[0],
         label_right,
     ));
+    if view.gone {
+        let label_w = shape::text_advance(ctx.fonts.face_for(face), view.label).ceil() as i32;
+        let x0 = (tab.rect.x + pad).max(clip[0]);
+        let x1 = (tab.rect.x + pad + label_w).min(label_right);
+        if x1 > x0 {
+            list.push(DrawCmd::Fill {
+                rect: Rect {
+                    x: x0,
+                    y: baseline - m.ascent / 3,
+                    w: x1 - x0,
+                    h: (ctx.body_size as i32 / 14).max(1),
+                },
+                color,
+            });
+        }
+    }
     // The close box, pin, and dot are small targets, so they show only while wholly
     // inside the viewport rather than as a sheared sliver. A pin badge owns the slot
     // whenever the tab is pinned, standing where the close cross would so the click
@@ -5172,6 +5188,7 @@ mod tests {
                 label,
                 dirty: dirty.get(i).copied().unwrap_or(false),
                 hold: holds.get(i).copied().unwrap_or(Hold::Open),
+                gone: false,
             })
             .collect()
     }
@@ -5703,6 +5720,72 @@ mod tests {
         };
         assert_eq!(style_of("glance"), Some(FontStyle::Italic));
         assert_eq!(style_of("work"), Some(FontStyle::Regular));
+    }
+
+    #[test]
+    fn a_tab_whose_file_is_gone_has_its_label_struck_through() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let strip = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+        };
+        // The fills over a label's middle, which its tab's own background is not.
+        let strikes = |tabs: &[TabView], scroll_x: i32| -> Vec<Rect> {
+            let strips = [
+                Some(TabStrip {
+                    rect: strip,
+                    tabs,
+                    active: 1,
+                    hovered: None,
+                    close_hover: None,
+                    new_hover: false,
+                    scroll_x,
+                    drag: None,
+                }),
+                None,
+            ];
+            let mut list: DisplayList = Vec::new();
+            let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+            push_top_bar(&mut list, &ctx, strip, None, strips, &[]);
+            let thin = (FONT_SIZE as i32 / 14).max(1);
+            list.iter()
+                .filter_map(|c| match c {
+                    DrawCmd::Fill { rect, color }
+                        if rect.h == thin
+                            && rect.y > 0
+                            && rect.y + rect.h < strip.h - 1
+                            && [TAB_ACTIVE_TEXT, TAB_INACTIVE_TEXT].contains(color) =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let long = "a name far too long for the width one tab has in the strip";
+        let mut tabs = views(&["gone", "here", long], &[], &[]);
+        assert!(strikes(&tabs, 0).is_empty());
+
+        tabs[0].gone = true;
+        tabs[2].gone = true;
+        let hits = tab_rects(strip, &tabs, Scale::ONE, 0);
+        let [short, cut] = strikes(&tabs, 0)[..] else {
+            panic!("one line for each file that is gone");
+        };
+        assert_eq!(short.x, hits[0].rect.x + TAB_PAD_X);
+        assert!(short.w > 0 && short.x + short.w < hits[0].close.x);
+        assert_eq!(cut.x, hits[2].rect.x + TAB_PAD_X);
+        assert_eq!(
+            cut.x + cut.w,
+            hits[2].close.x - TAB_CLOSE_GAP,
+            "the line stops where the label is cut"
+        );
+
+        // Scrolled under the strip's left edge, the line slides under it too.
+        let slid = strikes(&tabs, TAB_PAD_X + 5)[0];
+        assert_eq!((slid.x, slid.w), (strip.x, short.w - 5));
     }
 
     #[test]

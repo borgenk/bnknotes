@@ -1047,6 +1047,8 @@ pub(crate) enum AtRisk {
     Scratch,
     /// The file changed on disk while the buffer held edits.
     Changed,
+    /// The file is gone, and only a save the user asks for makes it again.
+    Deleted,
     /// The last save of the edits failed, for this reason.
     SaveFailed(String),
     /// A save is wanted or in flight while the window waits to quit.
@@ -1119,14 +1121,25 @@ pub(crate) struct PendingView {
 #[derive(Debug, Default)]
 struct SaveState {
     in_flight: Option<SaveTicket>,
-    wanted: bool,
+    wanted: Option<SaveWant>,
 }
 
-/// A save in flight: its ticket, and the buffer version its text was cut at.
+/// Who wants a save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveWant {
+    /// The editor, on its own. It leaves a file that is gone alone.
+    Auto,
+    /// The user. A file that is gone is made again.
+    Asked,
+}
+
+/// A save in flight: its ticket, the buffer version its text was cut at, and who
+/// wanted it.
 #[derive(Clone, Copy, Debug)]
 struct SaveTicket {
     ticket: u32,
     version: u64,
+    want: SaveWant,
 }
 
 /// A document's check against its file: the one in flight, and whether another is
@@ -1247,6 +1260,9 @@ pub(crate) struct EditorPane {
     /// (at open, after a save, or after a reload), against which an external
     /// change is measured. `None` for a buffer whose file does not exist yet.
     pub(crate) disk: Option<DiskSnapshot>,
+    /// Whether the path has held a file: one was read or written there, or a saved
+    /// session had it open. Tells a file that is gone from one not made yet.
+    had_file: bool,
     /// An unresolved external change awaiting the user's decision; drawn as a
     /// banner over the pane. `None` when the buffer and the file are in sync.
     pub(crate) conflict: Option<DiskConflict>,
@@ -1323,6 +1339,7 @@ impl EditorPane {
             path: None,
             format: FileFormat::default(),
             disk: None,
+            had_file: false,
             conflict: None,
             conflict_disk: None,
             save_error: None,
@@ -1428,6 +1445,12 @@ impl EditorPane {
         edited
     }
 
+    /// Have the next pass time the idle window again, as an edit does, for edits held
+    /// while the file was gone.
+    fn resume_autosave(&mut self) {
+        self.autosave_seen = u64::MAX;
+    }
+
     /// Whether the document's text is here and takes edits.
     pub(crate) fn is_ready(&self) -> bool {
         matches!(self.work.load, LoadState::Ready)
@@ -1486,37 +1509,79 @@ impl EditorPane {
     /// Whether a save of the document is in flight, or wanted with something to
     /// write.
     pub(crate) fn saving(&self) -> bool {
-        self.work.save.in_flight.is_some() || (self.work.save.wanted && self.can_save())
+        let save = &self.work.save;
+        save.in_flight.is_some() || save.wanted.is_some_and(|want| self.would_write(want))
     }
 
-    /// Whether a save would write anything: the text is here, the document has a
-    /// file, the buffer differs from what the disk holds once a save in flight
-    /// lands, and no Changed conflict waits on the user.
-    fn can_save(&self) -> bool {
+    /// Whether a save wanted by want would write anything: the text is here, the
+    /// document has a file, no Changed conflict waits on the user, and the buffer
+    /// differs from what the disk holds once a save in flight lands.
+    fn would_write(&self, want: SaveWant) -> bool {
         let unwritten = match self.work.save.in_flight {
             Some(sent) => self.text.version() != sent.version,
             None => self.text.is_modified(),
         };
         self.is_ready()
             && self.path.is_some()
-            && unwritten
             && self.conflict != Some(DiskConflict::Changed)
+            && match want {
+                SaveWant::Auto => unwritten && !self.held_back(),
+                // One in flight may yet find the file gone, and write nothing.
+                SaveWant::Asked => {
+                    unwritten || self.file_gone() || self.work.save.in_flight.is_some()
+                }
+            }
     }
 
-    /// Ask for the buffer to be written to its file. Returns whether a save is now
-    /// wanted. A want while a save is in flight is kept, and the next save is cut
-    /// when that one answers.
+    /// Whether the document's edits wait for the user to ask for a save: its file is
+    /// gone, and no such save is on its way.
+    fn held_back(&self) -> bool {
+        let save = &self.work.save;
+        let asked = save.wanted == Some(SaveWant::Asked)
+            || save.in_flight.is_some_and(|s| s.want == SaveWant::Asked);
+        self.file_gone() && !asked
+    }
+
+    /// Ask for the buffer's edits to be written to its file, as every save the editor
+    /// makes on its own does. Returns whether a save is now wanted. A want while a
+    /// save is in flight is kept, and the next save is cut when that one answers.
     pub(crate) fn want_save(&mut self) -> bool {
-        let wanted = self.can_save();
-        self.work.save.wanted |= wanted;
+        let wanted = self.would_write(SaveWant::Auto);
+        if wanted {
+            self.work.save.wanted.get_or_insert(SaveWant::Auto);
+        }
         wanted
     }
 
+    /// Ask for the save the user named, by Ctrl+S, the Deleted banner's Save or the
+    /// answer to a close. A file that is gone is made again, edits or none.
+    pub(crate) fn save_on_request(&mut self) {
+        if self.file_gone() {
+            // Text the user wants kept and no file holds is at risk until written.
+            self.text.mark_unsaved();
+        }
+        if self.would_write(SaveWant::Asked) {
+            self.work.save.wanted = Some(SaveWant::Asked);
+        }
+    }
+
+    /// Whether the document's file is no longer at its path: deleted, or moved where
+    /// no watch saw it land.
+    pub(crate) fn file_gone(&self) -> bool {
+        self.is_ready()
+            && match self.conflict {
+                Some(DiskConflict::Deleted) => true,
+                Some(DiskConflict::Changed) => false,
+                None => self.had_file && self.disk.is_none(),
+            }
+    }
+
     /// Ask for the file to be compared with the buffer, after a change was seen in
-    /// its folder. A standing conflict is the user's to settle first, unless a
+    /// its folder. A Changed conflict is the user's to settle first, unless a
     /// reload is out, whose text may be older than the change.
     pub(crate) fn want_check(&mut self) {
-        if self.path.is_some() && (self.conflict.is_none() || self.work.reload.is_some()) {
+        let settled = self.conflict != Some(DiskConflict::Changed);
+        if self.path.is_some() && (settled || self.work.reload.is_some()) {
             self.work.check.wanted = true;
         }
     }
@@ -1576,17 +1641,27 @@ impl EditorPane {
         self.conflict = None;
         // A Reload pressed before this choice gives way to it.
         self.work.reload = None;
+        // No check ran under the banner, and the file may have gone since.
+        self.want_check();
     }
 
     /// Drop a save that is wanted and not yet sent: the text waits on a panel's
     /// answer, or the user chose to let it go.
     pub(crate) fn drop_save(&mut self) {
-        self.work.save.wanted = false;
+        self.work.save.wanted = None;
     }
 
-    /// Treat the file as gone, the Deleted banner's Dismiss: the buffer reads as
-    /// one with no file yet, and its next save makes one.
+    /// Leave the document's edits for another idle window, while a panel asks about
+    /// it.
+    pub(crate) fn put_off_save(&mut self) {
+        self.drop_save();
+        self.resume_autosave();
+    }
+
+    /// Treat the file as gone, the Deleted banner's Dismiss: the banner goes, and the
+    /// buffer still waits for a save the user asks for.
     pub(crate) fn forget_disk(&mut self) {
+        self.had_file = true;
         self.disk = None;
         self.conflict = None;
         self.conflict_disk = None;
@@ -1596,11 +1671,11 @@ impl EditorPane {
     /// is in flight and no move of its file is being checked.
     pub(crate) fn take_save(&mut self) -> Option<Request> {
         let work = &mut self.work;
-        if !work.save.wanted || work.save.in_flight.is_some() || work.follow.is_some() {
+        if work.save.in_flight.is_some() || work.follow.is_some() {
             return None;
         }
-        work.save.wanted = false;
-        if !self.can_save() {
+        let want = work.save.wanted.take()?;
+        if !self.would_write(want) {
             return None;
         }
         let work = &mut self.work;
@@ -1610,7 +1685,11 @@ impl EditorPane {
         // The text written is this version, so the next edit starts its own undo
         // step and undoing back to what is on disk is possible.
         self.text.end_group();
-        work.save.in_flight = Some(SaveTicket { ticket, version });
+        work.save.in_flight = Some(SaveTicket {
+            ticket,
+            version,
+            want,
+        });
         Some(Request::Save(SaveJob {
             doc: self.id,
             ticket,
@@ -1618,6 +1697,7 @@ impl EditorPane {
             text: self.text.rope().clone(),
             format: self.format,
             expect: self.disk,
+            remake: want == SaveWant::Asked,
         }))
     }
 
@@ -1662,7 +1742,7 @@ impl EditorPane {
         }
         work.check.wanted = false;
         let path = self.path.as_ref()?;
-        if self.conflict.is_some() {
+        if self.conflict == Some(DiskConflict::Changed) {
             return None;
         }
         let ticket = work.next();
@@ -1733,9 +1813,9 @@ impl EditorPane {
         let work = &mut self.work;
         match request {
             Request::Save(job) => {
-                if work.save.in_flight.is_some_and(|s| s.ticket == job.ticket) {
-                    work.save.in_flight = None;
-                    work.save.wanted = true;
+                let sent = work.save.in_flight.take_if(|s| s.ticket == job.ticket);
+                if let Some(sent) = sent {
+                    work.save.wanted = Some(sent.want);
                 }
             }
             Request::Check { ticket, .. } => {
@@ -1805,6 +1885,12 @@ impl EditorPane {
         };
         self.work.reload = None;
         match result {
+            // The file went after the banner came up, so the buffer may hold the last
+            // copy of the note.
+            Ok(loaded) if loaded.disk.is_none() => {
+                self.conflict = Some(DiskConflict::Deleted);
+                self.conflict_disk = None;
+            }
             // Words typed since Reload was pressed are kept, and the banner stays.
             Ok(loaded) if self.text.version() != reload.version => {
                 self.conflict_disk = loaded.disk.or(self.conflict_disk);
@@ -1826,6 +1912,7 @@ impl EditorPane {
         self.scanned = None;
         self.format = loaded.format;
         self.disk = loaded.disk;
+        self.had_file |= loaded.disk.is_some();
         self.conflict = None;
         self.conflict_disk = None;
         self.save_error = None;
@@ -1857,18 +1944,25 @@ impl EditorPane {
                 // The dot clears only if nothing was typed since the job was cut.
                 self.text.mark_saved_at(sent.version);
                 self.disk = Some(disk);
+                self.had_file = true;
                 self.conflict = None;
                 self.conflict_disk = None;
                 self.save_error = None;
             }
             SaveOutcome::Conflict(seen) => {
-                save.wanted = false;
+                save.wanted = None;
                 self.conflict = Some(DiskConflict::Changed);
                 self.conflict_disk = Some(seen);
                 self.save_error = None;
             }
+            SaveOutcome::Deleted => {
+                // A save the user asked for meanwhile still goes out.
+                save.wanted = save.wanted.filter(|&want| want == SaveWant::Asked);
+                self.conflict = Some(DiskConflict::Deleted);
+                self.save_error = None;
+            }
             SaveOutcome::Failed(why) => {
-                save.wanted = false;
+                save.wanted = None;
                 eprintln!("bnknotes: could not save: {why}");
                 self.save_error = Some(why);
             }
@@ -1893,12 +1987,29 @@ impl EditorPane {
             check.wanted = true;
             return Settled::default();
         }
-        if self.conflict.is_some() || !self.is_ready() {
+        if self.conflict == Some(DiskConflict::Changed) || !self.is_ready() {
             return Settled::default();
         }
         match seen {
-            Seen::Same => return Settled::default(),
-            Seen::Deleted => self.conflict = Some(DiskConflict::Deleted),
+            // The file the buffer agrees with is there, back if it was flagged gone.
+            // With no such file, the same is still none.
+            Seen::Same => {
+                if self.disk.is_none() || self.conflict.take().is_none() {
+                    return Settled::default();
+                }
+                self.resume_autosave();
+            }
+            Seen::Unknown => return Settled::default(),
+            Seen::Deleted => {
+                if self.conflict.replace(DiskConflict::Deleted).is_some() {
+                    return Settled::default();
+                }
+                return Settled {
+                    changed: true,
+                    at_risk: self.text.is_modified(),
+                    ..Settled::default()
+                };
+            }
             Seen::Changed { disk, text } => match text {
                 // Clean when asked and still clean at the same version now: take the
                 // file's text. Anything typed during the round trip keeps the buffer.
@@ -1938,6 +2049,7 @@ impl EditorPane {
         // The file the buffer tracks turned up at the new name.
         if self.conflict == Some(DiskConflict::Deleted) {
             self.conflict = None;
+            self.resume_autosave();
         }
         if self.disk.is_none() {
             self.read_again();
@@ -2030,8 +2142,8 @@ impl EditorPane {
     }
 
     /// What letting this document go would lose, when its save cannot keep it: the
-    /// text of a scratch tab, or edits a change on disk or a failed save holds
-    /// back. A file that is gone holds nothing back, since the save makes it again.
+    /// text of a scratch tab, or edits held back by a change on disk, by the file
+    /// being gone, or by a failed save.
     pub(crate) fn at_risk(&self) -> Option<AtRisk> {
         if !self.is_ready() {
             return None;
@@ -2045,7 +2157,10 @@ impl EditorPane {
         if let Some(why) = &self.save_error {
             return Some(AtRisk::SaveFailed(why.clone()));
         }
-        (self.conflict == Some(DiskConflict::Changed)).then_some(AtRisk::Changed)
+        if self.conflict == Some(DiskConflict::Changed) {
+            return Some(AtRisk::Changed);
+        }
+        self.held_back().then_some(AtRisk::Deleted)
     }
 
     /// The tab's label: the file's name without its .md suffix (matching the
@@ -3820,6 +3935,8 @@ pub(crate) struct TabView<'a> {
     /// How the tab holds its place: a pinned tab takes the compact width and wears
     /// a pin badge in its close slot, and a preview draws its label in italics.
     pub hold: Hold,
+    /// Whether the tab's file is no longer on disk, which strikes its label through.
+    pub gone: bool,
 }
 
 /// How a tab holds its place in its pane.
@@ -3926,6 +4043,11 @@ impl Tab {
             TabContent::Doc(doc) => doc.text.is_modified(),
             TabContent::Diff(_) => false,
         }
+    }
+
+    /// Whether the tab's file is no longer on disk. A diff carries no file.
+    fn is_gone(&self) -> bool {
+        self.as_doc().is_some_and(EditorPane::file_gone)
     }
 
     /// Whether the tab is a preview whose document has been worked in: edited, or
@@ -4125,7 +4247,8 @@ impl PaneGroup {
 
     /// Carry out the answer to a close that asked about asked: Save writes the text
     /// anyway and the document leaves with that save, Discard closes the tab,
-    /// Cancel leaves it. A risk that arrived meanwhile is asked about next.
+    /// Cancel leaves it. A risk that arrived meanwhile is asked about next, unless
+    /// it is the file being gone, which this save makes again.
     pub(crate) fn answer_close(&mut self, asked: &Item, choice: Choice) -> Closing {
         let Some(i) = self
             .tabs
@@ -4151,12 +4274,13 @@ impl PaneGroup {
                         }
                     }
                     AtRisk::SaveFailed(_) => doc.save_error = None,
-                    AtRisk::Scratch | AtRisk::Saving => {}
+                    AtRisk::Scratch | AtRisk::Deleted | AtRisk::Saving => {}
                 }
-                if let Some(item) = Item::of(doc).filter(|item| item.risk != asked.risk) {
+                let settled = [&asked.risk, &AtRisk::Deleted];
+                if let Some(item) = Item::of(doc).filter(|item| !settled.contains(&&item.risk)) {
                     return Closing::Ask(item);
                 }
-                doc.want_save();
+                doc.save_on_request();
                 if doc.saving() {
                     return self
                         .detach(i)
@@ -4186,7 +4310,7 @@ impl PaneGroup {
         let mut unsaved = false;
         for doc in self.docs_mut() {
             edited |= doc.poll_edited();
-            unsaved |= doc.can_save();
+            unsaved |= doc.would_write(SaveWant::Auto);
         }
         (edited, unsaved)
     }
@@ -4198,14 +4322,14 @@ impl PaneGroup {
         }
     }
 
-    /// Each tab as the strip sees it, in order: its label, its unsaved dot, and its
-    /// hold (the pin badge, or the preview's italics). Borrowed, so composing a frame
-    /// costs no string per tab.
+    /// Each tab as the strip sees it, in order. Borrowed, so composing a frame costs
+    /// no string per tab.
     pub(crate) fn tab_views(&self) -> impl Iterator<Item = TabView<'_>> {
         self.tabs.iter().map(|t| TabView {
             label: t.title(),
             dirty: t.is_dirty(),
             hold: t.hold,
+            gone: t.is_gone(),
         })
     }
 
@@ -5024,18 +5148,28 @@ pub(crate) fn restore_group(
     group
 }
 
+/// Build a pane on path alone, a file named at launch, which may not exist yet.
+pub(crate) fn group_on(path: &Path, vault: Option<&Path>, seed: u64) -> PaneGroup {
+    let mut group = restore_group(&[], 0, vault, seed);
+    group.open_or_focus(path, Opening::Keep);
+    group
+}
+
 /// Build one document from a saved tab. Its text is read by the file lane, and
 /// the saved caret, scroll and folds apply when it arrives.
 fn restore_doc(saved: &store::PaneSession) -> EditorPane {
     match saved.path.as_deref() {
-        Some(p) => EditorPane::pending(
-            p,
-            PendingView {
-                cursor: Some(saved.cursor as usize),
-                scroll_y: saved.scroll_y.max(0),
-                folds: saved.folds.clone(),
-            },
-        ),
+        Some(p) => EditorPane {
+            had_file: true,
+            ..EditorPane::pending(
+                p,
+                PendingView {
+                    cursor: Some(saved.cursor as usize),
+                    scroll_y: saved.scroll_y.max(0),
+                    folds: saved.folds.clone(),
+                },
+            )
+        },
         None => EditorPane::empty(),
     }
 }
@@ -5059,7 +5193,7 @@ fn smart_home_target(line: &str, start: usize, end: usize, cursor: usize) -> usi
 
 #[cfg(test)]
 mod tests {
-    use crate::confirm::{Subject, save_and_ask};
+    use crate::confirm::{Confirm, Subject, save_and_ask};
     use crate::file;
     use crate::lane::file::FileDesk;
     use crate::lane::image::ImageDesk;
@@ -5156,6 +5290,242 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
+    /// A note opened and then moved aside, so the tab shows it gone, with where the
+    /// file went.
+    fn moved_aside(name: &str, contents: &str) -> (PathBuf, PathBuf, EditorPane) {
+        let path = tmp_note(name, contents);
+        let aside = path.with_extension("aside");
+        let mut ed = EditorPane::opened(&path);
+        assert!(!ed.file_gone());
+        std::fs::rename(&path, &aside).unwrap();
+        assert!(ed.recheck_now());
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+        assert!(ed.file_gone());
+        (path, aside, ed)
+    }
+
+    #[test]
+    fn a_deleted_file_that_comes_back_clears_the_banner() {
+        // The same file, moved back: the buffer and its edits stand.
+        let (path, aside, mut ed) = moved_aside("back-same", "v1\n");
+        assert!(!ed.recheck_now(), "still gone, and already flagged");
+        ed.text.insert_str("mine ");
+        assert!(ed.poll_edited());
+        std::fs::rename(&aside, &path).unwrap();
+        assert!(ed.recheck_now());
+        assert_eq!(ed.conflict, None);
+        assert!(!ed.file_gone());
+        assert_eq!(ed.text.text(), "mine v1\n");
+        // The edits held while it was gone are saved after the next idle window,
+        // with nothing more typed.
+        assert!(ed.poll_edited());
+        assert!(ed.want_save());
+        ed.serve_inline();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // Another file at the path: a clean buffer takes its text.
+        let (path, _, mut ed) = moved_aside("back-other", "v1\n");
+        std::fs::write(&path, "v2, longer\n").unwrap();
+        assert!(ed.recheck_now());
+        assert_eq!((ed.conflict, ed.file_gone()), (None, false));
+        assert_eq!(ed.text.text(), "v2, longer\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // Another file at the path, under edits: the user chooses.
+        let (path, _, mut ed) = moved_aside("back-edited", "v1\n");
+        ed.text.insert_str("mine ");
+        std::fs::write(&path, "v2, longer\n").unwrap();
+        assert!(ed.recheck_now());
+        assert_eq!(ed.conflict, Some(DiskConflict::Changed));
+        assert!(!ed.file_gone());
+        assert_eq!(ed.text.text(), "mine v1\n");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn only_a_save_the_user_asks_for_makes_a_deleted_file_again() {
+        for (dismissed, typed) in [(false, ""), (true, ""), (false, "mine "), (true, "mine ")] {
+            let (path, _, ed) = moved_aside("made-again", "v1\n");
+            let mut groups = [PaneGroup::with_seed(0)];
+            groups[0].push_doc(ed, Hold::Open);
+            if dismissed {
+                groups[0].active_doc_mut().forget_disk();
+            }
+            groups[0].active_doc_mut().text.insert_str(typed);
+            // The idle timer has nothing to wait for, and the focus leaving the window,
+            // which saves every note, writes nothing here.
+            assert!(!groups[0].poll_unsaved().1);
+            crate::confirm::save_all(None, &mut groups);
+            groups[0].serve_inline();
+            assert!(!path.exists());
+            assert!(groups[0].file_gone());
+
+            let doc = groups[0].active_doc_mut();
+            doc.save_on_request();
+            doc.serve_inline();
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(written, format!("{typed}v1\n"));
+            assert_eq!((doc.conflict, doc.file_gone()), (None, false));
+            assert!(!doc.text.is_modified());
+            // The note is saved on its own again from here.
+            doc.text.insert_str("more ");
+            assert!(groups[0].poll_unsaved().1);
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
+    #[test]
+    fn a_requested_save_that_fails_leaves_the_text_at_risk() {
+        use std::os::unix::fs::PermissionsExt;
+        let (path, aside, mut ed) = moved_aside("made-again-fails", "v1\n");
+        let dir = path.parent().unwrap();
+        assert_eq!(ed.at_risk(), None);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        ed.save_on_request();
+        ed.serve_inline();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ed.file_gone(), "the tab still says so");
+        assert!(matches!(ed.at_risk(), Some(AtRisk::SaveFailed(_))));
+
+        // A later automatic save does not finish what the user's could not.
+        assert!(!ed.want_save());
+        ed.serve_inline();
+        assert!(!path.exists());
+        // With the file back, the next one does, and nothing is left to ask about.
+        std::fs::rename(&aside, &path).unwrap();
+        assert!(ed.recheck_now());
+        assert!(ed.want_save());
+        ed.serve_inline();
+        assert_eq!((ed.conflict, ed.text.is_modified()), (None, false));
+        assert_eq!(ed.at_risk(), None);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_file_that_comes_back_under_the_close_panel_waits_for_the_answer() {
+        for choice in [Choice::Discard, Choice::Cancel] {
+            let (path, aside, ed) = moved_aside("back-under-panel", "v1\n");
+            let mut groups = [PaneGroup::with_seed(0)];
+            groups[0].push_doc(ed, Hold::Open);
+            groups[0].active_doc_mut().text.insert_str("oops ");
+            let asked = close_now(&mut groups[0], 0).expect("the close asks");
+            let panel = Confirm::new(Subject::Tab, [asked.clone()]).unwrap();
+            std::fs::rename(&aside, &path).unwrap();
+            assert!(groups[0].recheck_now());
+            assert_eq!(groups[0].poll_unsaved(), (true, true));
+            // The idle window runs out, or the focus leaves, with the panel up.
+            crate::confirm::save_all(Some(&panel), &mut groups);
+            groups[0].serve_inline();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1\n");
+
+            assert!(answer_now(&mut groups[0], &asked, choice).is_none());
+            // Don't save leaves the file as it came back. Cancel keeps the tab, and
+            // its edits are timed again with nothing more typed.
+            let kept = choice == Choice::Cancel;
+            assert_eq!(groups[0].tab_count(), usize::from(kept));
+            assert_eq!(groups[0].poll_unsaved(), (kept, kept));
+            crate::confirm::save_all(None, &mut groups);
+            groups[0].serve_inline();
+            let text = if kept { "oops v1\n" } else { "v1\n" };
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
+    #[test]
+    fn closing_an_unedited_note_whose_file_is_gone_leaves_it_gone() {
+        let (path, _, ed) = moved_aside("close-gone", "v1\n");
+        let mut group = PaneGroup::with_seed(0);
+        group.push_doc(ed, Hold::Open);
+        assert!(close_now(&mut group, 0).is_none());
+        assert_eq!(group.tab_count(), 0);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn reload_of_a_file_deleted_meanwhile_keeps_the_text() {
+        let path = tmp_note("reload-gone", "v1\n");
+        let mut ed = EditorPane::opened(&path);
+        ed.text.insert_str("mine ");
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        assert!(ed.recheck_now());
+        std::fs::remove_file(&path).unwrap();
+        ed.want_reload();
+        ed.serve_inline();
+        assert_eq!(ed.text.text(), "mine v1\n");
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_note_another_program_made_and_deleted_shows_gone() {
+        // A note with edits and no file yet, whose file another program makes.
+        let made_by_another = |name: &str| {
+            let path = tmp_note(name, "").with_file_name("new.md");
+            let mut ed = EditorPane::opened(&path);
+            ed.text.insert_str("mine");
+            std::fs::write(&path, "theirs\n").unwrap();
+            assert!(ed.recheck_now());
+            assert_eq!(ed.conflict, Some(DiskConflict::Changed));
+            std::fs::remove_file(&path).unwrap();
+            (path, ed)
+        };
+
+        // Reload finds it deleted, and later changes in the folder leave that be.
+        let (path, mut ed) = made_by_another("theirs-reload");
+        ed.want_reload();
+        ed.serve_inline();
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+        assert!(!ed.recheck_now());
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+        // Keep mine looks again, and Dismiss leaves the tab's mark.
+        let (path, mut ed) = made_by_another("theirs-keep");
+        ed.keep_mine();
+        ed.serve_inline();
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+        ed.forget_disk();
+        assert!(ed.file_gone());
+        assert_eq!(ed.text.text(), "mine");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_tab_is_marked_gone_until_its_file_is_there() {
+        let gone = |g: &PaneGroup| g.tab_views().map(|t| t.gone).collect::<Vec<_>>();
+        let path = tmp_note("tab-gone", "v1\n");
+        let new = path.with_file_name("new.md");
+        let mut group = group_on(&new, path.parent(), 0);
+        group.serve_inline();
+        assert_eq!(gone(&group), [false], "a note not made yet is not gone");
+        group.open_loaded(&path);
+        group.move_tab(1, 0);
+        group.activate(1);
+
+        // The tab behind the active one is marked too, and Dismiss leaves the mark.
+        std::fs::remove_file(&path).unwrap();
+        assert!(group.recheck_now());
+        assert_eq!(gone(&group), [true, false]);
+        group.activate(0);
+        group.active_doc_mut().forget_disk();
+        assert!(!group.recheck_now());
+        assert_eq!((group.conflict, gone(&group)), (None, vec![true, false]));
+
+        // So does a restart, whose session still lists the note.
+        let session = group.to_session();
+        let mut group = restore_group(&session.tabs[..1], 0, None, 0);
+        assert_eq!(gone(&group), [false], "not known before the read answers");
+        group.serve_inline();
+        assert_eq!(gone(&group), [true]);
+        std::fs::write(&path, "v1\n").unwrap();
+        assert!(group.recheck_now());
+        assert_eq!(gone(&group), [false]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
     #[test]
     fn recheck_is_a_no_op_when_the_file_is_unchanged() {
         let path = tmp_note("unchanged", "steady\n");
@@ -5238,15 +5608,53 @@ mod tests {
     }
 
     #[test]
-    fn save_recreates_a_file_deleted_underneath_it() {
-        // A missing file is not another writer's version, so saving puts it back.
+    fn a_save_that_finds_the_file_deleted_writes_only_when_the_user_asked() {
+        // The deletion has not been noticed when the save goes out.
         let path = tmp_note("save-deleted", "v1\n");
         let mut ed = EditorPane::opened(&path);
         ed.text.insert_str("kept ");
         std::fs::remove_file(&path).unwrap();
-
-        assert_eq!(ed.save_now().unwrap(), Saved::Written);
+        assert!(ed.want_save());
+        assert!(ed.serve_inline().at_risk);
+        assert!(!path.exists(), "the autosave leaves it deleted");
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+        assert_eq!(ed.text.text(), "kept v1\n");
+        ed.save_on_request();
+        ed.serve_inline();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
+
+        // Ctrl+S that gets there before the deletion is noticed.
+        ed.text.insert_str("too ");
+        std::fs::remove_file(&path).unwrap();
+        ed.save_on_request();
+        ed.serve_inline();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept too v1\n");
+        assert_eq!((ed.conflict, ed.text.is_modified()), (None, false));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn typing_after_a_save_was_asked_for_is_saved_with_it() {
+        // Ctrl+S on a deleted note, then more words and a close before the write
+        // answers: nothing is asked, and both reach the file.
+        let (path, _, ed) = moved_aside("asked-in-flight", "v1\n");
+        let mut group = PaneGroup::with_seed(0);
+        group.push_doc(ed, Hold::Open);
+        let doc = group.active_doc_mut();
+        doc.text.insert_str("a ");
+        doc.save_on_request();
+        let Some(job) = doc.take_save() else {
+            panic!("the save goes out");
+        };
+        doc.text.insert_str("b ");
+        assert_eq!(doc.at_risk(), None);
+        let Closing::Departs(mut doc) = group.close_tab(0) else {
+            panic!("the tab goes with its save");
+        };
+        doc.finish(crate::lane::file::serve(job));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a v1\n");
+        doc.serve_inline();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a b v1\n");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
@@ -8795,6 +9203,23 @@ ran the numbers
             !ed.recheck_now(),
             "the file at the new path is the one tracked"
         );
+
+        // An autosave between the two makes no note at the old name, and its text
+        // goes to the new one.
+        ed.text.insert_str("my ");
+        assert!(ed.poll_edited());
+        std::fs::rename(&b, &a).unwrap();
+        ed.want_save();
+        ed.serve_inline();
+        assert_eq!(ed.conflict, Some(DiskConflict::Deleted));
+        assert!(!b.exists());
+        assert!(ed.follow_now(&[moved(&b, &a)]));
+        assert_eq!(ed.conflict, None);
+        assert!(ed.poll_edited());
+        assert!(ed.want_save());
+        ed.serve_inline();
+        assert!(!b.exists());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "my note\n");
     }
 
     /// Hand the pane what the vault lane sends after a change outside the editor:
@@ -9182,25 +9607,53 @@ ran the numbers
     }
 
     #[test]
-    fn closing_a_note_whose_file_is_gone_saves_it_and_does_not_ask() {
+    fn closing_an_edited_note_whose_file_is_gone_asks() {
         let path = tmp_note("close-deleted", "v1\n");
         let mut group = edited_after_its_file_went(&path);
-        assert!(close_now(&mut group, 0).is_none());
+        let asked = close_now(&mut group, 0).expect("the close asks");
+        assert_eq!(asked.risk, AtRisk::Deleted);
+        assert!(answer_now(&mut group, &asked, Choice::Cancel).is_none());
+        assert_eq!((group.tab_count(), path.exists()), (1, false));
+        assert_eq!(group.text.text(), "kept v1\n");
+        assert!(answer_now(&mut group, &asked, Choice::Save).is_none());
         assert_eq!(group.tab_count(), 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
+
+        // The same after the banner's Dismiss, and the file stays gone.
+        let mut group = edited_after_its_file_went(&path);
+        group.active_doc_mut().forget_disk();
+        let asked = close_now(&mut group, 0).expect("the close asks");
+        assert_eq!(asked.risk, AtRisk::Deleted);
+        assert!(answer_now(&mut group, &asked, Choice::Discard).is_none());
+        assert_eq!((group.tab_count(), path.exists()), (0, false));
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
-    fn closing_the_window_over_a_note_whose_file_is_gone_lists_nothing() {
-        // The save the close asks for makes the file again, so the panel has no
-        // text to name that a choice on it could still let go.
+    fn a_tab_closed_before_its_files_deletion_is_noticed_comes_back() {
+        let path = tmp_note("close-unnoticed", "v1\n");
+        let mut group = PaneGroup::with_seed(0);
+        group.open_loaded(&path);
+        group.active_doc_mut().text.insert_str("kept ");
+        std::fs::remove_file(&path).unwrap();
+        let back = close_now(&mut group, 0).expect("the tab is back");
+        assert_eq!(back.risk, AtRisk::Deleted);
+        assert_eq!((group.tab_count(), path.exists()), (1, false));
+        assert_eq!(group.text.text(), "kept v1\n");
+        assert!(group.file_gone());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn closing_the_window_over_an_edited_note_whose_file_is_gone_lists_it() {
         let path = tmp_note("quit-deleted", "v1\n");
         let mut groups = [edited_after_its_file_went(&path), PaneGroup::with_seed(1)];
-        assert!(save_and_ask(Subject::Quit, &mut groups).is_none());
+        let confirm = save_and_ask(Subject::Quit, &mut groups).expect("the window asks");
+        assert_eq!(confirm.line(&confirm.items()[0]), "note: deleted on disk");
+        // Quit without saving writes nothing.
+        crate::confirm::save_the_rest(&mut groups);
         FileDesk::default().serve_inline(&mut groups, 0);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept v1\n");
-        assert_eq!(groups[0].conflict, None);
+        assert!(!path.exists());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

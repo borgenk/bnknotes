@@ -1955,9 +1955,7 @@ impl State {
             (DiskConflict::Changed, BannerButton::Secondary) => doc.keep_mine(),
             // Save: recreate the deleted file from the buffer. The save's success
             // clears the conflict.
-            (DiskConflict::Deleted, BannerButton::Primary) => {
-                doc.want_save();
-            }
+            (DiskConflict::Deleted, BannerButton::Primary) => doc.save_on_request(),
             // Dismiss: treat the file as gone (an unsaved buffer); a later save
             // recreates it.
             (DiskConflict::Deleted, BannerButton::Secondary) => doc.forget_disk(),

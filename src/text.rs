@@ -172,6 +172,12 @@ impl TextBuffer {
         self.saved_version = version;
     }
 
+    /// Record that no file holds any version of the contents, so the buffer reads
+    /// modified until a write is confirmed.
+    pub fn mark_unsaved(&mut self) {
+        self.saved_version = u64::MAX;
+    }
+
     /// End the current undo group, so the next edit starts a step of its own. A save
     /// cut here can then be undone back to exactly.
     pub fn end_group(&mut self) {

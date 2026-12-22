@@ -730,6 +730,8 @@ impl State {
             eprintln!("bnknotes: the pasted image is saved as {name}, but its note is closed");
             return;
         }
+        // The embed can be the first unsaved edit of a note no save goes out for.
+        self.ask_again();
         if self.editors[self.active_editor()].id == doc {
             self.after_edit();
         } else {
@@ -1034,6 +1036,37 @@ mod tests {
             std::fs::read_to_string(&note).unwrap(),
             "![[Pasted image 1.png]]\ntext"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_embed_landing_in_a_deleted_note_turns_the_wait_to_quit_into_the_panel() {
+        let dir = std::env::temp_dir().join(format!("bnknotes-embed-gone-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "text").unwrap();
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        groups[0].open_loaded(&note);
+        std::fs::remove_file(&note).unwrap();
+        groups[0].recheck_now();
+        let doc = groups[0].id;
+        // Nothing is at risk at the close, so the quit waits for the picture.
+        let mut quit = Quit::Running;
+        let next = quit.close(Instant::now(), &mut groups, std::iter::empty());
+        assert!(matches!(next, crate::quit::Next::Wait));
+        let name = "Pasted image 1.png";
+        assert!(embed_picture(
+            &mut groups,
+            doc,
+            name,
+            None,
+            written(name),
+            &quit
+        ));
+        let asked = quit.ask(None, &groups).expect("the embed is unsaved");
+        assert_eq!(asked.items()[0].risk, crate::pane::AtRisk::Deleted);
+        assert!(!note.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

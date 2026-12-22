@@ -1086,8 +1086,9 @@ impl Sink<'_> {
             return;
         }
         let is_dir = e.mask & IN_ISDIR != 0;
-        if is_dir && e.mask & (IN_DELETE | IN_MOVED_FROM) != 0 {
-            // Open files anywhere beneath a folder that went away check the disk.
+        if is_dir && e.mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO) != 0 {
+            // Open files anywhere beneath a folder that went away or came back check
+            // the disk.
             self.touched.everything();
         } else {
             self.touched.add(dir);
@@ -3008,6 +3009,29 @@ mod tests {
             d.watched(),
             [s.0.clone(), s.0.join("b"), s.0.join("b/x"), s.0.join("b/y")]
         );
+    }
+
+    #[test]
+    fn an_open_note_in_a_folder_that_comes_back_checks_the_disk() {
+        let s = Scratch::new("vault-back");
+        s.dirs(&["vault/work/notes", "out"]);
+        let (vault, away) = (s.0.join("vault"), s.0.join("out/work"));
+        let (work, note) = (vault.join("work"), vault.join("work/notes/a.md"));
+        fs::write(&note, b"x").unwrap();
+        let mut d = Driven::new();
+        d.open(&vault, &[]);
+        d.files(&[&note]);
+        d.events();
+        fs::rename(&work, &away).unwrap();
+        assert!(d.settled().touched_all);
+        fs::rename(&away, &work).unwrap();
+        assert!(d.settled().touched_all, "moved back");
+        // Deleted, then made again with its notes in one burst.
+        fs::remove_dir_all(&work).unwrap();
+        assert!(d.settled().touched_all);
+        fs::create_dir_all(work.join("notes")).unwrap();
+        fs::write(&note, b"x").unwrap();
+        assert!(d.settled().touched_all, "made again");
     }
 
     #[test]

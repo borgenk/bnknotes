@@ -71,10 +71,18 @@ pub(crate) fn save_and_ask(subject: Subject, groups: &mut [PaneGroup]) -> Option
 
 /// Ask for every document with unsaved edits to be written, a failed save tried
 /// again with the rest. The idle autosave and the focus leaving call this. While
-/// a panel is open, the documents at risk are left to it.
+/// a panel is open, the documents at risk are left to it, and the ones it names
+/// wait for its answer even when their risk is over.
 pub(crate) fn save_all(open: Option<&Confirm>, groups: &mut [PaneGroup]) {
     match open {
-        Some(_) => save_the_rest(groups),
+        Some(open) => {
+            save_the_rest(groups);
+            for item in open.items() {
+                if let Some(doc) = groups.iter_mut().find_map(|g| g.doc_by_id_mut(item.doc)) {
+                    doc.put_off_save();
+                }
+            }
+        }
         None => {
             for group in groups {
                 group.want_saves();
@@ -103,8 +111,8 @@ pub(crate) fn saving<'a>(
 /// A choice the panel offers. Its label depends on the risk and the subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
-    /// Write the text anyway: over another writer's version, or again after a
-    /// failed save.
+    /// Write the text anyway: over another writer's version, to a file that is gone,
+    /// or again after a failed save.
     Save,
     /// Let the text go: close the tab, quit, or switch without saving.
     Discard,
@@ -214,6 +222,9 @@ impl Confirm {
             (Subject::Tab, Some(AtRisk::Changed)) => {
                 "This note changed on disk and has unsaved edits.".to_string()
             }
+            (Subject::Tab, Some(AtRisk::Deleted)) => {
+                "This note was deleted on disk and has unsaved edits.".to_string()
+            }
             (Subject::Tab, Some(AtRisk::SaveFailed(why))) => {
                 format!("This note could not be saved: {why}")
             }
@@ -240,18 +251,21 @@ impl Confirm {
 
     /// The label choice wears on this panel.
     pub fn label(&self, choice: Choice) -> &'static str {
+        let risk = self.items.first().map(|i| &i.risk);
         match choice {
             Choice::Cancel => match self.subject {
                 Subject::Saving => "Keep waiting",
                 _ => "Cancel",
             },
-            Choice::Discard => match self.subject {
-                Subject::Tab => "Discard",
-                Subject::Quit | Subject::Saving => "Quit without saving",
-                Subject::Switch { .. } => "Switch without saving",
+            Choice::Discard => match (&self.subject, risk) {
+                (Subject::Tab, Some(AtRisk::Deleted)) => "Don't save",
+                (Subject::Tab, _) => "Discard",
+                (Subject::Quit | Subject::Saving, _) => "Quit without saving",
+                (Subject::Switch { .. }, _) => "Switch without saving",
             },
-            Choice::Save => match self.items.first().map(|i| &i.risk) {
+            Choice::Save => match risk {
                 Some(AtRisk::SaveFailed(_)) => "Try again",
+                Some(AtRisk::Deleted) => "Save",
                 _ => "Overwrite",
             },
         }
@@ -263,6 +277,7 @@ fn reason(risk: &AtRisk) -> String {
     match risk {
         AtRisk::Scratch => "not saved to a file".to_string(),
         AtRisk::Changed => "changed on disk".to_string(),
+        AtRisk::Deleted => "deleted on disk".to_string(),
         AtRisk::SaveFailed(why) => format!("could not be saved: {why}"),
         AtRisk::Saving => "still being saved".to_string(),
     }
@@ -291,6 +306,7 @@ mod tests {
         for (subject, risk) in [
             (Subject::Tab, AtRisk::Scratch),
             (Subject::Tab, AtRisk::Changed),
+            (Subject::Tab, AtRisk::Deleted),
             (Subject::Tab, AtRisk::SaveFailed("Permission denied".into())),
             (Subject::Quit, AtRisk::Scratch),
             (
@@ -312,6 +328,9 @@ mod tests {
         let c = Confirm::new(Subject::Tab, [item(0, AtRisk::Changed)]).unwrap();
         assert_eq!(c.choices(), [Choice::Save, Choice::Discard, Choice::Cancel]);
         assert_eq!(c.label(Choice::Save), "Overwrite");
+        let c = Confirm::new(Subject::Tab, [item(0, AtRisk::Deleted)]).unwrap();
+        let labels: Vec<_> = c.choices().iter().map(|&choice| c.label(choice)).collect();
+        assert_eq!(labels, ["Save", "Don't save", "Cancel"]);
         let c = Confirm::new(
             Subject::Tab,
             [item(0, AtRisk::SaveFailed("Read-only".into()))],

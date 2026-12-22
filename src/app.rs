@@ -41,7 +41,7 @@ use crate::paint::{
 use crate::palette::{Palette, PaletteAction, PaletteRow, Rows};
 use crate::pane::{
     CaretAnim, CaretBlink, CaretFrame, CaretOwner, ClickChain, Closing, Columns, EditorPane, Focus,
-    Hit, Opening, PaneGroup, PaneLayout, TreePane, restore_group,
+    Hit, Opening, PaneGroup, PaneLayout, TreePane, group_on, restore_group,
 };
 use crate::paste;
 use crate::platform::conn::{self, Connection, Fill};
@@ -1573,24 +1573,15 @@ impl State {
         let show_empty_dirs = self.vault_prefs.show_empty_dirs(&root);
         let (scale, body_size) = (self.scale(), self.body_size);
         let now = Instant::now();
-        let file = open.map(|path| {
-            [store::PaneSession {
-                path: Some(path),
-                ..Default::default()
-            }]
-        });
         for (g, pane) in layout.panes.iter().enumerate() {
-            let (tabs, active) = match (&file, g) {
-                (Some(file), 0) => (&file[..], 0),
-                _ => (&pane.tabs[..], pane.active as usize),
-            };
             // The documents with a save to write stay held until it answers. The new
             // group mints ids past the old one's, so no id names two documents.
             let seed = self.editors[g].next_seed();
-            let old = std::mem::replace(
-                &mut self.editors[g],
-                restore_group(tabs, active, Some(&root), seed),
-            );
+            let group = match &open {
+                Some(path) if g == 0 => group_on(path, Some(&root), seed),
+                _ => restore_group(&pane.tabs, pane.active as usize, Some(&root), seed),
+            };
+            let old = std::mem::replace(&mut self.editors[g], group);
             match written {
                 Some(written) => self.editors[g].carry(old, written, &root),
                 None => self.files.leave(old, g),
@@ -1646,7 +1637,7 @@ impl State {
         }
         // A file opened from the command line shows the sidebar, so its folder is
         // there to browse.
-        if file.is_some() {
+        if open.is_some() {
             self.panes.tree_visible = true;
         }
         self.refresh_title();
@@ -3874,7 +3865,7 @@ impl State {
         if doc.path.is_none() {
             eprintln!("bnknotes: no file to save to; start bnknotes with a path");
         }
-        doc.want_save();
+        doc.save_on_request();
     }
 
     /// Ask for every open document with unsaved edits to be written, across both
@@ -3966,9 +3957,9 @@ impl State {
         }
     }
 
-    /// A save found a conflict or failed. A panel up for the window's close or a
-    /// vault switch is asked again with that note listed, and while the window
-    /// waits to quit the wait turns into the panel.
+    /// A note may have come to be at risk: a save found a conflict or failed, or a
+    /// pasted picture landed. A panel up for the window's close or a vault switch is
+    /// asked again with that note listed, and the wait to quit turns into the panel.
     fn ask_again(&mut self) {
         let open = self.confirm.as_ref().map(Confirm::subject);
         if let Some(confirm) = self.quit.ask(open, &self.editors) {

@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::{File, Metadata};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -54,11 +54,20 @@ pub(in crate::lane) fn read_regular(path: &Path, max: u64) -> Result<Option<(Vec
 impl DiskSnapshot {
     /// The file's current identity, or None when it does not exist: a buffer whose
     /// file has not been saved yet, or one deleted under it. A change between None
-    /// and Some is itself a change.
+    /// and Some is itself a change. An error says nothing about whether it exists.
+    pub(in crate::lane) fn look(path: &Path) -> io::Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(m) => Ok(Some(Self::from_metadata(&m))),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The identity of a file that is there and can be looked at.
     pub(in crate::lane) fn of(path: &Path) -> Option<Self> {
-        std::fs::metadata(path)
-            .ok()
-            .map(|m| Self::from_metadata(&m))
+        Self::look(path).ok().flatten()
     }
 }
 

@@ -60,8 +60,11 @@ pub(crate) struct SaveJob {
     pub text: Rope,
     pub format: FileFormat,
     /// The identity the buffer last agreed with. A file found with another one was
-    /// written by someone else, and is left alone. A missing file is written.
+    /// written by someone else, and is left alone.
     pub expect: Option<DiskSnapshot>,
+    /// Whether to make a file that is gone again, with the folders over it: the user
+    /// asked for the save.
+    pub remake: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -71,6 +74,8 @@ pub(crate) enum SaveOutcome {
     /// The file changed since the buffer agreed with it, to this identity. Nothing
     /// was written.
     Conflict(DiskSnapshot),
+    /// The file the buffer agreed with is gone, and the job was not to make it again.
+    Deleted,
     Failed(String),
 }
 
@@ -106,6 +111,8 @@ pub(crate) enum Seen {
         text: Option<std::result::Result<Loaded, String>>,
     },
     Deleted,
+    /// The storage did not say whether the file is there.
+    Unknown,
 }
 
 pub(crate) enum Request {
@@ -329,10 +336,17 @@ fn read(path: &Path) -> Result<Loaded> {
 /// is checked here, right before the write, so a change made after the job was cut
 /// is still caught and the other writer's bytes are left alone.
 pub(crate) fn save(job: &SaveJob) -> SaveOutcome {
-    if let Some(current) = DiskSnapshot::of(&job.path)
-        && Some(current) != job.expect
-    {
-        return SaveOutcome::Conflict(current);
+    match DiskSnapshot::look(&job.path) {
+        Ok(Some(current)) if Some(current) != job.expect => return SaveOutcome::Conflict(current),
+        Ok(Some(_)) => {}
+        Ok(None) if job.remake => {
+            if let Some(Err(e)) = job.path.parent().map(std::fs::create_dir_all) {
+                return SaveOutcome::Failed(e.to_string());
+            }
+        }
+        Ok(None) if job.expect.is_some() => return SaveOutcome::Deleted,
+        Ok(None) => {}
+        Err(e) => return SaveOutcome::Failed(e.to_string()),
     }
     let bytes = file::encode(&job.text.to_string(), &job.format);
     match disk::save_atomic(&job.path, &bytes) {
@@ -345,7 +359,9 @@ pub(crate) fn save(job: &SaveJob) -> SaveOutcome {
 /// clean says the buffer had no edits when the check was asked for, and then a
 /// changed file's text comes back with the answer.
 pub(crate) fn check(path: &Path, known: Option<DiskSnapshot>, clean: bool) -> Seen {
-    let current = DiskSnapshot::of(path);
+    let Ok(current) = DiskSnapshot::look(path) else {
+        return Seen::Unknown;
+    };
     if current == known {
         return Seen::Same;
     }
@@ -1429,6 +1445,7 @@ mod tests {
             text: Rope::from_str("mine\n"),
             format: FileFormat::default(),
             expect: DiskSnapshot::of(&path),
+            remake: false,
         };
         // Another writer replaces the note after the job was cut.
         std::fs::write(dir.join("tmp"), "theirs, longer\n").unwrap();
@@ -1446,6 +1463,61 @@ mod tests {
         };
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
         assert_eq!(Some(after), DiskSnapshot::of(&path));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_save_makes_a_deleted_note_again_only_when_asked_to() {
+        let dir = temp_dir("remake");
+        let path = dir.join("work/plans/n.md");
+        std::fs::create_dir_all(dir.join("work/plans")).unwrap();
+        std::fs::write(&path, "v1\n").unwrap();
+        let job = SaveJob {
+            doc: DocId::from_raw(0),
+            ticket: 1,
+            path: path.clone(),
+            text: Rope::from_str("mine\n"),
+            format: FileFormat::default(),
+            expect: DiskSnapshot::of(&path),
+            remake: false,
+        };
+        std::fs::remove_dir_all(dir.join("work")).unwrap();
+        assert_eq!(save(&job), SaveOutcome::Deleted);
+        assert!(!dir.join("work").exists());
+        // Asked to, it makes the folders that went with the note too.
+        let job = SaveJob {
+            remake: true,
+            ..job
+        };
+        assert!(matches!(save(&job), SaveOutcome::Written(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_looked_at_is_not_taken_for_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unknown");
+        let (folder, path) = (dir.join("work"), dir.join("work/n.md"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&path, "v1\n").unwrap();
+        let mut groups = open(&path);
+        groups[0].active_doc_mut().text.insert_str("mine ");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        groups[0].recheck_now();
+        let after_check = (groups[0].conflict, groups[0].file_gone());
+        groups[0].want_saves();
+        groups[0].serve_inline();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(after_check, (None, false));
+        assert!(matches!(
+            groups[0].at_risk(),
+            Some(AtRisk::SaveFailed(why)) if why.contains("ermission denied")
+        ));
+        // The next autosave tries again, and lands.
+        groups[0].want_saves();
+        groups[0].serve_inline();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1519,6 +1591,74 @@ mod tests {
         let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
         groups[0].open_loaded(path);
         groups
+    }
+
+    #[test]
+    fn a_tab_closed_over_a_requested_save_that_does_not_land_comes_back() {
+        use std::os::unix::fs::PermissionsExt;
+        // Ctrl+S on an unedited deleted note, the last copy of its text, then a
+        // close before the answer: the folder is locked, or another file landed.
+        for locked in [true, false] {
+            let dir = temp_dir(&format!("requested-close-{locked}"));
+            let path = dir.join("n.md");
+            std::fs::write(&path, "last copy\n").unwrap();
+            let mut groups = open(&path);
+            std::fs::remove_file(&path).unwrap();
+            groups[0].recheck_now();
+            if locked {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            } else {
+                std::fs::write(&path, "theirs\n").unwrap();
+            }
+            groups[0].active_doc_mut().save_on_request();
+            let Closing::Departs(doc) = groups[0].close_tab(0) else {
+                panic!("the tab goes with its save");
+            };
+            let mut desk = FileDesk::default();
+            desk.depart(*doc, 0);
+            assert!(desk.serve_inline(&mut groups, 0).at_risk);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(groups[0].tab_count(), 1);
+            assert_eq!(groups[0].text.text(), "last copy\n");
+            // The window's close asks about it too.
+            assert!(save_and_ask(Subject::Quit, &mut groups).is_some());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_save_requested_while_an_autosave_finds_the_file_gone_makes_it_again() {
+        let dir = temp_dir("requested-during");
+        let path = dir.join("n.md");
+        std::fs::write(&path, "v1\n").unwrap();
+        let mut groups = open(&path);
+        groups[0].active_doc_mut().text.insert_str("mine ");
+        std::fs::remove_file(&path).unwrap();
+        groups[0].want_saves();
+        let mut desk = FileDesk::default();
+        let autosave = pump(&mut desk, &mut groups).pop().unwrap();
+        groups[0].active_doc_mut().save_on_request();
+        desk.answer(serve(autosave), &mut groups, 2);
+        assert!(!path.exists());
+        desk.serve_inline(&mut groups, 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine v1\n");
+        assert!(!groups[0].file_gone());
+
+        // Asked for while a save that lands is out, it writes nothing more, and does
+        // not make a file deleted later.
+        let doc = groups[0].active_doc_mut();
+        doc.text.insert_str("and ");
+        doc.want_save();
+        let autosave = pump(&mut desk, &mut groups).pop().unwrap();
+        groups[0].active_doc_mut().save_on_request();
+        desk.answer(serve(autosave), &mut groups, 2);
+        assert!(pump(&mut desk, &mut groups).is_empty());
+        std::fs::remove_file(&path).unwrap();
+        groups[0].want_checks();
+        desk.serve_inline(&mut groups, 0);
+        assert!(groups[0].file_gone());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

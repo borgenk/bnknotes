@@ -351,11 +351,14 @@ impl State {
             return;
         }
         match result {
-            Ok(path) => {
-                self.set_clipboard(path.into_os_string().into_vec(), CLIPBOARD_MIMES.to_vec());
-            }
+            Ok(path) => self.copy_path(path),
             Err(e) => eprintln!("bnknotes: could not copy the image path: {e}"),
         }
+    }
+
+    /// Put path on the clipboard as text.
+    pub(super) fn copy_path(&mut self, path: PathBuf) {
+        self.set_clipboard(path.into_os_string().into_vec(), CLIPBOARD_MIMES.to_vec());
     }
 
     /// The raw destination path of the image whose logical line starts at `ls` in

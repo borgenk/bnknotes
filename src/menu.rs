@@ -12,6 +12,8 @@
 //! item is clicked exactly where it is drawn, and there is no stored rectangle to
 //! go stale when the window resizes under an open menu.
 
+use std::path::PathBuf;
+
 use crate::platform::freetype::{FontStyle, Fonts};
 use crate::platform::geom::Rect;
 use crate::platform::shape;
@@ -41,6 +43,9 @@ pub enum MenuAction {
     AiCustomPrompt,
     /// Pin or unpin tab `tab` of pane `pane`: the right-click on a tab toggles it.
     TogglePin { pane: usize, tab: usize },
+    /// Put this path on the clipboard as text: where a tab's file is, in full or
+    /// from the vault's root.
+    CopyPath(PathBuf),
     /// Put the picture whose logical line starts at byte `line` of pane `pane` on
     /// the clipboard, as its file's bytes.
     CopyImage { pane: usize, line: usize },

@@ -4069,6 +4069,11 @@ impl PaneGroup {
         self.tabs.get(i).is_some_and(|t| t.as_diff().is_some())
     }
 
+    /// The file tab i holds, or None for a diff review and a note without a file.
+    pub(crate) fn tab_path(&self, i: usize) -> Option<&Path> {
+        self.tabs.get(i)?.as_doc()?.path.as_deref()
+    }
+
     /// The active diff review, when the active tab is one.
     pub(crate) fn active_diff(&self) -> Option<&DiffView> {
         self.tabs.get(self.active).and_then(Tab::as_diff)

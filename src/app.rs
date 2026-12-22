@@ -1780,10 +1780,8 @@ impl State {
         self.dirty = true;
     }
 
-    /// What a right-click at `(px, py)` offers: a rail chip's icon actions, a tab's
-    /// pin toggle, a picture's copy actions, an editor pane's editing commands and
-    /// (when on) AI transforms, or the file tree's new note, new folder and rename.
-    /// Anywhere else offers nothing, and so opens no menu.
+    /// What a right-click at (px, py) offers, by what is under it. A spot with no
+    /// actions of its own offers nothing, and so opens no menu.
     fn menu_items_at(&mut self, px: f32, py: f32) -> Vec<MenuItem> {
         match self.hit_test(px, py) {
             Hit::Vault(i) => self.vault_menu_items(i),
@@ -1798,7 +1796,9 @@ impl State {
                     None => self.editor_menu_items(pane),
                 }
             }
-            Hit::Tab(g, i) | Hit::TabClose(g, i) => self.tab_menu_items(g, i),
+            Hit::Tab(g, i) | Hit::TabClose(g, i) => {
+                Self::tab_menu_items(&self.editors[g], g, i, self.tree.root())
+            }
             Hit::Tree(rect) => self.tree_menu_items(rect, py),
             _ => Vec::new(),
         }
@@ -1819,22 +1819,40 @@ impl State {
         ]
     }
 
-    /// The menu a right-click on tab `i` of pane `g` offers: pin it, or unpin it if
-    /// it already is. A diff review is transient and re-homes to no document, so it
-    /// cannot be pinned and offers nothing.
-    fn tab_menu_items(&self, g: usize, i: usize) -> Vec<MenuItem> {
-        if self.editors[g].tab_is_diff(i) {
+    /// The menu of tab i in pane g: its pin, and the paths of its file. The relative
+    /// path is from the vault's root, so only a file inside the vault has one. A diff
+    /// review is transient, so it cannot be pinned and offers nothing.
+    fn tab_menu_items(
+        group: &PaneGroup,
+        g: usize,
+        i: usize,
+        vault: Option<&Path>,
+    ) -> Vec<MenuItem> {
+        if group.tab_is_diff(i) {
             return Vec::new();
         }
-        let label = if self.editors[g].is_pinned(i) {
+        let label = if group.is_pinned(i) {
             "Unpin tab"
         } else {
             "Pin tab"
         };
-        vec![MenuItem {
+        let mut items = vec![MenuItem {
             label: label.to_string(),
             action: MenuAction::TogglePin { pane: g, tab: i },
-        }]
+        }];
+        if let Some(path) = group.tab_path(i) {
+            items.push(MenuItem {
+                label: "Copy path".to_string(),
+                action: MenuAction::CopyPath(path.to_path_buf()),
+            });
+            if let Some(relative) = vault.and_then(|root| path.strip_prefix(root).ok()) {
+                items.push(MenuItem {
+                    label: "Copy relative path".to_string(),
+                    action: MenuAction::CopyPath(relative.to_path_buf()),
+                });
+            }
+        }
+        items
     }
 
     /// The indices into [`ai::ACTIONS`] offered for pane `i` right now: all of them
@@ -2163,6 +2181,7 @@ impl State {
             MenuAction::Ai(i) => self.start_ai_action(i),
             MenuAction::AiCustomPrompt => self.open_ai_prompt(),
             MenuAction::TogglePin { pane, tab } => self.toggle_pin_tab(pane, tab),
+            MenuAction::CopyPath(path) => self.copy_path(path),
             MenuAction::CopyImage { pane, line } => self.copy_image(pane, line),
             MenuAction::CopyImagePath { pane, line } => self.copy_image_path(pane, line),
             MenuAction::EditEntry(edit) => self.open_tree_field(edit),
@@ -4583,6 +4602,48 @@ mod tests {
                 ("Toggle quote", MenuAction::ToggleQuote { pane: 1 }),
             ]
         );
+    }
+
+    #[test]
+    fn the_tab_menu_copies_the_paths_its_file_has() {
+        let vault = Path::new("/home/user/vault");
+        let mut group = PaneGroup::with_seed(0);
+        let inside = group.open_or_focus(&vault.join("work/plan b.md"), Opening::Keep);
+        // A folder whose name starts like the vault's is still outside it.
+        let outside = group.open_or_focus(Path::new("/home/user/vault2/a.md"), Opening::Keep);
+        group.toggle_pin(outside);
+        group.new_tab(Scale::ONE, FONT_SIZE);
+        let blank = group.active_index();
+        let rows = |tab: usize, vault: Option<&Path>| -> Vec<(String, MenuAction)> {
+            State::tab_menu_items(&group, 1, tab, vault)
+                .into_iter()
+                .map(|item| (item.label, item.action))
+                .collect()
+        };
+        let pin = |label: &str, tab: usize| {
+            let action = MenuAction::TogglePin { pane: 1, tab };
+            (label.to_string(), action)
+        };
+        let copy = |label: &str, path: &str| (label.to_string(), MenuAction::CopyPath(path.into()));
+
+        let full = copy("Copy path", "/home/user/vault/work/plan b.md");
+        assert_eq!(
+            rows(inside, Some(vault)),
+            [
+                pin("Pin tab", inside),
+                full.clone(),
+                copy("Copy relative path", "work/plan b.md"),
+            ]
+        );
+        assert_eq!(rows(inside, None), [pin("Pin tab", inside), full]);
+        assert_eq!(
+            rows(outside, Some(vault)),
+            [
+                pin("Unpin tab", outside),
+                copy("Copy path", "/home/user/vault2/a.md"),
+            ]
+        );
+        assert_eq!(rows(blank, Some(vault)), [pin("Pin tab", blank)]);
     }
 
     #[test]

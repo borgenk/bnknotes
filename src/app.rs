@@ -3011,7 +3011,7 @@ impl State {
             let tree_h = self.tree.content_height;
             tick_scrollbar(&mut self.tree.scrollbar, tree_h, rows_h, now);
             let marks = TreeMarks {
-                caret: self.caret.shows(CaretOwner::TreeField),
+                caret: self.caret.tone(CaretOwner::TreeField),
                 drop: self.tree_drop(),
             };
             tree_field_drawn = push_tree(
@@ -3130,7 +3130,7 @@ impl State {
                 scrollbar: &ed.scrollbar,
                 selection: ed.text.selection(),
                 caret,
-                find: build_find_paint(&ed.find, &tick_tops, self.caret.shows(CaretOwner::Find(i))),
+                find: build_find_paint(&ed.find, &tick_tops, self.caret.tone(CaretOwner::Find(i))),
                 table_hover,
                 fold_hover,
                 diff: None,
@@ -3267,7 +3267,7 @@ impl State {
                 &ctx,
                 palette,
                 &layout,
-                self.caret.shows(CaretOwner::Palette),
+                self.caret.tone(CaretOwner::Palette),
             );
         }
         // The AI modal (still-working or failed) floats over everything and holds the
@@ -3321,7 +3321,7 @@ impl State {
         let scale = self.scale();
         let body_size = self.body_size;
         let config = self.caret_config;
-        let visible = self.caret.shows(CaretOwner::Editor(i));
+        let tone = self.caret.tone(CaretOwner::Editor(i));
         let from_pointer = self.caret_from_pointer;
         let fonts = &self.fonts;
         let ed = &mut self.editors[i];
@@ -3359,9 +3359,7 @@ impl State {
         // Hidden this frame (another caret holds the keyboard, an unfocused window, or
         // the blinked-off half): the anim is still ticked above so it settles, but
         // nothing is drawn.
-        if !visible {
-            return None;
-        }
+        let tone = tone?;
         let paint_rect = anim.draw_rect();
         // A moving caret is a rounded smear; a settled one (and the whole
         // animation-off path) is the plain bar, drawn as a sharp Fill.
@@ -3373,6 +3371,7 @@ impl State {
         Some(CaretPaint {
             rect: paint_rect,
             radius,
+            tone,
         })
     }
 

@@ -6,12 +6,14 @@
 //! in a line-based format: one `field value` per line, `#` comments and blank
 //! lines ignored, an unknown field skipped rather than refused so a config
 //! written for a later version still loads, and a repeating field accumulating.
-//! Today one field is read:
+//! Two fields are read:
 //!
 //! ```text
 //! # bnknotes config
 //! vault ~/notes
 //! vault ~/work/journal
+//! ai off
+//! ai provider codex
 //! ```
 //!
 //! Nothing here is fatal: a missing, oversized, or unreadable file leaves the
@@ -239,20 +241,23 @@ pub(crate) fn parse(text: &str) -> Config {
     }
 }
 
+/// The field and value each line of a config names, in file order. The first
+/// whitespace run splits them, so a value may hold spaces of its own.
+fn fields(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .map(|(field, value)| (field, value.trim()))
+}
+
 /// The AI settings a config names, laid over the defaults. Every `ai ...` line is
 /// applied in file order, so a later line overrides an earlier one; a value that
 /// names nothing recognized leaves the default standing.
 fn ai_config(text: &str) -> AiConfig {
     let mut ai = AiConfig::default();
-    for line in text.lines() {
-        let line = line.trim();
-        let Some((field, value)) = line.split_once(char::is_whitespace) else {
-            continue;
-        };
-        if field != "ai" {
-            continue;
-        }
-        match value.trim() {
+    for (_, value) in fields(text).filter(|(field, _)| *field == "ai") {
+        match value {
             "on" | "true" => ai.enabled = true,
             "off" | "false" => ai.enabled = false,
             "provider claude" => ai.provider = crate::ai::Provider::Claude,
@@ -268,25 +273,7 @@ fn ai_config(text: &str) -> AiConfig {
 /// the append knows whether a vault is already named before it adds one.
 pub(crate) fn vault_paths(text: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // The first whitespace run splits the field name from its value, so a vault
-        // path may hold spaces of its own.
-        let Some((field, value)) = line.split_once(char::is_whitespace) else {
-            continue;
-        };
-        let value = value.trim();
-        if value.is_empty() {
-            continue;
-        }
-        // Unknown fields are skipped, not refused: a config written for a later
-        // version, or for a knob still living in the source, still loads.
-        if field != "vault" {
-            continue;
-        }
+    for (_, value) in fields(text).filter(|(field, _)| *field == "vault") {
         let path = absolute(&expand_tilde(value));
         if paths.len() < MAX_VAULTS && !paths.contains(&path) {
             paths.push(path);
@@ -394,7 +381,7 @@ impl Default for AiConfig {
 }
 
 /// Caret motion settings: one master toggle plus the knobs that shape the motion.
-/// When [`Self::animate`] is off the caret snaps cell to cell as before.
+/// When [`Self::animate`] is off the caret snaps cell to cell.
 #[derive(Clone, Copy, Debug)]
 pub struct CaretConfig {
     /// Whether keyboard-driven moves ease the caret toward its target and stretch it

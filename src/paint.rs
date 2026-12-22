@@ -11,7 +11,9 @@ use crate::layout::{
 use crate::markdown;
 use crate::menu::{Menu, MenuLayout};
 use crate::palette::{self, Palette, PaletteLayout};
-use crate::pane::{DiffColumns, DiffView, DiskConflict, Hold, Naming, TabView, TreePane};
+use crate::pane::{
+    CaretTone, DiffColumns, DiffView, DiskConflict, Hold, Naming, TabView, TreePane,
+};
 use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metrics};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
@@ -103,13 +105,14 @@ pub(crate) struct DiffTint<'a> {
 }
 
 /// The caret reduced to what the painter draws: its content-space (pre-scroll)
-/// rectangle and a corner radius. A zero radius is the plain caret bar (drawn as a
+/// rectangle, a corner radius and a tone. A zero radius is the plain caret bar (drawn as a
 /// [`DrawCmd::Fill`], the pre-animation appearance); a positive radius is a smear
 /// mid-motion (a rounded rectangle). The animation lives on the pane, so the
 /// painter holds no caret state.
 pub(crate) struct CaretPaint {
     pub rect: Rect,
     pub radius: i32,
+    pub tone: CaretTone,
 }
 
 /// What the painter needs from an open find bar: the [`FindState`] itself,
@@ -121,9 +124,9 @@ pub(crate) struct FindPaint<'a> {
     /// Content-space top of each match's line, from the line index, so the tick
     /// strip places a match that sits outside the painted window correctly.
     pub tick_tops: &'a [i32],
-    /// Whether the bar draws its caret: only while the bar holds the keyboard of a
-    /// focused window, on the shown half of the blink.
-    pub caret: bool,
+    /// How the bar's caret looks, or None when it is not drawn: only the bar that
+    /// holds the keyboard of a focused window has one.
+    pub caret: Option<CaretTone>,
 }
 
 impl FindPaint<'_> {
@@ -266,12 +269,12 @@ fn code_token_color(token: markdown::CodeToken) -> u32 {
 
 /// The painter's view of an open find bar, or None when it is closed. tick_tops
 /// comes from the caller's line index, so the tick strip does not depend on which
-/// lines the windowed layout currently holds. caret is whether the bar's caret
-/// shows this frame.
+/// lines the windowed layout currently holds. caret is how the bar's caret looks
+/// this frame.
 pub(crate) fn build_find_paint<'a>(
     find: &'a FindState,
     tick_tops: &'a [i32],
-    caret: bool,
+    caret: Option<CaretTone>,
 ) -> Option<FindPaint<'a>> {
     find.is_open().then_some(FindPaint {
         state: find,
@@ -750,7 +753,7 @@ pub(crate) fn push_palette(
     ctx: &BarCtx,
     palette: &Palette,
     layout: &PaletteLayout,
-    caret: bool,
+    caret: Option<CaretTone>,
 ) {
     let scale = ctx.scale;
     let radius = scale.px(PALETTE_RADIUS);
@@ -778,10 +781,9 @@ pub(crate) fn push_palette(
     let pad_x = scale.px(PALETTE_ROW_PAD_X);
     let text_h = m.ascent + m.descent;
 
-    // The query and, after it, the caret, drawn on the shown half of its blink while
-    // the palette holds the keyboard. An empty query puts the caret at the field's
-    // start and the prompt beyond it, so the prompt reads as the space the text will
-    // fill.
+    // The query and, after it, the caret, drawn while the palette holds the
+    // keyboard. An empty query puts the caret at the field's start and the prompt
+    // beyond it, so the prompt reads as the space the text will fill.
     let caret_w = scale.px(CARET_WIDTH);
     let query_w = shape::text_advance(face, palette.query()).ceil() as i32;
     let pen = layout.field.x + pad_x;
@@ -814,7 +816,7 @@ pub(crate) fn push_palette(
             right,
         ));
     }
-    if caret {
+    if let Some(tone) = caret {
         list.push(DrawCmd::Fill {
             rect: Rect {
                 x: caret_x - shift,
@@ -822,7 +824,7 @@ pub(crate) fn push_palette(
                 w: caret_w,
                 h: text_h,
             },
-            color: CARET_COLOR,
+            color: tone.color(),
         });
     }
     if palette.query().is_empty() {
@@ -1792,11 +1794,11 @@ impl TreeGrid {
     }
 }
 
-/// What the frame lays over the tree's rows beyond the tree's own state: whether
-/// the name field's caret shows, and where a dragged entry would land.
+/// What the frame lays over the tree's rows beyond the tree's own state: how the
+/// name field's caret looks, and where a dragged entry would land.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TreeMarks {
-    pub caret: bool,
+    pub caret: Option<CaretTone>,
     pub drop: Option<TreeDrop>,
 }
 
@@ -2054,7 +2056,7 @@ fn push_tree_field_text(
     face: FaceKey,
     g: &TreeRowGeom,
     naming: &Naming,
-    caret: bool,
+    caret: Option<CaretTone>,
     scale: Scale,
 ) {
     let m = fonts.metrics(face.size());
@@ -2101,7 +2103,7 @@ fn push_tree_field_text(
             g.name_right,
         ));
     }
-    if caret && !waiting {
+    if let Some(tone) = caret.filter(|_| !waiting) {
         list.push(DrawCmd::Fill {
             rect: Rect {
                 x: x_at(naming.field.caret()),
@@ -2109,7 +2111,7 @@ fn push_tree_field_text(
                 w: scale.px(CARET_WIDTH),
                 h: ink_h,
             },
-            color: CARET_COLOR,
+            color: tone.color(),
         });
     }
 }
@@ -3726,14 +3728,14 @@ impl<'a> Painter<'a> {
         if caret.radius > 0 {
             self.list.push(DrawCmd::RoundRect {
                 rect,
-                color: CARET_COLOR,
+                color: caret.tone.color(),
                 radius: caret.radius,
                 corners: display::RoundedCorners::ALL,
             });
         } else {
             self.list.push(DrawCmd::Fill {
                 rect,
-                color: CARET_COLOR,
+                color: caret.tone.color(),
             });
         }
     }
@@ -3929,12 +3931,12 @@ fn push_find_bar(
         corners: display::RoundedCorners::ALL,
     });
 
-    // The caret after the focused field's text, drawn on the shown half of its
-    // blink while the bar holds the keyboard.
+    // The caret after the focused field's text, drawn while the bar holds the
+    // keyboard.
     let caret_after = |list: &mut DisplayList, pen: i32, baseline: i32| {
-        if !find.caret {
+        let Some(tone) = find.caret else {
             return;
-        }
+        };
         list.push(DrawCmd::Fill {
             rect: Rect {
                 x: pen + 1,
@@ -3942,7 +3944,7 @@ fn push_find_bar(
                 w: caret_w,
                 h: row_h,
             },
-            color: CARET_COLOR,
+            color: tone.color(),
         });
     };
 
@@ -4944,7 +4946,7 @@ mod tests {
         }
         let layout = p.layout(&fonts, FONT_SIZE, Scale::ONE, (600, 800));
         let mut list: DisplayList = Vec::new();
-        push_palette(&mut list, &ctx, &p, &layout, true);
+        push_palette(&mut list, &ctx, &p, &layout, Some(CaretTone::Bright));
 
         // The caret is the one CARET_COLOR fill; it must stay within the field
         // rather than running off past the panel's edge with the text.
@@ -4977,9 +4979,9 @@ mod tests {
         p.push('x');
         let layout = p.layout(&fonts, FONT_SIZE, Scale::ONE, (600, 800));
         let mut focused: DisplayList = Vec::new();
-        push_palette(&mut focused, &ctx, &p, &layout, true);
+        push_palette(&mut focused, &ctx, &p, &layout, Some(CaretTone::Bright));
         let mut unfocused: DisplayList = Vec::new();
-        push_palette(&mut unfocused, &ctx, &p, &layout, false);
+        push_palette(&mut unfocused, &ctx, &p, &layout, None);
 
         let is_caret =
             |c: &DrawCmd| matches!(c, DrawCmd::Fill { color, .. } if *color == CARET_COLOR);
@@ -5119,6 +5121,7 @@ mod tests {
             .collect()
     }
     use crate::rope::Rope;
+    use crate::theme::CARET_RESTING_COLOR;
 
     /// A pane at the window origin, the shape the layout helpers below build into,
     /// with a document no taller than the column (so no scrollbar) and a bar at rest.
@@ -6352,7 +6355,7 @@ mod tests {
         let params = PaintParams {
             // The app mirrors the current match into the selection.
             selection: Some((8, 11)),
-            find: build_find_paint(&bar, &tops, true),
+            find: build_find_paint(&bar, &tops, Some(CaretTone::Bright)),
             ..paint_params(w, h)
         };
         let list = build_display_list(&fonts, &layout, &rope, &params);
@@ -6403,15 +6406,15 @@ mod tests {
         bar.open_at(0, &buf);
         bar.push_str("one", &buf);
         let tops = tick_tops(&layout, bar.matches());
-        let list = |caret: bool| {
+        let list = |caret: Option<CaretTone>| {
             let params = PaintParams {
                 find: build_find_paint(&bar, &tops, caret),
                 ..paint_params(w, h)
             };
             build_display_list(&fonts, &layout, &rope, &params)
         };
-        let mut focused = list(true);
-        let unfocused = list(false);
+        let mut focused = list(Some(CaretTone::Bright));
+        let unfocused = list(None);
 
         // One command apart, and that command is the bar's caret: the current match
         // tick shares the caret color and must stay.
@@ -6427,6 +6430,100 @@ mod tests {
             "the extra command is the caret, got {extra:?}"
         );
         assert_eq!(focused, unfocused);
+    }
+
+    #[test]
+    fn a_resting_caret_dims_in_the_note_and_in_every_field() {
+        use crate::palette::Palette;
+
+        /// Draw with a bright and a resting caret: one command apart, by color.
+        fn assert_dims(place: &str, draw: impl Fn(Option<CaretTone>) -> DisplayList) {
+            let bright = draw(Some(CaretTone::Bright));
+            let resting = draw(Some(CaretTone::Resting));
+            assert_eq!(bright.len(), resting.len(), "{place}");
+            let changed: Vec<_> = bright
+                .iter()
+                .zip(&resting)
+                .filter(|(a, b)| a != b)
+                .collect();
+            assert!(
+                matches!(
+                    changed[..],
+                    [(
+                        DrawCmd::Fill { rect: a, color: CARET_COLOR },
+                        DrawCmd::Fill { rect: b, color: CARET_RESTING_COLOR },
+                    )] if a == b
+                ),
+                "{place}: {changed:?}"
+            );
+        }
+
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let text = "one two one\n";
+        let rope = Rope::from_str(text);
+        let (w, h) = (600i32, 200i32);
+        let wrap = w - 2 * MARGIN;
+        let layout = Layout::build(&fonts, &rope, MARGIN, MARGIN, wrap, FONT_SIZE, (0, 0));
+        assert_dims("the note", |caret| {
+            let params = PaintParams {
+                caret: caret.map(|tone| CaretPaint {
+                    rect: Rect {
+                        x: MARGIN,
+                        y: MARGIN,
+                        w: CARET_WIDTH,
+                        h: FONT_SIZE as i32,
+                    },
+                    radius: 0,
+                    tone,
+                }),
+                ..paint_params(w, h)
+            };
+            build_display_list(&fonts, &layout, &rope, &params)
+        });
+
+        let buf = crate::text::TextBuffer::from_text(text.to_string());
+        let mut bar = FindState::new();
+        bar.open_at(0, &buf);
+        bar.push_str("one", &buf);
+        let tops = tick_tops(&layout, bar.matches());
+        assert_dims("the find bar", |caret| {
+            let params = PaintParams {
+                find: build_find_paint(&bar, &tops, caret),
+                ..paint_params(w, h)
+            };
+            build_display_list(&fonts, &layout, &rope, &params)
+        });
+
+        let palette = Palette::query_input("Describe the change");
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        let field = palette.layout(&fonts, FONT_SIZE, Scale::ONE, (600, 800));
+        assert_dims("the palette", |caret| {
+            let mut list = DisplayList::new();
+            push_palette(&mut list, &ctx, &palette, &field, caret);
+            list
+        });
+
+        let fx = TreeDir::new("resting-caret");
+        let mut tree = tree_pane(&fx.0, None);
+        let edit = crate::tree::EntryEdit::Rename {
+            path: fx.0.join("note.md"),
+            is_dir: false,
+        };
+        tree.naming = Some(Naming::new(edit, None));
+        assert_dims("the tree's name field", |caret| {
+            let mut list = DisplayList::new();
+            let marks = TreeMarks { caret, drop: None };
+            push_tree(
+                &mut list,
+                &fonts,
+                &tree,
+                view(320, 400),
+                Scale::ONE,
+                FONT_SIZE,
+                marks,
+            );
+            list
+        });
     }
 
     #[test]
@@ -6448,7 +6545,7 @@ mod tests {
         let tops = tick_tops(&layout, bar.matches());
         let params = PaintParams {
             selection: Some((0, 3)),
-            find: build_find_paint(&bar, &tops, true),
+            find: build_find_paint(&bar, &tops, Some(CaretTone::Bright)),
             ..paint_params(w, h)
         };
         let list = build_display_list(&fonts, &layout, &rope, &params);
@@ -7170,7 +7267,7 @@ mod tests {
         let params = PaintParams {
             view,
             content_height: layout.text_height() + 2 * MARGIN,
-            find: build_find_paint(&find, &tops, true),
+            find: build_find_paint(&find, &tops, Some(CaretTone::Bright)),
             ..paint_params(view.w, view.h)
         };
         let list = build_display_list(&fonts, &layout, &rope, &params);

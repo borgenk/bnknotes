@@ -27,7 +27,7 @@ use crate::rope::Rope;
 use crate::scale::Scale;
 use crate::store;
 use crate::text::{DragGrain, TextBuffer};
-use crate::theme::{DIFF_MARGIN, FONT_SIZE, MARGIN, RAIL_W};
+use crate::theme::{CARET_COLOR, CARET_RESTING_COLOR, DIFF_MARGIN, FONT_SIZE, MARGIN, RAIL_W};
 use crate::tree;
 
 /// While drag-selecting, a pointer this close to the top or bottom edge (in
@@ -232,10 +232,30 @@ pub(crate) struct CaretFrame {
 /// How long the caret stays shown, then hidden, while idle. Activity resets it to
 /// shown, so it never blinks out mid-keystroke.
 const CARET_BLINK: Duration = Duration::from_millis(500);
-/// How many toggles a blink run lasts, about ten seconds at the cadence above. The
-/// count is odd, so the last toggle hides the caret. Resting takes an untouched
-/// focused window to no timers at all, so it stops waking the loop.
-const CARET_BLINK_TOGGLES: u32 = 21;
+/// How long an untouched caret blinks before it rests.
+const CARET_RUN: Duration = Duration::from_secs(5 * 60);
+/// The toggles in a run. The count is even, so the last one brings the caret back
+/// from its hidden half, resting. A rested caret arms no timer, so an untouched
+/// window stops waking the loop.
+const CARET_RUN_TOGGLES: u32 = (CARET_RUN.as_millis() / CARET_BLINK.as_millis()) as u32;
+
+/// How a drawn caret looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaretTone {
+    /// The shown half of the blink.
+    Bright,
+    /// The blink has run out: still, and dimmed.
+    Resting,
+}
+
+impl CaretTone {
+    pub(crate) fn color(self) -> u32 {
+        match self {
+            Self::Bright => CARET_COLOR,
+            Self::Resting => CARET_RESTING_COLOR,
+        }
+    }
+}
 
 /// What holds the keyboard and so draws the window's one caret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,17 +270,16 @@ pub(crate) enum CaretOwner {
 }
 
 /// The window's blink clock: whether the window holds keyboard focus, which caret
-/// it drives, whether that caret shows this frame, when it next toggles, and how
-/// many toggles the run has left. A run is spent by the toggles alone, so an
-/// untouched window ends up dark and timerless; any caret activity starts a fresh
-/// one. A caret with nothing to draw it parks, armed for nothing, and starts a run
-/// the moment it can be seen again, so a caret coming back never sits solid or
-/// dark without blinking.
+/// it drives, how that caret looks this frame, when it next toggles, and how many
+/// toggles the run has left. A run is spent by the toggles alone, so an untouched
+/// window ends up with a dimmed caret and no timer; any caret activity starts a
+/// fresh one. A caret with nothing to draw it parks, armed for nothing, and starts
+/// a run the moment it can be seen again, so a caret coming back always blinks.
 ///
 /// ```text
-///   focus_in, new owner ──▶ blinking ──21 toggles──▶ rested (hidden, no deadline)
-///                             ▲  ▲                        │
-///                             │  └──── caret activity ◀───┘
+///   focus_in, new owner ──▶ blinking ──run spent──▶ rested (dimmed, no deadline)
+///                             ▲  ▲                       │
+///                             │  └──── caret activity ◀──┘
 ///                             │
 ///   no owner, out of view ──▶ parked (nothing armed) ──back in view
 ///
@@ -275,9 +294,9 @@ pub(crate) struct CaretBlink {
     /// Whether the caret is drawn nowhere right now. A parked clock arms no timer
     /// and starts a fresh run when the caret is back in view.
     parked: bool,
-    /// Whether the blink is on its shown half.
-    shown: bool,
-    /// When the next toggle is due, or None while rested, parked or unfocused.
+    /// How the caret looks, or None on the blink's hidden half.
+    tone: Option<CaretTone>,
+    /// When the next toggle is due, or None while nothing is armed.
     at: Option<Instant>,
     /// Toggles left in this run; zero means rested or parked, and nothing is armed.
     left: u32,
@@ -290,16 +309,17 @@ impl CaretBlink {
             window_focused: false,
             owner: None,
             parked: true,
-            shown: true,
+            tone: Some(CaretTone::Bright),
             at: None,
             left: 0,
         }
     }
 
-    /// Whether owner's caret is drawn this frame. Only the clock's own owner ever
-    /// is, so two carets never show at once.
-    pub(crate) fn shows(&self, owner: CaretOwner) -> bool {
-        self.window_focused && self.shown && self.owner == Some(owner)
+    /// How owner's caret looks this frame, or None when it is not drawn. Only the
+    /// clock's own owner ever is, so two carets never show at once.
+    pub(crate) fn tone(&self, owner: CaretOwner) -> Option<CaretTone> {
+        self.tone
+            .filter(|_| self.window_focused && self.owner == Some(owner))
     }
 
     /// Whether the window holds keyboard focus.
@@ -334,9 +354,9 @@ impl CaretBlink {
             return;
         }
         self.parked = false;
-        self.shown = true;
+        self.tone = Some(CaretTone::Bright);
         self.at = Some(now + CARET_BLINK);
-        self.left = CARET_BLINK_TOGGLES;
+        self.left = CARET_RUN_TOGGLES;
     }
 
     /// Drive owner's caret. A new owner shows its caret at once with a fresh run,
@@ -369,12 +389,12 @@ impl CaretBlink {
     /// matches the fresh run that starts then.
     fn park(&mut self) {
         self.parked = true;
-        self.shown = true;
+        self.tone = Some(CaretTone::Bright);
         self.at = None;
         self.left = 0;
     }
 
-    /// Advance the clock, returning whether the caret's visibility changed (the only
+    /// Advance the clock, returning whether the caret's look changed (the only
     /// reason a blink repaints). in_flight is the smooth caret still easing, which
     /// holds the caret shown and re-runs the cycle, so it never blinks out mid-motion
     /// and gets a full run once it settles.
@@ -383,9 +403,9 @@ impl CaretBlink {
             return false;
         }
         if in_flight {
-            let changed = !self.shown;
+            let was = self.tone;
             self.bump(now);
-            return changed;
+            return self.tone != was;
         }
         if self.left == 0 {
             return false;
@@ -393,17 +413,18 @@ impl CaretBlink {
         match self.at {
             Some(at) if at <= now => {
                 self.left -= 1;
-                let was = self.shown;
+                let was = self.tone;
                 if self.left == 0 {
-                    // The run is spent: rest hidden, whichever half the count
-                    // would have landed on.
-                    self.shown = false;
+                    self.tone = Some(CaretTone::Resting);
                     self.at = None;
                 } else {
-                    self.shown = !self.shown;
+                    self.tone = match was {
+                        Some(_) => None,
+                        None => Some(CaretTone::Bright),
+                    };
                     self.at = Some(now + CARET_BLINK);
                 }
-                self.shown != was
+                self.tone != was
             }
             _ => false,
         }
@@ -8061,16 +8082,16 @@ ran the numbers
     fn blink_toggles_on_the_interval() {
         let mut t = Instant::now();
         let mut b = doc_blink(t);
-        assert!(b.shows(DOC), "activity shows the caret");
+        assert!(b.tone(DOC).is_some(), "activity shows the caret");
         // Short of the deadline nothing moves; past it the caret toggles and asks
         // for the repaint.
         t += CARET_BLINK / 2;
         assert!(!b.tick(t, false));
-        assert!(b.shows(DOC));
+        assert!(b.tone(DOC).is_some());
         assert!(blink_step(&mut b, &mut t), "a toggle repaints");
-        assert!(!b.shows(DOC), "the caret blinks off");
+        assert!(b.tone(DOC).is_none(), "the caret blinks off");
         assert!(blink_step(&mut b, &mut t));
-        assert!(b.shows(DOC), "and back on");
+        assert!(b.tone(DOC).is_some(), "and back on");
     }
 
     #[test]
@@ -8081,46 +8102,57 @@ ran the numbers
         // out mid-motion, and it comes out of the ease with a full run.
         t += CARET_BLINK * 3;
         assert!(!b.tick(t, true), "already shown, so nothing repaints");
-        assert!(b.shows(DOC));
+        assert!(b.tone(DOC).is_some());
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
-        for _ in 0..(CARET_BLINK_TOGGLES - 1) {
+        for _ in 0..(CARET_RUN_TOGGLES - 1) {
             blink_step(&mut b, &mut t);
         }
         assert!(b.wake_at().is_some(), "the ease re-ran the whole run");
     }
 
     #[test]
-    fn blink_rests_hidden_and_timerless_after_its_run() {
-        let mut t = Instant::now();
+    fn blink_rests_dimmed_and_timerless_after_five_minutes() {
+        let start = Instant::now();
+        let mut t = start;
         let mut b = doc_blink(t);
-        for _ in 0..CARET_BLINK_TOGGLES {
+        while b.wake_at().is_some() && t < start + Duration::from_secs(3600) {
+            assert_ne!(b.tone(DOC), Some(CaretTone::Resting));
             blink_step(&mut b, &mut t);
         }
-        assert!(!b.shows(DOC), "an untouched caret rests hidden, not solid");
-        assert_eq!(b.wake_at(), None, "a rested caret arms no timer");
+        assert_eq!(t - start, Duration::from_secs(300));
+        assert_eq!(b.tone(DOC), Some(CaretTone::Resting));
         // Later ticks stay quiet, and so does a frame that still has the caret in
         // view: this is the state that takes an idle focused window to zero
         // wake-ups.
         b.set_in_view(true, t);
         assert!(!blink_step(&mut b, &mut t));
         assert!(!blink_step(&mut b, &mut t));
-        assert!(!b.shows(DOC));
+        assert_eq!(b.tone(DOC), Some(CaretTone::Resting));
         assert_eq!(b.wake_at(), None);
+        // An unfocused window draws no caret, rested or not.
+        b.focus_out();
+        assert_eq!(b.tone(DOC), None);
+        b.focus_in(t);
+        assert_eq!(b.tone(DOC), Some(CaretTone::Bright));
     }
 
     #[test]
     fn blink_resumes_on_activity_after_resting() {
         let mut t = Instant::now();
         let mut b = doc_blink(t);
-        for _ in 0..CARET_BLINK_TOGGLES {
+        for _ in 0..CARET_RUN_TOGGLES {
             blink_step(&mut b, &mut t);
         }
         assert_eq!(b.wake_at(), None);
         b.bump(t);
-        assert!(b.shows(DOC), "typing shows the caret at once");
+        assert_eq!(
+            b.tone(DOC),
+            Some(CaretTone::Bright),
+            "typing lights the caret at once"
+        );
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
         assert!(blink_step(&mut b, &mut t), "and starts a fresh run");
-        assert!(!b.shows(DOC));
+        assert!(b.tone(DOC).is_none());
     }
 
     #[test]
@@ -8128,19 +8160,22 @@ ran the numbers
         let mut t = Instant::now();
         let mut b = CaretBlink::new();
         b.follow(Some(DOC), t);
-        assert!(!b.shows(DOC), "no caret before the compositor sends enter");
+        assert!(
+            b.tone(DOC).is_none(),
+            "no caret before the compositor sends enter"
+        );
         assert_eq!(b.wake_at(), None);
         b.focus_in(t);
         blink_step(&mut b, &mut t);
         b.focus_out();
-        assert!(!b.shows(DOC));
+        assert!(b.tone(DOC).is_none());
         assert_eq!(b.wake_at(), None);
         // Every frame reports the caret in view, and pointer events or reloads bump
         // the clock: neither brings the caret back or arms a deadline until focus
         // returns.
         b.set_in_view(true, t);
         b.bump(t);
-        assert!(!b.shows(DOC), "a bumped clock stays dark unfocused");
+        assert!(b.tone(DOC).is_none(), "a bumped clock stays dark unfocused");
         assert_eq!(b.wake_at(), None);
         assert!(
             !b.tick(t, true),
@@ -8150,9 +8185,9 @@ ran the numbers
             !blink_step(&mut b, &mut t),
             "an unfocused window never toggles"
         );
-        assert!(!b.shows(DOC));
+        assert!(b.tone(DOC).is_none());
         b.focus_in(t);
-        assert!(b.shows(DOC), "focus back shows the caret at once");
+        assert!(b.tone(DOC).is_some(), "focus back shows the caret at once");
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
     }
 
@@ -8161,7 +8196,7 @@ ran the numbers
         let mut t = Instant::now();
         let mut b = doc_blink(t);
         blink_step(&mut b, &mut t);
-        assert!(!b.shows(DOC), "caught on the blinked-off half");
+        assert!(b.tone(DOC).is_none(), "caught on the blinked-off half");
         // The cursor scrolls out of the painted band: nothing to toggle.
         b.set_in_view(false, t);
         assert_eq!(b.wake_at(), None);
@@ -8169,7 +8204,7 @@ ran the numbers
         // Scrolled back, it shows at once and blinks a fresh run with no key
         // pressed.
         b.set_in_view(true, t);
-        assert!(b.shows(DOC));
+        assert!(b.tone(DOC).is_some());
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
         assert!(blink_step(&mut b, &mut t));
     }
@@ -8195,23 +8230,24 @@ ran the numbers
         // The palette takes the keyboard on the document's hidden half: its caret
         // shows at once with a fresh run, and the document's stays off.
         b.follow(Some(CaretOwner::Palette), t);
-        assert!(b.shows(CaretOwner::Palette));
+        assert!(b.tone(CaretOwner::Palette).is_some());
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
         // Through a whole run and after it, the document draws nothing.
-        for _ in 0..CARET_BLINK_TOGGLES {
+        for _ in 0..CARET_RUN_TOGGLES {
             blink_step(&mut b, &mut t);
-            assert!(!b.shows(DOC));
-            assert!(!b.shows(CaretOwner::Editor(1)));
-            assert!(!b.shows(CaretOwner::Find(0)));
+            assert!(b.tone(DOC).is_none());
+            assert!(b.tone(CaretOwner::Editor(1)).is_none());
+            assert!(b.tone(CaretOwner::Find(0)).is_none());
         }
-        assert!(
-            !b.shows(CaretOwner::Palette),
-            "the field's run rests hidden too"
+        assert_eq!(
+            b.tone(CaretOwner::Palette),
+            Some(CaretTone::Resting),
+            "the field's caret rests the same way"
         );
         // Handing the keyboard back starts the document's caret afresh.
         b.follow(Some(DOC), t);
-        assert!(b.shows(DOC));
-        assert!(!b.shows(CaretOwner::Palette));
+        assert!(b.tone(DOC).is_some());
+        assert!(b.tone(CaretOwner::Palette).is_none());
         assert_eq!(b.wake_at(), Some(t + CARET_BLINK));
     }
 
@@ -8225,7 +8261,7 @@ ran the numbers
         b.bump(t);
         assert_eq!(b.wake_at(), None, "activity there arms nothing");
         assert!(!blink_step(&mut b, &mut t));
-        assert!(!b.shows(DOC));
+        assert!(b.tone(DOC).is_none());
     }
 
     #[test]
@@ -8240,12 +8276,12 @@ ran the numbers
         assert!(blink_step(&mut b, &mut t));
         let mut u = Instant::now();
         let mut spent = doc_blink(u);
-        let changes = (0..CARET_BLINK_TOGGLES)
+        let changes = (0..CARET_RUN_TOGGLES)
             .filter(|_| blink_step(&mut spent, &mut u))
             .count();
         assert_eq!(
-            changes as u32, CARET_BLINK_TOGGLES,
-            "every toggle of a run flips the caret, the last one off"
+            changes as u32, CARET_RUN_TOGGLES,
+            "every toggle of a run changes the caret, the last one to resting"
         );
     }
 

@@ -128,6 +128,9 @@ pub(crate) const FONT_SIZE: u32 = 14;
 pub(crate) const MARGIN: i32 = 40;
 /// The caret: a thin vertical bar at the cursor position.
 pub(crate) const CARET_COLOR: u32 = 0x00ff_ffff;
+/// The caret once its blink has run out: about halfway to the background, so it
+/// still marks the place and reads as resting.
+pub(crate) const CARET_RESTING_COLOR: u32 = 0x008d_9093;
 pub(crate) const CARET_WIDTH: i32 = 2;
 
 /// The overlay scrollbar down the right edge of a content pane and of the sidebar.

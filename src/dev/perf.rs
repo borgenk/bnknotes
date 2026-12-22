@@ -41,6 +41,7 @@ use crate::lane::search::{Answer, KEPT_BYTES, NoteSet, Query, Stale, scan_notes}
 use crate::layout::{ImageUi, Layout, LayoutCtx, LineIndex};
 use crate::markdown;
 use crate::paint::{CaretPaint, PaintParams, build_display_list};
+use crate::pane::CaretTone;
 use crate::platform::error::{Error, Result};
 use crate::platform::freetype::Fonts;
 use crate::platform::geom::Rect;
@@ -595,6 +596,7 @@ fn params(scroll_y: i32, selection: Option<(usize, usize)>) -> PaintParams<'stat
                 h: FONT_SIZE as i32,
             },
             radius: 0,
+            tone: CaretTone::Bright,
         }),
         find: None,
     }

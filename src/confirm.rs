@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use crate::history::Way;
 use crate::keymap::KeyAction;
 use crate::pane::{AtRisk, DocId, EditorPane, PaneGroup};
 
@@ -19,8 +20,8 @@ pub(crate) enum Subject {
     Quit,
     /// A second close while the window waits for saves to be written.
     Saving,
-    /// A switch to the vault rooted here.
-    Switch { root: PathBuf },
+    /// A switch to the vault rooted here, by a step this way when there is one.
+    Switch { root: PathBuf, way: Option<Way> },
 }
 
 /// One document at risk: which, the name its tab shows, and why.
@@ -312,6 +313,7 @@ mod tests {
             (
                 Subject::Switch {
                     root: PathBuf::from("/home/user/work"),
+                    way: None,
                 },
                 AtRisk::Scratch,
             ),

@@ -990,7 +990,7 @@ mod tests {
 
     use crate::confirm::{Subject, save_and_ask, save_the_rest};
     use crate::lane::file::*;
-    use crate::pane::{AtRisk, Closing, DiskConflict, Opening, PendingView, restore_group};
+    use crate::pane::{AtRisk, Closing, DiskConflict, Opening, SavedView, restore_group};
     use crate::store::PaneSession;
 
     #[test]
@@ -1915,6 +1915,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         let switch = Subject::Switch {
             root: dir.join("other"),
+            way: None,
         };
         assert!(
             save_and_ask(switch, &mut old).is_none(),
@@ -1963,6 +1964,7 @@ mod tests {
         // out, and the lane holds it.
         let switch = Subject::Switch {
             root: dir.join("other"),
+            way: None,
         };
         let asked = save_and_ask(switch, &mut old).expect("b is asked about");
         assert_eq!(asked.items().len(), 1);
@@ -2374,7 +2376,7 @@ mod tests {
         let closed = groups[0].detach(0).expect("the tab");
         desk.depart(closed, 0);
         let elsewhere = PathBuf::from("/home/user/other/b.md");
-        desk.depart(EditorPane::pending(&elsewhere, PendingView::default()), 0);
+        desk.depart(EditorPane::pending(&elsewhere, SavedView::default()), 0);
         desk.rename_root(&link, &real);
         let held: Vec<Option<&Path>> = desk.departing().map(|d| d.path.as_deref()).collect();
         assert_eq!(held, [Some(real.join("a.md").as_path()), Some(&*elsewhere)]);
@@ -2671,7 +2673,7 @@ mod tests {
         let dir = TestDir::new("hit-pending");
         let path = dir.join("n.md");
         std::fs::write(&path, "first line\nsecond target\n").unwrap();
-        let mut doc = EditorPane::pending(&path, PendingView::default());
+        let mut doc = EditorPane::pending(&path, SavedView::default());
         doc.place_cursor(18);
         assert_eq!(doc.text.cursor(), 0, "no text to place it in yet");
         doc.serve_inline();
@@ -2685,9 +2687,9 @@ mod tests {
         std::fs::write(&path, "abc\n").unwrap();
         let mut doc = EditorPane::pending(
             &path,
-            PendingView {
+            SavedView {
                 cursor: Some(99),
-                ..PendingView::default()
+                ..SavedView::default()
             },
         );
         doc.serve_inline();

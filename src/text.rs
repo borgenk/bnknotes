@@ -128,6 +128,11 @@ impl TextBuffer {
         }
     }
 
+    /// Take no edits until reload brings the text.
+    pub fn lock(&mut self) {
+        self.locked = true;
+    }
+
     /// The full buffer contents as an owned `String`. The rope is not
     /// contiguous, so this materializes it; used for saving and in tests, not on
     /// the per-frame path (which reads lines from [`rope`](Self::rope)).
@@ -188,19 +193,39 @@ impl TextBuffer {
     /// clean: the contents now match the file again. Used when a document's text
     /// arrives and when the editor reloads one changed outside it, so a locked
     /// buffer takes edits from here on. Undo history is dropped (it described the
-    /// old contents), the cursor returns to the top, and the version advances
-    /// (never reused) so anything keyed on the version re-derives against the new
-    /// text rather than a stale cache from a coincidentally equal number.
+    /// old contents), the cursor stays on the text it was on, and the version
+    /// advances (never reused) so anything keyed on the version re-derives against
+    /// the new text rather than a stale cache from a coincidentally equal number.
     pub fn reload(&mut self, text: String) {
         self.locked = false;
-        self.text = Rope::from_str(&text);
-        self.cursor = 0;
+        let text = Rope::from_str(&text);
+        let cursor = self.cursor_across(&text);
+        self.text = text;
+        self.cursor = self.snap(cursor);
         self.anchor = None;
         self.undo.clear();
         self.redo.clear();
         self.group = Coalesce::None;
         self.touch();
         self.saved_version = self.version;
+    }
+
+    /// Where the cursor goes when new takes the text's place. Text ahead of the
+    /// change keeps its offset and text after it moves with the end. Inside the
+    /// change the offset is kept, up to where the change ends.
+    fn cursor_across(&self, new: &Rope) -> usize {
+        let old = &self.text;
+        let prefix = new.common_prefix_len(old);
+        if self.cursor <= prefix {
+            return self.cursor;
+        }
+        let suffix = new.common_suffix_len(old, new.len().min(old.len()) - prefix);
+        let from_end = old.len() - self.cursor;
+        if from_end <= suffix {
+            new.len() - from_end
+        } else {
+            self.cursor.min(new.len() - suffix)
+        }
     }
 
     /// Stamp the contents with a fresh version. Called after every change so
@@ -1811,7 +1836,6 @@ mod tests {
         b.reload("brand new from disk".to_string());
         assert_eq!(b.text(), "brand new from disk");
         assert!(!b.is_modified(), "a reload matches disk, so it reads clean");
-        assert_eq!(b.cursor, 0, "the caret returns to the top");
         assert!(
             b.version() > dirty_version,
             "the version advances so caches keyed on it re-derive"
@@ -1823,6 +1847,31 @@ mod tests {
             "brand new from disk",
             "reload clears undo history"
         );
+    }
+
+    #[test]
+    fn reload_leaves_the_caret_on_the_text_it_was_on() {
+        // The caret is at the bar in the old text and in the new.
+        for (old, new) in [
+            ("one\ntw|o\n", "zero\none\ntw|o\n"),
+            ("one\ntw|o\n", "tw|o\n"),
+            ("one\ntw|o\n", "one\ntw|o\nthree\n"),
+            ("---\na: 1\n---\n|text\n", "---\na: 1\nb: 2\n---\n|text\n"),
+            // Its own text changed: the same offset, no further than the change.
+            ("aa bb|bb cc", "aa xx|xxxx cc"),
+            ("a longer wo|rd, end", "a|, end"),
+            ("abc|", "|"),
+            ("|", "text"),
+            // Never inside a character.
+            ("xxa|bcd", "xx|\u{1f600}!"),
+        ] {
+            let (at, want) = (old.find('|').unwrap(), new.find('|').unwrap_or(0));
+            let mut b = TextBuffer::from_text(old.replace('|', ""));
+            b.set_cursor(at, false);
+            b.reload(new.replace('|', ""));
+            assert_eq!(b.cursor(), want, "{old:?} to {new:?}");
+            assert_eq!(b.selection(), None);
+        }
     }
 
     // --- In-grid table editing ---------------------------------------------

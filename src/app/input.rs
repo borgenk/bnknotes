@@ -7,6 +7,7 @@ use crate::app::primary::selected;
 use crate::app::{State, TabDrag, TabHover, TreeDrag, VaultDrag};
 use crate::confirm::Confirm;
 use crate::find;
+use crate::history::Way;
 use crate::keymap::{self, KeyAction};
 use crate::menu::{Menu, MenuLayout};
 use crate::paint::{
@@ -65,6 +66,16 @@ impl KeyRepeat {
             key: None,
             at: None,
         }
+    }
+}
+
+/// Which way a press of this mouse button steps through the notes shown. Mice send
+/// one pair of buttons or the other.
+fn way_of(button: u32) -> Option<Way> {
+    match button {
+        wl_pointer::BTN_SIDE | wl_pointer::BTN_BACK => Some(Way::Back),
+        wl_pointer::BTN_EXTRA | wl_pointer::BTN_FORWARD => Some(Way::Forward),
+        _ => None,
     }
 }
 
@@ -206,6 +217,8 @@ fn apply_editor_action(
         | KeyAction::FocusPaneA
         | KeyAction::FocusPaneB
         | KeyAction::CloseTab
+        | KeyAction::Back
+        | KeyAction::Forward
         | KeyAction::None => false,
     };
     // A source the corner button pinned open closes once the caret leaves its line.
@@ -538,8 +551,12 @@ impl State {
             }
             KeyAction::ToggleSecondPane => {
                 self.panes.second_open = !self.panes.second_open;
-                if !self.panes.second_open && self.focus == Focus::Editor(1) {
-                    self.focus_pane(0);
+                if !self.panes.second_open {
+                    // With the tree focused, its notes open in the pane left on screen.
+                    self.last_editor = 0;
+                    if self.focus == Focus::Editor(1) {
+                        self.focus_pane(0);
+                    }
                 }
                 self.dirty = true;
                 self.save_session();
@@ -560,6 +577,14 @@ impl State {
                 if self.panes.second_open {
                     self.focus_pane(1);
                 }
+                return Ok(());
+            }
+            KeyAction::Back => {
+                self.take_step(Way::Back);
+                return Ok(());
+            }
+            KeyAction::Forward => {
+                self.take_step(Way::Forward);
                 return Ok(());
             }
             KeyAction::CloseTab => {
@@ -1040,6 +1065,10 @@ impl State {
                     && state == wl_pointer::BUTTON_STATE_PRESSED
                 {
                     self.on_middle_press();
+                } else if let Some(way) = way_of(button)
+                    && state == wl_pointer::BUTTON_STATE_PRESSED
+                {
+                    self.on_way_press(way);
                 }
             }
             wl_pointer::EV_AXIS => {
@@ -1264,6 +1293,23 @@ impl State {
             return Hit::TabStrip(g);
         }
         Hit::None
+    }
+
+    /// A press on the back or forward button, wherever the pointer is. It ends a name
+    /// being typed and closes what floats over the window as any other press does,
+    /// and one that closed something does no more.
+    fn on_way_press(&mut self, way: Way) {
+        self.clear_tree_notice();
+        let (px, py) = (self.pointer_x, self.pointer_y);
+        if self.on_tree_field(px, py)
+            || self.press_ends_tree_field(px, py)
+            || self.close_menu()
+            || self.close_palette()
+            || self.close_image_view()
+        {
+            return;
+        }
+        self.take_step(way);
     }
 
     /// Drag splitter `s` so its column edge follows window x `px`: splitter 0
@@ -2393,6 +2439,7 @@ impl State {
             match target {
                 Target::Url(url) => self.open_link(url),
                 Target::Note { path, heading } => {
+                    self.history.jumps(i);
                     self.editors[i].follow_note(&path, heading, (px, py), Instant::now());
                     self.focus_pane(i);
                     self.save_session();
@@ -2832,6 +2879,21 @@ mod tests {
         press(&mut ed, &fonts, rect, false, &[KeyAction::Backspace]);
         assert_eq!(ed.text.text(), "![x](cat.png)\nbottom");
         assert_eq!(ed.selected_picture(), Some(0), "the caret on the picture");
+    }
+
+    #[test]
+    fn either_pair_of_thumb_buttons_goes_back_and_forward() {
+        // The codes a compositor passes on from the kernel's input events.
+        for (button, way) in [
+            (0x113, Some(Way::Back)),
+            (0x114, Some(Way::Forward)),
+            (0x115, Some(Way::Forward)),
+            (0x116, Some(Way::Back)),
+            (0x110, None),
+            (0x117, None),
+        ] {
+            assert_eq!(way_of(button), way, "button {button:#x}");
+        }
     }
 
     #[test]

@@ -745,6 +745,11 @@ pub(crate) struct Columns {
 }
 
 impl PaneLayout {
+    /// How many content panes are on screen: A, and B while it is open.
+    pub(crate) fn shown(&self) -> usize {
+        if self.second_open { 2 } else { 1 }
+    }
+
     /// Lay the columns out across the device `width`×`height` at display `scale`,
     /// below a top bar of height `top`. The logical sidebar width and splitter
     /// thickness are scaled to device pixels here, so the persisted layout stays
@@ -1120,29 +1125,29 @@ pub(crate) enum LoadState {
     Ready,
     /// The text is to be read.
     Wanted {
-        view: PendingView,
+        view: SavedView,
     },
     Loading {
         ticket: u32,
-        view: PendingView,
+        view: SavedView,
     },
     /// The read failed, and the tab says why. It closes normally, and the note loads
     /// if its file can be read later.
     Failed {
         message: String,
-        view: PendingView,
+        view: SavedView,
     },
-    /// A link led to a note that does not exist. The tab says so and offers to make
-    /// it, and the note loads if its file turns up.
+    /// A link, or a step back or forward, led to a note that does not exist. The tab
+    /// says so and offers to make it, and the note loads if its file turns up.
     Missing {
-        view: PendingView,
+        view: SavedView,
     },
 }
 
-/// Where a document that has not loaded yet puts its caret, scroll and folds when
-/// its text arrives, and what the session keeps for it meanwhile.
+/// A place in a document: its caret, scroll and folds. One that has not loaded yet
+/// goes there when its text arrives, and the session keeps it meanwhile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PendingView {
+pub(crate) struct SavedView {
     /// A byte offset, clamped into the text when it arrives. None parks the caret
     /// past the frontmatter at the top.
     pub cursor: Option<usize>,
@@ -1216,9 +1221,10 @@ struct Reload {
 #[derive(Debug)]
 struct FileWork {
     load: LoadState,
-    /// The tab was opened by a link, so a read that finds no file leaves it Missing.
-    /// Any other tab with no file is a new note, empty until it is saved.
-    linked: bool,
+    /// The tab was opened by a link or by going back to its note, so a read that
+    /// finds no file leaves it Missing. Any other tab with no file is a new note,
+    /// empty until it is saved.
+    expects_file: bool,
     save: SaveState,
     check: CheckState,
     follow: Option<Follow>,
@@ -1241,7 +1247,7 @@ impl Default for FileWork {
     fn default() -> Self {
         Self {
             load: LoadState::Ready,
-            linked: false,
+            expects_file: false,
             save: SaveState::default(),
             check: CheckState::default(),
             follow: None,
@@ -1367,6 +1373,10 @@ pub(crate) struct EditorPane {
     /// A caret placed before the text arrived is brought into view, the folds over
     /// it opened, at the first layout once the text is here.
     reveal_caret: bool,
+    /// The folds over the caret are opened at the next layout with the text here. A
+    /// step puts the caret where it was left and a read replaces the text around it,
+    /// so either can leave it in a folded section.
+    uncover_caret: bool,
     /// The heading a followed link names, gone to at the first layout with the text
     /// here, since the layout's index is what knows the headings.
     wanted_heading: Option<String>,
@@ -1413,6 +1423,7 @@ impl EditorPane {
             body_size: FONT_SIZE,
             autosave_seen: 0,
             reveal_caret: false,
+            uncover_caret: false,
             wanted_heading: None,
         }
     }
@@ -1439,7 +1450,7 @@ impl EditorPane {
     /// A document for the note at path whose text is still to be read, resolving
     /// inline images against its folder. Nothing touches the disk here: the tab
     /// shows at once, and view applies when the text arrives.
-    pub(crate) fn pending(path: &Path, view: PendingView) -> Self {
+    pub(crate) fn pending(path: &Path, view: SavedView) -> Self {
         let image_dir = path.parent().map(Path::to_path_buf);
         Self {
             text: TextBuffer::locked(),
@@ -1539,7 +1550,7 @@ impl EditorPane {
     }
 
     /// The place a document that has not loaded keeps for its text.
-    fn pending_view(&self) -> Option<&PendingView> {
+    fn pending_view(&self) -> Option<&SavedView> {
         match &self.work.load {
             LoadState::Ready => None,
             LoadState::Wanted { view }
@@ -1564,6 +1575,69 @@ impl EditorPane {
                 self.reveal_caret = true;
             }
         }
+    }
+
+    /// Copy where the document is into view, reusing its buffer. One whose text has
+    /// not arrived is where it goes when it does.
+    pub(crate) fn copy_view(&self, view: &mut SavedView) {
+        view.folds.clear();
+        match self.pending_view() {
+            Some(pending) => {
+                view.cursor = pending.cursor;
+                view.scroll_y = pending.scroll_y;
+                view.folds.extend_from_slice(&pending.folds);
+            }
+            None => {
+                view.cursor = Some(self.text.cursor());
+                view.scroll_y = self.scroll_y;
+                view.folds
+                    .extend(self.folds.lines().map(|line| line as u32));
+            }
+        }
+    }
+
+    /// Go back to view, now or when the text arrives. The next layout holds the
+    /// scroll to the text there is.
+    fn go_to_view(&mut self, view: &SavedView) {
+        self.wanted_heading = None;
+        self.reveal_caret = false;
+        self.uncover_caret = true;
+        self.request_caret_snap();
+        match &mut self.work.load {
+            LoadState::Ready => {
+                // Setting the caret drops the selection, so one still where it was
+                // is left alone.
+                if let Some(cursor) = view.cursor.filter(|&at| at != self.text.cursor()) {
+                    self.text.set_cursor(cursor, false);
+                }
+                self.scroll_y = view.scroll_y;
+                self.folds
+                    .restore(view.folds.iter().map(|&line| line as usize));
+            }
+            LoadState::Wanted { view: pending }
+            | LoadState::Loading { view: pending, .. }
+            | LoadState::Failed { view: pending, .. }
+            | LoadState::Missing { view: pending } => pending.clone_from(view),
+        }
+    }
+
+    /// A link or a step led to this tab, so a note that is not on disk says so. One
+    /// the session brought back empty, with no file, is read again to find out.
+    fn led_to(&mut self) {
+        self.work.expects_file = true;
+        let holds_nothing =
+            self.conflict.is_none() && self.text.rope().len() == 0 && !self.text.is_modified();
+        if holds_nothing && self.file_gone() {
+            self.text.lock();
+            self.work.load = LoadState::Wanted {
+                view: SavedView::default(),
+            };
+        }
+    }
+
+    /// Whether a followed link's heading is still to be gone to.
+    pub(crate) fn seeks_heading(&self) -> bool {
+        self.wanted_heading.is_some()
     }
 
     /// Go to the heading a link calls name, now or when the text arrives. A note
@@ -2015,9 +2089,9 @@ impl EditorPane {
 
     /// Take the first read of the file: its text, at the place view keeps for it, or
     /// what the tab shows with no text.
-    fn take_read(&mut self, result: std::result::Result<Loaded, String>, view: PendingView) {
+    fn take_read(&mut self, result: std::result::Result<Loaded, String>, view: SavedView) {
         match result {
-            Ok(loaded) if loaded.disk.is_none() && self.work.linked => {
+            Ok(loaded) if loaded.disk.is_none() && self.work.expects_file => {
                 self.work.load = LoadState::Missing { view };
             }
             Ok(loaded) => {
@@ -2041,11 +2115,12 @@ impl EditorPane {
         self.conflict = None;
         self.conflict_disk = None;
         self.save_error = None;
+        self.uncover_caret = true;
         self.request_caret_snap();
     }
 
     /// Put the caret, scroll and folds where a saved tab or a search hit left them.
-    fn apply_view(&mut self, view: PendingView) {
+    fn apply_view(&mut self, view: SavedView) {
         if let Some(cursor) = view.cursor {
             self.text.set_cursor(cursor, false);
         }
@@ -2730,15 +2805,17 @@ impl EditorPane {
     /// that paint or hit-test the viewport use this; cursor-only operations use
     /// [`Self::ensure_index`] with [`Self::cursor_window`] instead.
     pub(crate) fn ensure_layout(&mut self, fonts: &Fonts, rect: Rect) {
-        if self.reveal_caret && self.is_ready() {
-            self.reveal_caret = false;
-            self.open_folds_at_cursor(fonts, rect);
-            self.scroll_caret_into_view(fonts, rect);
-        }
-        if self.is_ready()
-            && let Some(name) = self.wanted_heading.take()
-        {
-            self.land_on_heading(fonts, rect, &name);
+        if self.is_ready() {
+            let reveal = std::mem::take(&mut self.reveal_caret);
+            if std::mem::take(&mut self.uncover_caret) || reveal {
+                self.open_folds_at_cursor(fonts, rect);
+            }
+            if reveal {
+                self.scroll_caret_into_view(fonts, rect);
+            }
+            if let Some(name) = self.wanted_heading.take() {
+                self.land_on_heading(fonts, rect, &name);
+            }
         }
         self.ensure_index(fonts, rect);
         self.ensure_window(fonts, rect);
@@ -4703,7 +4780,7 @@ impl PaneGroup {
             }
             return i;
         }
-        let mut doc = EditorPane::pending(path, PendingView::default());
+        let mut doc = EditorPane::pending(path, SavedView::default());
         doc.set_scale(self.scale, self.body_size);
         doc.set_vault_root(self.vault.as_deref());
         doc.id = self.mint_id();
@@ -4750,11 +4827,38 @@ impl PaneGroup {
             self.open_or_focus(path, Opening::Keep);
         }
         let doc = self.active_doc_mut();
-        doc.work.linked = true;
+        doc.led_to();
         doc.clicks = ClickChain::spent(at.0, at.1, now);
         if let Some(heading) = heading {
             doc.go_to_heading(heading);
         }
+    }
+
+    /// The note the pane shows, and whether its tab is the preview. A note moved
+    /// outside the editor is where it went, while the lane still checks that. None
+    /// for an empty pane, a diff review and a scratch tab.
+    pub(crate) fn shown_note(&self) -> Option<(&EditorPane, &Path, bool)> {
+        let tab = self.tabs.get(self.active)?;
+        let doc = tab.as_doc()?;
+        let path = match &doc.work.follow {
+            Some(follow) => &follow.to,
+            None => doc.path.as_ref()?,
+        };
+        Some((doc, path, tab.hold == Hold::Preview))
+    }
+
+    /// Whether a tab holds the note at path.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        self.docs().any(|doc| doc.path.as_deref() == Some(path))
+    }
+
+    /// Show the note at path as it was at view, in its tab or in a new one. One no
+    /// longer on disk says so and is not made again.
+    pub(crate) fn return_to(&mut self, path: &Path, view: &SavedView, opening: Opening) {
+        self.open_or_focus(path, opening);
+        let doc = self.active_doc_mut();
+        doc.led_to();
+        doc.go_to_view(view);
     }
 
     /// Close tab `i`. Closing the last tab empties the pane (no tabs). The active
@@ -4909,23 +5013,15 @@ impl PaneGroup {
                 .iter()
                 .filter(|t| lasting(t))
                 .filter_map(|t| {
-                    t.as_doc().map(|d| match d.pending_view() {
-                        // A tab whose text has not arrived keeps the place it was
-                        // opened with, so a quick quit does not lose it.
-                        Some(view) => store::PaneSession {
-                            path: d.path.clone(),
-                            cursor: view.cursor.unwrap_or(0) as u64,
-                            scroll_y: view.scroll_y,
-                            folds: view.folds.clone(),
-                            hold: t.hold,
-                        },
-                        None => store::PaneSession {
-                            path: d.path.clone(),
-                            cursor: d.text.cursor() as u64,
-                            scroll_y: d.scroll_y,
-                            folds: d.folds.lines().map(|l| l as u32).collect(),
-                            hold: t.hold,
-                        },
+                    let doc = t.as_doc()?;
+                    let mut view = SavedView::default();
+                    doc.copy_view(&mut view);
+                    Some(store::PaneSession {
+                        path: doc.path.clone(),
+                        cursor: view.cursor.unwrap_or(0) as u64,
+                        scroll_y: view.scroll_y,
+                        folds: view.folds,
+                        hold: t.hold,
                     })
                 })
                 .collect(),
@@ -4940,7 +5036,7 @@ impl PaneGroup {
 impl EditorPane {
     /// The document for the note at path, its text read by the lane's load.
     pub(crate) fn opened(path: &Path) -> Self {
-        let mut doc = Self::pending(path, PendingView::default());
+        let mut doc = Self::pending(path, SavedView::default());
         doc.serve_inline();
         doc
     }
@@ -5378,7 +5474,7 @@ fn restore_doc(saved: &store::PaneSession) -> EditorPane {
             had_file: true,
             ..EditorPane::pending(
                 p,
-                PendingView {
+                SavedView {
                     cursor: Some(saved.cursor as usize),
                     scroll_y: saved.scroll_y.max(0),
                     folds: saved.folds.clone(),
@@ -5465,6 +5561,55 @@ mod tests {
             "a clean buffer reloads"
         );
         assert!(ed.conflict.is_none(), "a silent reload raises no conflict");
+    }
+
+    #[test]
+    fn a_note_changed_on_disk_keeps_its_caret_and_scroll() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = fold_rect();
+        let body = "line\n".repeat(200) + "here\n" + &"line\n".repeat(200);
+        let (_dir, path) = tmp_note("reload-place", &body);
+        let mut ed = EditorPane::opened(&path);
+        let at = body.find("here").unwrap();
+        ed.text.set_cursor(at, false);
+        ed.ensure_layout(&fonts, rect);
+        ed.scroll_caret_into_view(&fonts, rect);
+        let scroll = ed.scroll_y;
+        assert!(scroll > 0);
+
+        std::fs::write(&path, format!("added\n{body}")).unwrap();
+        assert!(ed.recheck_now());
+        ed.ensure_layout(&fonts, rect);
+        assert_eq!(ed.text.cursor(), at + "added\n".len());
+        assert_eq!(ed.scroll_y, scroll);
+
+        // The banner's Reload drops the edits and keeps the place.
+        ed.text.insert_str("mine ");
+        std::fs::write(&path, &body).unwrap();
+        assert!(ed.recheck_now());
+        assert_eq!(ed.conflict, Some(DiskConflict::Changed));
+        ed.want_reload();
+        ed.serve_inline();
+        assert_eq!(ed.text.text(), body);
+        assert_eq!(ed.text.cursor(), at);
+    }
+
+    #[test]
+    fn a_fold_a_change_on_disk_puts_over_the_caret_opens() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = fold_rect();
+        let (_dir, path) = tmp_note("reload-fold", "# One\nhid\n# Two\nshown\n");
+        let mut ed = EditorPane::opened(&path);
+        ed.ensure_layout(&fonts, rect);
+        assert!(ed.toggle_fold_at(&fonts, rect, 0));
+        ed.text.set_cursor("# One\nhid\n# Two\nsh".len(), false);
+
+        // The heading that ended the folded section goes, so the caret's line joins it.
+        std::fs::write(&path, "# One\nhid\nshown\n").unwrap();
+        assert!(ed.recheck_now());
+        ed.ensure_layout(&fonts, rect);
+        assert_eq!(ed.text.cursor(), "# One\nhid\nsh".len());
+        assert!(ed.cursor_in_window());
     }
 
     #[test]
@@ -6539,13 +6684,13 @@ ran the numbers
         // A hit inside the frontmatter keeps the caret there, where a saved caret
         // is parked on the first line past the block.
         let (_dir, path) = tmp_note("hit-frontmatter", "---\ntitle: lantern\n---\nbody\n");
-        let mut hit = EditorPane::pending(&path, PendingView::default());
+        let mut hit = EditorPane::pending(&path, SavedView::default());
         hit.place_cursor(11);
         hit.serve_inline();
         assert_eq!(hit.text.cursor(), 11);
-        let saved = PendingView {
+        let saved = SavedView {
             cursor: Some(11),
-            ..PendingView::default()
+            ..SavedView::default()
         };
         let mut restored = EditorPane::pending(&path, saved);
         restored.serve_inline();
@@ -7042,6 +7187,44 @@ ran the numbers
         group.open_loaded(&to);
         assert!(group.is_ready());
         assert_eq!(group.missing_path(), None);
+    }
+
+    #[test]
+    fn a_restored_tab_whose_note_is_gone_says_so_once_a_link_or_a_step_leads_to_it() {
+        let dir = TestDir::new("missing-restored");
+        let (from, gone) = (dir.join("from.md"), dir.join("gone.md"));
+        std::fs::write(&from, "[x](gone.md)").unwrap();
+        std::fs::write(&gone, "text").unwrap();
+        let mut group = PaneGroup::with_seed(0);
+        group.open_loaded(&gone);
+        group.open_loaded(&from);
+        let session = group.to_session();
+        std::fs::remove_file(&gone).unwrap();
+
+        for by_link in [true, false] {
+            let mut group = restore_group(&session.tabs, session.active as usize, Some(&dir), 8);
+            group.serve_inline();
+            if by_link {
+                group.follow_note(&gone, None, (0.0, 0.0), Instant::now());
+            } else {
+                group.return_to(&gone, &SavedView::default(), Opening::Keep);
+            }
+            // Nothing typed is taken and then hidden, before the read answers or after.
+            group.text.insert_str("typed");
+            group.serve_inline();
+            assert_eq!(group.missing_path(), Some(gone.as_path()));
+            assert_eq!(group.tab_count(), 2);
+            group.text.insert_str("typed");
+            assert_eq!(group.text.text(), "");
+            assert!(!group.text.is_modified());
+
+            // The button still makes a note that takes text.
+            assert!(group.press_create((60.0, 60.0), Instant::now() + Duration::from_secs(5)));
+            group.text.insert_str("words");
+            group.serve_inline();
+            assert_eq!(std::fs::read_to_string(&gone).unwrap(), "words");
+            std::fs::remove_file(&gone).unwrap();
+        }
     }
 
     #[test]
@@ -8376,7 +8559,7 @@ ran the numbers
     #[test]
     fn a_note_laid_out_while_it_loads_holds_its_pictures_places_once_its_text_arrives() {
         let (_dir, path) = tmp_note("loading-pictures", "intro\n\n![](cat.png)\n");
-        let mut pane = EditorPane::pending(&path, PendingView::default());
+        let mut pane = EditorPane::pending(&path, SavedView::default());
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
         let rect = Rect {
             x: 0,
@@ -10131,6 +10314,7 @@ ran the numbers
         let mut groups = [scratch_with("a thought"), PaneGroup::with_seed(1)];
         let switch = Subject::Switch {
             root: PathBuf::from("/home/user/work"),
+            way: None,
         };
         let confirm = save_and_ask(switch, &mut groups).unwrap();
         assert_eq!(confirm.label(Choice::Discard), "Switch without saving");
@@ -10337,7 +10521,7 @@ ran the numbers
     #[test]
     fn a_loading_tab_takes_no_edits() {
         let (_dir, path) = tmp_note("loading-no-edits", "from disk\n");
-        let mut ed = EditorPane::pending(&path, PendingView::default());
+        let mut ed = EditorPane::pending(&path, SavedView::default());
         let version = ed.text.version();
         ed.text.insert_str("typed ");
         ed.text.paste_str("pasted");
@@ -10356,7 +10540,7 @@ ran the numbers
     #[test]
     fn a_stale_load_answer_is_dropped() {
         let (_dir, path) = tmp_note("stale-load", "old\n");
-        let mut ed = EditorPane::pending(&path, PendingView::default());
+        let mut ed = EditorPane::pending(&path, SavedView::default());
         let Some(first) = ed.take_load() else {
             panic!("the load goes out");
         };

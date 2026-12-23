@@ -123,6 +123,14 @@ impl Folds {
         true
     }
 
+    /// Fold exactly the headings on lines, going back to how a note was left.
+    pub fn restore(&mut self, lines: impl Iterator<Item = usize> + Clone) {
+        if !lines.clone().eq(self.lines()) {
+            self.lines = lines.take(MAX_FOLDS).collect();
+            self.revision += 1;
+        }
+    }
+
     /// Unfold everything. Returns whether anything was folded.
     pub fn clear(&mut self) -> bool {
         if self.lines.is_empty() {

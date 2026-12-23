@@ -116,6 +116,13 @@ pub mod wl_pointer {
     pub const BTN_RIGHT: u32 = 0x111;
     /// The middle mouse button (Linux input-event-codes `BTN_MIDDLE`).
     pub const BTN_MIDDLE: u32 = 0x112;
+    /// The two thumb buttons, which most mice send for back and forward. The codes
+    /// are those of the kernel's input-event-codes.
+    pub const BTN_SIDE: u32 = 0x113;
+    pub const BTN_EXTRA: u32 = 0x114;
+    /// The buttons other mice send for them.
+    pub const BTN_FORWARD: u32 = 0x115;
+    pub const BTN_BACK: u32 = 0x116;
     /// wl_pointer.button_state: a press (vs 0 = release).
     pub const BUTTON_STATE_PRESSED: u32 = 1;
     /// wl_pointer.axis: the vertical scroll axis (vs 1 = horizontal).

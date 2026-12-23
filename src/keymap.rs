@@ -11,7 +11,8 @@
 //! Every other key dispatches in two steps. Physical keys (Backspace, Enter, the
 //! arrows, Home/End, Page Up/Down) dispatch on the evdev keycode, because their meaning
 //! does not move with the layout, and most of them jump further with Ctrl held:
-//! Ctrl+Left moves a word and Ctrl+Home reaches the document start. Ctrl combos
+//! Ctrl+Left moves a word and Ctrl+Home reaches the document start. Alt+Left and
+//! Alt+Right go back and forward through the notes shown. Ctrl combos
 //! dispatch on the keysym, so a shortcut follows the letter the user sees: Ctrl+W
 //! closes the tab on QWERTY and on Dvorak alike. Anything else is text, and goes
 //! through the compose machine.
@@ -43,6 +44,9 @@ pub enum KeyAction {
     /// Move one word left/right (Ctrl+Left / Ctrl+Right).
     WordLeft,
     WordRight,
+    /// Go back or forward through the notes shown (Alt+Left / Alt+Right).
+    Back,
+    Forward,
     /// Move to the very start/end of the buffer (Ctrl+Home / Ctrl+End).
     DocStart,
     DocEnd,
@@ -102,7 +106,10 @@ pub fn action(xkb: &Xkb, keycode: u32) -> KeyAction {
     // moves by word, Ctrl+Home/End to the document ends, and Ctrl+Backspace/Delete
     // remove a whole word.
     let ctrl = xkb.ctrl_active();
+    let alt_alone = xkb.alt_active() && !ctrl && !xkb.shift_active();
     match keycode {
+        keycode::LEFT if alt_alone => return KeyAction::Back,
+        keycode::RIGHT if alt_alone => return KeyAction::Forward,
         keycode::BACKSPACE => {
             return ctrl_or(ctrl, KeyAction::DeleteWordBack, KeyAction::Backspace);
         }
@@ -250,6 +257,28 @@ mod tests {
                 KeyAction::None,
                 "key {key} with mods {mods:#x} and Super"
             );
+        }
+    }
+
+    #[test]
+    fn alt_alone_with_an_arrow_goes_back_and_forward() {
+        // Real modifier masks: Shift is index 0, Control index 2 and Mod1, where
+        // keymaps put Alt, index 3.
+        const SHIFT: u32 = 1;
+        const CTRL: u32 = 1 << 2;
+        const ALT: u32 = 1 << 3;
+        let mut xkb = Xkb::new().expect("xkb context");
+        xkb.load_minimal_keymap()
+            .expect("the minimal keymap compiles");
+        for (mods, left, right) in [
+            (ALT, KeyAction::Back, KeyAction::Forward),
+            (0, KeyAction::Left, KeyAction::Right),
+            (ALT | SHIFT, KeyAction::Left, KeyAction::Right),
+            (ALT | CTRL, KeyAction::WordLeft, KeyAction::WordRight),
+        ] {
+            xkb.update_modifiers(mods, 0, 0, 0);
+            assert_eq!(action(&xkb, keycode::LEFT), left, "mods {mods:#x}");
+            assert_eq!(action(&xkb, keycode::RIGHT), right, "mods {mods:#x}");
         }
     }
 

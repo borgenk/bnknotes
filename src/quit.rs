@@ -148,7 +148,7 @@ impl Quit {
     /// lets go of nothing it did not name. A wait with no panel up becomes one.
     pub fn ask(&self, open: Option<&Subject>, groups: &[PaneGroup]) -> Option<Confirm> {
         let subject = match open {
-            Some(Subject::Switch { root }) => Subject::Switch { root: root.clone() },
+            Some(switch @ Subject::Switch { .. }) => switch.clone(),
             Some(Subject::Quit | Subject::Saving) => Subject::Quit,
             None if matches!(self, Quit::Saving { .. }) => Subject::Quit,
             Some(Subject::Tab) | None => return None,
@@ -258,6 +258,7 @@ mod tests {
     use crate::platform::test_dir::TestDir;
     use std::path::{Path, PathBuf};
 
+    use crate::history::Way;
     use crate::lane::file::{self, FileDesk};
     use crate::lane::state::{Request, SessionDesk};
     use crate::pane::AtRisk;
@@ -428,9 +429,10 @@ mod tests {
         };
         let names: Vec<&str> = again.items().iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["Plans", "untitled"]);
-        // The same holds for a vault switch.
+        // The same holds for a vault switch, which stays the step it was.
         let switch = Subject::Switch {
             root: dir.join("other"),
+            way: Some(Way::Back),
         };
         let again = quit.ask(Some(&switch), &groups).unwrap();
         assert_eq!((again.subject(), again.items().len()), (&switch, 2));

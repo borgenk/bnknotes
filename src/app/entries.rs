@@ -497,6 +497,11 @@ impl State {
             None => false,
         };
         self.dirty = true;
+        if result.is_ok()
+            && let Some((from, to)) = edit.renames()
+        {
+            self.history.follow(from, to);
+        }
         let path = match result {
             Ok(path) => path,
             Err(e) => {

@@ -26,6 +26,7 @@ use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
 use crate::config::{self, CaretConfig, IconKeys, Vault, VaultKind, vault_name};
 use crate::confirm::{self, Choice, Confirm, Subject};
+use crate::history::{History, Led, Way};
 use crate::icon::ChipPx;
 use crate::index::{Caps, Cut, Index, Progress};
 use crate::lane::file::{FileDesk, Settled};
@@ -516,6 +517,15 @@ impl Drags {
         end
     }
 
+    /// Whether the button carries anything.
+    fn any(&self) -> bool {
+        self.splitter.is_some()
+            || self.scroll.is_some()
+            || self.tab.is_some()
+            || self.vault.is_some()
+            || self.tree.is_some()
+    }
+
     /// Let go of what names a tab or a row of the vault being left: a held
     /// scrollbar thumb, a carried tab, and a pressed tree row, which would open or
     /// land in the vault that takes its place. A splitter and a chip belong to the
@@ -684,6 +694,8 @@ struct State {
     /// only: a "where I just was" that outlived the session would be answering a
     /// question nobody asked.
     last_vault: Option<PathBuf>,
+    /// The notes shown before and after the one on screen, within this run.
+    history: History,
     /// The commands the palette ran last, kept across runs in the session.
     recent: RecentCommands,
     /// The launch's choice of vault while the paths it rests on resolve.
@@ -1110,6 +1122,7 @@ impl State {
             confirm: None,
             search: search::Results::default(),
             last_vault: None,
+            history: History::default(),
             recent: session.recent,
             launch,
             image_view: None,
@@ -1539,9 +1552,13 @@ impl State {
     /// notes are written first, and a document whose text that cannot keep is asked
     /// about before anything is let go.
     pub(super) fn switch_vault(&mut self, i: usize) {
-        let Some(root) = self.vaults.get(i).map(|v| v.path.clone()) else {
-            return;
-        };
+        if let Some(root) = self.vaults.get(i).map(|v| v.path.clone()) {
+            self.move_to_vault(root, None);
+        }
+    }
+
+    /// Switch the window to the vault at root, by a step this way when there is one.
+    fn move_to_vault(&mut self, root: PathBuf, way: Option<Way>) {
         if self.confirm.is_some() {
             return;
         }
@@ -1549,17 +1566,24 @@ impl State {
         if self.tree.root() == Some(root.as_path()) {
             return;
         }
-        let subject = Subject::Switch { root: root.clone() };
+        let subject = Subject::Switch {
+            root: root.clone(),
+            way,
+        };
         match confirm::save_and_ask(subject, &mut self.editors) {
             Some(confirm) => self.open_confirm(confirm),
-            None => self.enter_vault(root),
+            None => self.enter_vault(root, way),
         }
     }
 
-    /// Replace the panes and the tree with those of the vault at root.
-    fn enter_vault(&mut self, root: PathBuf) {
+    /// Replace the panes and the tree with those of the vault at root, and show the
+    /// note a step this way leads to there.
+    fn enter_vault(&mut self, root: PathBuf, way: Option<Way>) {
+        self.watch_notes();
+        let pane = self.last_editor;
         // A move the launch held gives way to the user's.
         self.launch.drop_held();
+        self.rename_steps();
         let leaving = self.tree.root().map(Path::to_path_buf);
         // Where the window is leaving, for the palette to offer coming back to.
         self.last_vault = leaving
@@ -1571,8 +1595,52 @@ impl State {
         if !leaving.is_some_and(|r| self.launch.renamed(&r)) {
             self.save_session();
         }
-        self.open_vault(root, None, None);
+        self.open_vault(root.clone(), None, None);
+        let left = (self.last_vault.as_deref(), pane);
+        let shown = &mut self.editors[..self.panes.shown()];
+        if let Some(pane) = self.history.entered(left, &root, way, shown) {
+            self.focus_pane(pane);
+        }
         self.save_session();
+    }
+
+    /// The window is about to leave its root. Steps made there under a path that
+    /// turned out to live elsewhere go by the real one from now on.
+    fn rename_steps(&mut self) {
+        if let Some(at) = self.tree.root() {
+            self.history.follow(at, self.launch.current(at));
+        }
+    }
+
+    /// Look for steps in what the panes show now. A tab being dragged counts where
+    /// it is let go.
+    fn watch_notes(&mut self) {
+        if self.drags.tab.is_none() {
+            let shown = &self.editors[..self.panes.shown()];
+            self.history
+                .watch(self.tree.root(), shown, self.last_editor);
+        }
+    }
+
+    /// Go back or forward one step. A button carrying something keeps the window as
+    /// it is until it is let go.
+    pub(super) fn take_step(&mut self, way: Way) {
+        if self.drags.any() || self.editors.iter().any(|group| group.dragging()) {
+            return;
+        }
+        self.watch_notes();
+        let shown = &mut self.editors[..self.panes.shown()];
+        let (root, vaults) = (self.tree.root(), &self.vaults);
+        let known = |root: &Path| vaults.iter().any(|v| v.path == root);
+        let led = self.history.go(way, root, shown, self.last_editor, known);
+        match led {
+            Led::Nowhere => {}
+            Led::Pane(pane) => {
+                self.focus_pane(pane);
+                self.save_session();
+            }
+            Led::Vault(root) => self.move_to_vault(root, Some(way)),
+        }
     }
 
     /// Put the panes and the tree of the vault at root in place of the window's, with
@@ -1670,6 +1738,13 @@ impl State {
     /// A launch path resolved: re-key the rail, and move the window where the launch
     /// asks.
     fn apply_resolved(&mut self, answer: lane::resolve::Resolved) {
+        // The steps in the window's own vault are renamed when the window is, which
+        // can be held.
+        if let lane::resolve::Subject::Vault(written) = &answer.subject
+            && self.tree.root() != Some(written.as_path())
+        {
+            self.history.follow(written, &answer.facts.real);
+        }
         let active = self.tree.root().map(Path::to_path_buf);
         let pending = self.lanes.resolving();
         let outcome = self.launch.resolved(
@@ -1716,6 +1791,7 @@ impl State {
         }
         let subject = Subject::Switch {
             root: landing.root.clone(),
+            way: None,
         };
         match confirm::save_and_ask(subject, &mut self.editors) {
             Some(confirm) => {
@@ -1766,6 +1842,10 @@ impl State {
         let moved = self.launch.landed(&mut self.vaults, &root, &mut released);
         self.rail_changed(moved, released);
         let has_file = open.is_some();
+        self.rename_steps();
+        if written.is_none() {
+            self.history.landed();
+        }
         self.open_vault(root, open, written.as_deref());
         if first {
             let (sidebar, focus) = self.launch.remembered_layout();
@@ -1776,6 +1856,9 @@ impl State {
                 self.panes.tree_visible,
                 self.panes.second_open,
             );
+            if let Focus::Editor(pane) = self.focus {
+                self.last_editor = pane;
+            }
         }
         self.save_session();
     }
@@ -2174,6 +2257,7 @@ impl State {
     /// Open `path` and select the match at `offset`, the way the find bar lands on
     /// one: the caret goes there and the view scrolls to show it.
     fn open_match(&mut self, path: &Path, offset: usize) {
+        self.history.jumps(self.last_editor);
         self.open_file(path, Opening::Keep);
         let i = self.active_editor();
         // A note that changed under the scan can be shorter than the hit's offset, so
@@ -2621,7 +2705,7 @@ impl State {
                     }
                 }
                 lane::Answer::File(answer) => {
-                    let shown = if self.panes.second_open { 2 } else { 1 };
+                    let shown = self.panes.shown();
                     let settled = self.files.answer(answer, &mut self.editors, shown);
                     self.vault_pass.files.merge(settled);
                 }
@@ -2692,6 +2776,9 @@ impl State {
                     group.want_follows(&moves);
                 }
                 self.files.want_follows(&moves);
+                for lane::vault::Moved { from, to } in &moves {
+                    self.history.follow(from, to);
+                }
                 pass.moves.extend(moves);
             }
             Event::Touched(dirs) => {
@@ -2895,6 +2982,7 @@ impl State {
             // pending, which is the idle case.
             let now = Instant::now();
             self.keep_edited_previews();
+            self.watch_notes();
             if self.quit.is_running() {
                 self.poll_autosave(now);
                 self.fire_autosave(now);
@@ -3907,7 +3995,7 @@ impl State {
 
     /// Send the pictures the notes want decoded, the ones on screen first.
     fn pump_images(&mut self, now: Instant) {
-        let shown = if self.panes.second_open { 2 } else { 1 };
+        let shown = self.panes.shown();
         let lanes = &self.lanes;
         self.pictures
             .pump(&mut self.editors, shown, now, &mut |tag, request| {
@@ -4026,14 +4114,14 @@ impl State {
                     return;
                 }
             }
-            (Subject::Switch { root }, Choice::Discard) => {
+            (Subject::Switch { root, way }, Choice::Discard) => {
                 // The text at risk is let go, and every other note leaves with its
                 // save. A save already in flight still answers, and one that fails
                 // brings its tab back.
                 confirm::save_the_rest(&mut self.editors);
                 match self.launch.take_asked() {
                     Some(landing) => self.complete_landing(landing),
-                    None => self.enter_vault(self.launch.current(root).to_path_buf()),
+                    None => self.enter_vault(self.launch.current(root).to_path_buf(), *way),
                 }
                 return;
             }
@@ -4066,6 +4154,8 @@ impl State {
                 }
                 self.editors[g].focus_doc(asked.doc);
                 self.focus_pane(g);
+                let shown = &self.editors[..self.panes.shown()];
+                self.history.fronted(self.tree.root(), shown, g);
             }
         }
     }

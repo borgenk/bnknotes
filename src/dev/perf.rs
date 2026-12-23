@@ -1771,6 +1771,29 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "perf-alloc")]
+    #[test]
+    fn watching_for_steps_allocates_nothing_while_the_same_notes_show() {
+        use crate::pane::{Opening, PaneGroup};
+        let dir = TestDir::new("watch");
+        std::fs::write(dir.join("a.md"), "# One\nhid\n# Two\n").unwrap();
+        let mut groups = [PaneGroup::with_seed(0), PaneGroup::with_seed(1)];
+        for group in &mut groups {
+            group.open_or_focus(&dir.join("a.md"), Opening::Keep);
+            group.serve_inline();
+            assert!(group.folds.toggle(0));
+        }
+        let mut history = crate::history::History::default();
+        history.watch(Some(&dir), &groups, 0);
+        alloc::reset();
+        for at in 0..10 {
+            groups[0].text.set_cursor(at, false);
+            groups[1].scroll_y += 1;
+            history.watch(Some(&dir), &groups, at % 2);
+        }
+        assert_eq!(alloc::snapshot().allocs, 0);
+    }
+
     #[test]
     fn arg_after_reads_the_following_token() {
         let args: Vec<String> = ["--load-bench", "notes.md", "4"]

@@ -160,23 +160,34 @@ pub(crate) const SCROLL_TROUGH_COVER: f32 = 0.05;
 
 /// Top bar (the vault label plus each pane's tab strip) colors and metrics. The
 /// bar shares the sidebar's darker tone; the active tab is filled with the editor
-/// [`BACKGROUND`] so it reads as connected to the pane below it, while inactive
-/// tabs sit muted on the bar. Its height derives from the body line height plus
-/// [`TAB_VPAD`] above and below (see [`crate::paint::top_bar_height`]).
+/// [`BACKGROUND`] and outlined with the pane, so the two read as one sheet, while
+/// inactive tabs sit muted on the bar. Its height derives from the body line height
+/// plus [`TAB_VPAD`] above and below (see [`crate::paint::top_bar_height`]).
 pub(crate) const TOP_BAR_BG: u32 = 0x0016_1a1f;
 pub(crate) const TAB_ACTIVE_BG: u32 = BACKGROUND;
 pub(crate) const TAB_ACTIVE_TEXT: u32 = FOREGROUND;
 /// Inactive tab label and the close glyph: the muted sidebar-marker tone.
 pub(crate) const TAB_INACTIVE_TEXT: u32 = 0x008c_a0b3;
-/// The soft highlight behind a hovered inactive tab (the tree's hover tone).
+/// The space between the bar's top edge and the tabs, taken out of the bar's height,
+/// so the active tab's rounded top stands clear of the window's edge.
+pub(crate) const TAB_TOP_GAP: i32 = 4;
+/// The radius of the active tab's top corners, of the curves that carry its sides
+/// out into the pane's top line, and of a pane's own top corners.
+pub(crate) const TAB_RADIUS: i32 = 8;
+/// The soft pill behind a hovered inactive tab (the tree's hover tone): its corner
+/// radius, and the space around it, the same on every side.
 pub(crate) const TAB_HOVER_BG: u32 = 0x0028_2c34;
+pub(crate) const TAB_HOVER_RADIUS: i32 = 6;
+pub(crate) const TAB_HOVER_INSET: i32 = 3;
 /// The dot in front of an unsaved tab's label. It sits inside [`TAB_PAD_X`], so the
 /// label stays put as the dot comes and goes.
 pub(crate) const TAB_UNSAVED_COLOR: u32 = LINK_COLOR;
 pub(crate) const TAB_UNSAVED_DOT: i32 = 6;
-/// The rounded button that lights up behind a tab's close glyph or the new-tab
-/// (+) button under the pointer, and its corner radius.
-pub(crate) const TAB_BUTTON_HOVER_BG: u32 = 0x0039_3f47;
+/// The rounded button that lights up behind a tab's close glyph or the new-tab (+)
+/// button under the pointer: coverage of this tone over the surface it sits on, so
+/// the lift is the same on the bar, on a hovered tab and on the active one.
+pub(crate) const TAB_BUTTON_HOVER_INK: u32 = SCROLL_INK;
+pub(crate) const TAB_BUTTON_HOVER_COVER: f32 = 0.08;
 pub(crate) const TAB_BUTTON_RADIUS: i32 = 4;
 /// Vertical padding above and below a tab label; with the body line height it
 /// sets the bar height. Horizontal padding inside a tab, and the gap between the
@@ -184,20 +195,22 @@ pub(crate) const TAB_BUTTON_RADIUS: i32 = 4;
 pub(crate) const TAB_VPAD: i32 = 7;
 pub(crate) const TAB_PAD_X: i32 = 12;
 pub(crate) const TAB_CLOSE_GAP: i32 = 6;
-/// The square side of a tab's close-glyph button and of the new-tab (+) button.
-pub(crate) const TAB_CLOSE_W: i32 = 18;
+/// The square side of a tab's close-glyph button, the space between it and the tab's
+/// right edge, and the side of the new-tab (+) button.
+pub(crate) const TAB_CLOSE_W: i32 = 16;
+pub(crate) const TAB_CLOSE_EDGE: i32 = 7;
 pub(crate) const TAB_NEW_W: i32 = 24;
 /// Every unpinned tab in a strip shares one width, shrinking from `TAB_MAX_W`
 /// toward `TAB_MIN_W` as tabs pile up; past the floor the strip scrolls instead of
 /// squeezing further. The floor is the tightest a tab reads at: its first letter
 /// plus the close box (`TAB_PAD_X` + a glyph + `TAB_CLOSE_GAP` + `TAB_CLOSE_W` +
-/// `TAB_PAD_X`, ~48 of chrome around one 14px letter). A longer label hard-cuts at
+/// `TAB_CLOSE_EDGE`, ~41 of chrome around one 14px letter). A longer label hard-cuts at
 /// the close box, scissored by the painter, with no ellipsis.
 pub(crate) const TAB_MIN_W: i32 = 58;
 pub(crate) const TAB_MAX_W: i32 = 220;
 /// A pinned tab takes this fixed compact width instead of sharing the unpinned
 /// tabs' width, so it reads as a small anchor and hands its slack to the tabs being
-/// switched between. It is the ~48 of chrome plus room for a few letters of the
+/// switched between. It is the ~41 of chrome plus room for a few letters of the
 /// name (hard-cut at the pin badge, no ellipsis), enough to tell one pin from
 /// another where an icon-only tab could not.
 pub(crate) const TAB_PINNED_W: i32 = 96;
@@ -434,10 +447,10 @@ pub(crate) const TREE_TEXT_COLOR: u32 = 0x008c_a0b3;
 /// points at.
 pub(crate) const TREE_MARKER_COLOR: u32 = MARKER_COLOR;
 pub(crate) const TREE_HOVER_BG: u32 = 0x0028_2c34;
-/// Every divider the chrome draws: the splitters between columns, the line under
-/// the top bar, the hairlines between tabs, and the sidebar footer's rule. A
-/// separator only has to be found when looked for, so it sits just above the
-/// surfaces it parts.
+/// Every divider the chrome draws: the splitters between columns, the line around
+/// the active tab and along the panes' tops, the hairlines between tabs, and the
+/// sidebar footer's rule. A separator only has to be found when looked for, so it
+/// sits just above the surfaces it parts.
 pub(crate) const SPLITTER_COLOR: u32 = 0x002a_2f36;
 /// Padding inside the sidebar column: the gap above the first row and below the
 /// last, and the margin the row highlight leaves at the left and right edges.

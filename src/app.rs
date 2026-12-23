@@ -71,7 +71,7 @@ use crate::search;
 use crate::store;
 use crate::text::TextBuffer;
 use crate::theme::{
-    BACKGROUND, CARET_WIDTH, FONT_SIZE, PANE_STATUS_ERROR, PANE_STATUS_TEXT, RAIL_RADIUS,
+    BACKGROUND, CARET_WIDTH, FONT_SIZE, PANE_STATUS_ERROR, PANE_STATUS_TEXT, RAIL_RADIUS, TREE_BG,
 };
 use crate::tree;
 
@@ -3302,15 +3302,17 @@ impl State {
         };
         self.caret.set_in_view(in_view, now);
         let scale = self.scale();
-        // The column splitters, kept (Copy) so the top bar can continue their
-        // divider lines up through the reserved strip.
+        // The column splitters, kept (Copy) so the top bar can join the panes' top
+        // lines to their dividers.
         let splitter_rects = cols.splitters;
-        for s in cols.splitters.into_iter().flatten() {
-            push_splitter(&mut list, s, scale);
+        for (s, left) in cols.splitters.into_iter().zip([TREE_BG, BACKGROUND]) {
+            if let Some(s) = s {
+                push_splitter(&mut list, s, left, scale);
+            }
         }
         // The top bar: the active vault's name above the sidebar and a tab strip
-        // above each pane, segmented by the continued column dividers. Drawn last;
-        // it occupies the reserved strip above every column.
+        // above each pane. Drawn last; it occupies the reserved strip above every
+        // column, and curves the panes' top corners over what they drew.
         let top = self.top_bar_h();
         if top > 0 {
             let bar = cols.bar;
@@ -3337,7 +3339,6 @@ impl State {
                     }),
                 })
             };
-            let dividers: Vec<Rect> = splitter_rects.into_iter().flatten().collect();
             let ctx = BarCtx::new(&self.fonts, scale, self.body_size);
             // The vault label sits above the sidebar, sharing the tree column's
             // x-span; when the sidebar is hidden, or no vault is open, there is no
@@ -3351,7 +3352,8 @@ impl State {
                 };
                 (region, vault_name(root))
             });
-            push_top_bar(&mut list, &ctx, bar, vault, [strip(0), strip(1)], &dividers);
+            let strips = [strip(0), strip(1)];
+            push_top_bar(&mut list, &ctx, bar, vault, strips, splitter_rects);
         }
         // Why a name or a move was refused floats over the rows below the one it
         // concerns, and may reach past the sidebar over the splitter and into the

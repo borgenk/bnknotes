@@ -44,9 +44,10 @@ use crate::theme::{
     RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_TEMP_RING, RULE_COLOR, RULE_THICKNESS, SCROLL_INK,
     SCROLL_INSET, SCROLL_MIN_THUMB, SCROLL_NEAR, SCROLL_THIN, SCROLL_THUMB_COVER,
     SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER, SCROLL_WIDE, SELECTION_COLOR, SELECTION_RADIUS,
-    SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT, TAB_BUTTON_HOVER_BG, TAB_BUTTON_RADIUS,
-    TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_HOVER_BG, TAB_INACTIVE_TEXT, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W,
-    TAB_PAD_X, TAB_PINNED_W, TAB_UNSAVED_COLOR, TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR,
+    SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT, TAB_BUTTON_HOVER_COVER, TAB_BUTTON_HOVER_INK,
+    TAB_BUTTON_RADIUS, TAB_CLOSE_EDGE, TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_HOVER_BG, TAB_HOVER_INSET,
+    TAB_HOVER_RADIUS, TAB_INACTIVE_TEXT, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W,
+    TAB_RADIUS, TAB_TOP_GAP, TAB_UNSAVED_COLOR, TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR,
     TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET,
     TREE_FIELD_BORDER, TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP,
     TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_GAP, TREE_FOOTER_VPAD, TREE_HOVER_BG,
@@ -385,15 +386,24 @@ pub(crate) fn push_scrollbar(
     });
 }
 
-/// Draw a splitter grab bar: its gap cleared to the background with a thin
-/// divider line down the center. Drawn last, over any content that overhangs.
-pub(crate) fn push_splitter(list: &mut DisplayList, rect: Rect, scale: Scale) {
+/// Draw a splitter grab bar: a thin divider line down the center, with the gap on
+/// each side cleared to the column it belongs to, `left` before the line and the
+/// pane's background after it. Drawn last, over any content that overhangs.
+pub(crate) fn push_splitter(list: &mut DisplayList, rect: Rect, left: u32, scale: Scale) {
+    let line = crate::pane::divider_line(rect, scale);
     list.push(DrawCmd::Fill {
         rect,
         color: BACKGROUND,
     });
     list.push(DrawCmd::Fill {
-        rect: crate::pane::divider_line(rect, scale),
+        rect: Rect {
+            w: line.x - rect.x,
+            ..rect
+        },
+        color: left,
+    });
+    list.push(DrawCmd::Fill {
+        rect: line,
         color: SPLITTER_COLOR,
     });
 }
@@ -2436,11 +2446,9 @@ pub(crate) fn top_bar_height(m: Metrics, scale: Scale) -> i32 {
     (m.line_height + 2 * scale.px(TAB_VPAD)).max(1)
 }
 
-/// One tab's geometry within a strip: its full pill and the close-glyph box inside
-/// it. Index-aligned with the strip's tabs, so the label is read from those; the
-/// painter scissors it to the space before the close box (a long name hard-cuts, no
-/// ellipsis). Shared by the painter and the pointer hit-testing so a click lands
-/// where the eye expects.
+/// One tab's geometry within a strip, index-aligned with the strip's tabs and shared
+/// by the painter and the pointer hit-testing. The slot is the strip's full height,
+/// so a press at the window's top edge, above the drawn tab, still lands on it.
 #[derive(Clone, Copy)]
 pub(crate) struct TabHit {
     pub rect: Rect,
@@ -2473,9 +2481,15 @@ pub(crate) struct TabDragView {
     pub left: i32,
 }
 
-/// The side of a tab's square close-glyph box.
-fn tab_close_side(scale: Scale) -> i32 {
-    scale.px(TAB_CLOSE_W)
+/// The part of the bar's height a tab is drawn in: `rect` below the gap that keeps
+/// the tabs clear of the window's top edge. The labels and the buttons center in it.
+fn tab_band(rect: Rect, scale: Scale) -> Rect {
+    let gap = scale.px(TAB_TOP_GAP).min(rect.h);
+    Rect {
+        y: rect.y + gap,
+        h: rect.h - gap,
+        ..rect
+    }
 }
 
 /// One strip's tab geometry, derived from the strip width and which tabs are
@@ -2558,9 +2572,10 @@ pub(crate) fn new_tab_button_rect(strip: Rect, layout: TabLayout, scale: Scale) 
     let gap = scale.px(TAB_CLOSE_GAP);
     let side = scale.px(TAB_NEW_W);
     let x = strip.x + layout.content.min(layout.avail) + gap;
+    let band = tab_band(strip, scale);
     Rect {
         x,
-        y: strip.y + (strip.h - side) / 2,
+        y: band.y + (band.h - side) / 2,
         w: side,
         h: side,
     }
@@ -2594,9 +2609,10 @@ fn fit_label<'a>(face: &Face, label: &'a str, max_w: i32) -> Cow<'a, str> {
 /// hit-testing cull it by position against the viewport. Shared by both so a click
 /// lands where the eye expects.
 pub(crate) fn tab_rects(strip: Rect, tabs: &[TabView], scale: Scale, scroll_x: i32) -> Vec<TabHit> {
-    let pad = scale.px(TAB_PAD_X);
-    let close = tab_close_side(scale);
+    let edge = scale.px(TAB_CLOSE_EDGE);
+    let close = scale.px(TAB_CLOSE_W);
     let layout = tab_layout(strip, tabs, scale);
+    let band = tab_band(strip, scale);
     let mut out = Vec::with_capacity(tabs.len());
     let mut x = strip.x - scroll_x;
     for i in 0..tabs.len() {
@@ -2608,8 +2624,8 @@ pub(crate) fn tab_rects(strip: Rect, tabs: &[TabView], scale: Scale, scroll_x: i
             h: strip.h,
         };
         let close_rect = Rect {
-            x: rect.x + w - pad - close,
-            y: rect.y + (rect.h - close) / 2,
+            x: rect.x + w - edge - close,
+            y: band.y + (band.h - close) / 2,
             w: close,
             h: close,
         };
@@ -2681,50 +2697,40 @@ impl<'a> BarCtx<'a> {
     }
 }
 
-/// Draw the top bar: fill the strip and a bottom divider, continue the column
-/// dividers up through it, the (optional) vault label above the sidebar, and each
-/// pane's tab strip above its column. The active tab is filled with the pane
-/// background and reaches the strip bottom, covering the divider so it reads as
-/// joined to its pane; inactive tabs stay muted, with a soft highlight under the
-/// hovered one.
+/// Draw the top bar: the vault label above the sidebar, a line along the panes'
+/// tops, and each pane's tab strip. The active tab shares its pane's background and
+/// outline, and no line parts the bar from the sidebar, so the panes stand out.
 pub(crate) fn push_top_bar(
     list: &mut DisplayList,
     ctx: &BarCtx,
     bar: Rect,
     vault: Option<(Rect, &str)>,
     strips: [Option<TabStrip>; 2],
-    dividers: &[Rect],
+    splitters: [Option<Rect>; 2],
 ) {
     let m = ctx.metrics();
     list.push(DrawCmd::Fill {
         rect: bar,
         color: TOP_BAR_BG,
     });
-    let divider = ctx.scale.px(1).max(1);
-    list.push(DrawCmd::Fill {
-        rect: Rect {
-            x: bar.x,
-            y: bar.y + bar.h - divider,
-            w: bar.w,
-            h: divider,
-        },
-        color: SPLITTER_COLOR,
-    });
-    // The column splitters' divider lines continue up through the bar, so the bar
-    // reads as segmented into each pane's strip.
-    for d in dividers {
-        let line = crate::pane::divider_line(*d, ctx.scale);
+    let line = ctx.scale.px(1).max(1);
+    if let Some(first) = strips.iter().flatten().map(|s| s.rect.x).min() {
+        let x = (first - line).max(bar.x);
         list.push(DrawCmd::Fill {
             rect: Rect {
-                x: line.x,
-                y: bar.y,
-                w: line.w,
-                h: bar.h,
+                x,
+                y: bar.y + bar.h - line,
+                w: bar.x + bar.w - x,
+                h: line,
             },
             color: SPLITTER_COLOR,
         });
     }
+    for splitter in splitters.into_iter().flatten() {
+        push_pane_corners(list, ctx.scale, bar, &strips, splitter);
+    }
     if let Some((vrect, name)) = vault {
+        let vrect = tab_band(vrect, ctx.scale);
         let x = vrect.x + ctx.scale.px(VAULT_PAD_X);
         let right = vrect.x + vrect.w - ctx.scale.px(VAULT_PAD_X);
         let baseline = vrect.y + (vrect.h - (m.ascent + m.descent)) / 2 + m.ascent;
@@ -2751,16 +2757,89 @@ pub(crate) fn push_top_bar(
     }
 }
 
-/// A small rounded button that lights up under the pointer, with `glyph` centered
-/// in it (the tab close × and the new-tab +). Drawn highlighted only when hovered.
-fn push_glyph_button(list: &mut DisplayList, ctx: &BarCtx, box_: Rect, glyph: &str, hovered: bool) {
-    if hovered {
-        list.push(DrawCmd::RoundRect {
-            rect: box_,
-            color: TAB_BUTTON_HOVER_BG,
-            radius: ctx.scale.px(TAB_BUTTON_RADIUS),
-            corners: display::RoundedCorners::ALL,
+/// Round the pane corners that meet at the divider in `splitter`, unless the active
+/// tab stands there. A strip scrolled under its left edge carries the divider up
+/// through the bar instead, to mark where its tabs go under.
+fn push_pane_corners(
+    list: &mut DisplayList,
+    scale: Scale,
+    bar: Rect,
+    strips: &[Option<TabStrip>; 2],
+    splitter: Rect,
+) {
+    let divider = crate::pane::divider_line(splitter, scale);
+    let strips = || strips.iter().flatten();
+    let Some(strip) = strips().find(|s| s.rect.x == divider.x + divider.w) else {
+        return;
+    };
+    if strip.scroll_x > 0 {
+        list.push(DrawCmd::Fill {
+            rect: Rect {
+                y: bar.y,
+                h: bar.h,
+                ..divider
+            },
+            color: SPLITTER_COLOR,
         });
+        return;
+    }
+    let radius = scale.px(TAB_RADIUS);
+    // The tab's own curve reaches a radius left of it, and the corner a radius right
+    // of the divider.
+    if joined_tab_x(strip, scale).is_some_and(|x| x - strip.rect.x < 2 * radius) {
+        return;
+    }
+    let y = bar.y + bar.h - divider.w;
+    let mut curve = |x: i32, inner_x: i32, corner: display::Corner| {
+        list.push(DrawCmd::Fillet {
+            rect: Rect {
+                x: inner_x,
+                y: y + divider.w,
+                w: radius - divider.w,
+                h: radius - divider.w,
+            },
+            color: SPLITTER_COLOR,
+            corner,
+        });
+        list.push(DrawCmd::Fillet {
+            rect: Rect {
+                x,
+                y,
+                w: radius,
+                h: radius,
+            },
+            color: TOP_BAR_BG,
+            corner,
+        });
+    };
+    curve(divider.x, divider.x + divider.w, display::Corner::TopLeft);
+    if strips().any(|s| s.rect.x + s.rect.w == splitter.x) {
+        let x = divider.x + divider.w - radius;
+        curve(x, x, display::Corner::TopRight);
+    }
+}
+
+/// The light behind a button of the bar under the pointer, over the surface `behind`.
+fn push_button_light(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, behind: u32) {
+    list.push(DrawCmd::RoundRect {
+        rect,
+        color: pixel::tint(behind, TAB_BUTTON_HOVER_INK, TAB_BUTTON_HOVER_COVER),
+        radius: ctx.scale.px(TAB_BUTTON_RADIUS),
+        corners: display::RoundedCorners::ALL,
+    });
+}
+
+/// A small rounded button with `glyph` centered in it (the tab close × and the
+/// new-tab +), lit while the pointer is on it: `lit` is then the surface behind it.
+fn push_glyph_button(
+    list: &mut DisplayList,
+    ctx: &BarCtx,
+    box_: Rect,
+    glyph: &str,
+    lit: Option<u32>,
+) {
+    if let Some(behind) = lit {
+        push_button_light(list, ctx, box_, behind);
     }
     let m = ctx.metrics();
     let gw = shape::text_advance(ctx.fonts.face(ctx.body_size, FontStyle::Regular), glyph) as i32;
@@ -2769,7 +2848,7 @@ fn push_glyph_button(list: &mut DisplayList, ctx: &BarCtx, box_: Rect, glyph: &s
         box_.x + (box_.w - gw) / 2,
         box_.y + (box_.h - (m.ascent + m.descent)) / 2 + m.ascent,
         box_.x + box_.w,
-        if hovered {
+        if lit.is_some() {
             TAB_ACTIVE_TEXT
         } else {
             TAB_INACTIVE_TEXT
@@ -2779,22 +2858,20 @@ fn push_glyph_button(list: &mut DisplayList, ctx: &BarCtx, box_: Rect, glyph: &s
     ));
 }
 
-/// The pin badge a pinned tab wears in its close slot: the pin marker inked from
-/// its distance field, over the same rounded highlight the close and new-tab
-/// buttons light up with under the pointer (`hovered`). It stands where the close
-/// cross would, so the click that lands there unpins the tab. `bright` inks it in
-/// the active-tab text color (on the active or hovered tab) and the subdued
-/// inactive color otherwise, matching how the close cross reads.
-fn push_pin_badge(list: &mut DisplayList, ctx: &BarCtx, box_: Rect, bright: bool, hovered: bool) {
-    if hovered {
-        list.push(DrawCmd::RoundRect {
-            rect: box_,
-            color: TAB_BUTTON_HOVER_BG,
-            radius: ctx.scale.px(TAB_BUTTON_RADIUS),
-            corners: display::RoundedCorners::ALL,
-        });
+/// The pin badge a pinned tab wears where the close cross would be, so the click that
+/// lands there unpins it. `bright` inks it in the active tab's text color, and `lit`
+/// is the surface behind it while the pointer is on it.
+fn push_pin_badge(
+    list: &mut DisplayList,
+    ctx: &BarCtx,
+    box_: Rect,
+    bright: bool,
+    lit: Option<u32>,
+) {
+    if let Some(behind) = lit {
+        push_button_light(list, ctx, box_, behind);
     }
-    let inset = ctx.scale.px(3);
+    let inset = ctx.scale.px(2);
     let side = (box_.w.min(box_.h) - 2 * inset).max(1);
     list.push(DrawCmd::Pin {
         rect: Rect {
@@ -2811,6 +2888,26 @@ fn push_pin_badge(list: &mut DisplayList, ctx: &BarCtx, box_: Rect, bright: bool
     });
 }
 
+/// The left edge the lifted tab is drawn at while it follows the pointer: kept inside
+/// the visible lane.
+fn lifted_tab_x(strip: &TabStrip, layout: TabLayout, drag: &TabDragView) -> i32 {
+    let width = layout.width_of(strip.tabs, drag.tab);
+    let max = (layout.viewport_right(strip.rect) - width).max(strip.rect.x);
+    drag.left.clamp(strip.rect.x, max)
+}
+
+/// The left edge of the tab drawn joined to the pane: the lifted one while a tab is
+/// dragged, else the active one. None for a pane with no tabs.
+fn joined_tab_x(strip: &TabStrip, scale: Scale) -> Option<i32> {
+    let layout = tab_layout(strip.rect, strip.tabs, scale);
+    if let Some(drag) = &strip.drag {
+        return Some(lifted_tab_x(strip, layout, drag));
+    }
+    strip.tabs.get(strip.active)?;
+    let (start, _) = layout.tab_span(strip.tabs, strip.active);
+    Some(strip.rect.x - strip.scroll_x + start)
+}
+
 /// Draw one pane's tabs and its new-tab button (see [`push_top_bar`]). The tabs
 /// are scissored to the viewport `[strip.x, viewport_right)`, so a scrolled run
 /// slides under the strip's edges and the pinned + button; a tab fully outside it
@@ -2819,6 +2916,7 @@ fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
     let scale = ctx.scale;
     let layout = tab_layout(strip.rect, strip.tabs, scale);
     let tabs = tab_rects(strip.rect, strip.tabs, scale, strip.scroll_x);
+    let band = tab_band(strip.rect, scale);
     let vpad = scale.px(TAB_VPAD);
     let divider = scale.px(1).max(1);
     let clip = [strip.rect.x, layout.viewport_right(strip.rect)];
@@ -2848,9 +2946,9 @@ fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
                 list.push(DrawCmd::Fill {
                     rect: Rect {
                         x,
-                        y: tab.rect.y + vpad,
+                        y: band.y + vpad,
                         w: divider,
-                        h: (tab.rect.h - 2 * vpad).max(1),
+                        h: (band.h - 2 * vpad).max(1),
                     },
                     color: SPLITTER_COLOR,
                 });
@@ -2870,20 +2968,30 @@ fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
             clip,
         );
     }
+    // Tabs that go under the lane's right edge are cut there, so a line marks it.
+    if layout.content - strip.scroll_x > layout.avail {
+        list.push(DrawCmd::Fill {
+            rect: Rect {
+                x: clip[1],
+                w: divider,
+                ..strip.rect
+            },
+            color: SPLITTER_COLOR,
+        });
+    }
     // The new-tab (+) button: after the last tab, or pinned at the strip's right
     // once the tabs overflow.
     let plus = new_tab_button_rect(strip.rect, layout, scale);
     if plus.x + plus.w <= strip.rect.x + strip.rect.w {
-        push_glyph_button(list, ctx, plus, "+", strip.new_hover);
+        let lit = strip.new_hover.then_some(TOP_BAR_BG);
+        push_glyph_button(list, ctx, plus, "+", lit);
     }
     // The floating dragged tab, drawn last so it rides over its neighbors and the
     // + button. It follows the pointer, clamped to stay within the visible lane.
     if let Some(d) = &strip.drag
         && let (Some(tab), Some(view)) = (tabs.get(d.tab), strip.tabs.get(d.tab))
     {
-        let max_left = (clip[1] - tab.rect.w).max(strip.rect.x);
-        let left = d.left.clamp(strip.rect.x, max_left);
-        let dx = left - tab.rect.x;
+        let dx = lifted_tab_x(strip, layout, d) - tab.rect.x;
         let floated = TabHit {
             rect: Rect {
                 x: tab.rect.x + dx,
@@ -2909,15 +3017,114 @@ fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
     }
 }
 
+/// Draw the active tab over its slot `rect`, open at the bottom and curving out into
+/// the pane's top line where there is room. Its left line sits just outside the slot,
+/// on the pane's divider for the first tab. A side under `clip`'s edge is cut straight.
+fn push_joined_tab(list: &mut DisplayList, scale: Scale, rect: Rect, clip: [i32; 2]) {
+    let line = scale.px(1).max(1);
+    let radius = scale.px(TAB_RADIUS);
+    let band = tab_band(rect, scale);
+    let (left, right) = (rect.x - line, rect.x + rect.w);
+    let (cut_left, cut_right) = (rect.x < clip[0], right > clip[1]);
+    let x0 = if cut_left { clip[0] } else { left };
+    let x1 = right.min(clip[1]);
+    let corners = display::RoundedCorners {
+        top_left: !cut_left,
+        top_right: !cut_right,
+        bottom_left: false,
+        bottom_right: false,
+    };
+    let inner_x0 = if cut_left { x0 } else { x0 + line };
+    let inner_x1 = if cut_right { x1 } else { x1 - line };
+    if inner_x1 <= inner_x0 {
+        return;
+    }
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: x0,
+            w: x1 - x0,
+            ..band
+        },
+        color: SPLITTER_COLOR,
+        radius,
+        corners,
+    });
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: inner_x0,
+            y: band.y + line,
+            w: inner_x1 - inner_x0,
+            h: band.h - line,
+        },
+        color: TAB_ACTIVE_BG,
+        radius: radius - line,
+        corners,
+    });
+    let y = band.y + band.h - line - radius;
+    let mut foot = |x: i32, inner_x: i32, corner: display::Corner| {
+        for (x, side, color) in [
+            (x, radius, SPLITTER_COLOR),
+            (inner_x, radius + line, TAB_ACTIVE_BG),
+        ] {
+            list.push(DrawCmd::Fillet {
+                rect: Rect {
+                    x,
+                    y,
+                    w: side,
+                    h: side,
+                },
+                color,
+                corner,
+            });
+        }
+    };
+    if left - radius >= clip[0] {
+        foot(left - radius, left - radius, display::Corner::BottomRight);
+    }
+    if !cut_right {
+        foot(right, right - line, display::Corner::BottomLeft);
+    }
+}
+
+/// Draw the pill behind a hovered tab that is not the active one, inside its slot
+/// `rect` and cut straight where the slot goes under an edge of `clip`.
+fn push_hovered_tab(list: &mut DisplayList, scale: Scale, rect: Rect, clip: [i32; 2]) {
+    let line = scale.px(1).max(1);
+    let inset = scale.px(TAB_HOVER_INSET);
+    let band = tab_band(rect, scale);
+    let (left, right) = (rect.x + inset, rect.x + rect.w - line - inset);
+    let (x0, x1) = (left.max(clip[0]), right.min(clip[1]));
+    if x1 <= x0 {
+        return;
+    }
+    let (on_left, on_right) = (left >= clip[0], right <= clip[1]);
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: x0,
+            y: band.y + inset,
+            w: x1 - x0,
+            h: (band.h - line - 2 * inset).max(1),
+        },
+        color: TAB_HOVER_BG,
+        radius: scale.px(TAB_HOVER_RADIUS),
+        corners: display::RoundedCorners {
+            top_left: on_left,
+            top_right: on_right,
+            bottom_left: on_left,
+            bottom_right: on_right,
+        },
+    });
+}
+
 /// Draw one tab's contents: its active or hover background, the unsaved dot in the
 /// padding before the label, the label, and the close slot's glyph: a pin badge when
 /// the tab is pinned, else the close cross on the active or hovered tab. A pin owns
 /// the slot outright, since a pinned tab shows a pin badge in place of its close
 /// cross and cannot be closed by the click there. The inter-tab hairline is
 /// the strip's business, not a tab's, so it stays out of here. Everything is
-/// scissored to `clip` (a window x-range): the fill clamps to it, the label glyphs
-/// slide under its edges, and the close box, pin, or dot draws only while it sits
-/// wholly inside, so a scrolled tab never spills past the viewport.
+/// scissored to `clip` (a window x-range): the background is cut at it, the label
+/// glyphs slide under its edges, and the close box, pin, or dot draws only while it
+/// sits wholly inside, so a scrolled tab never spills past the viewport.
 #[allow(clippy::too_many_arguments)]
 fn push_tab_body(
     list: &mut DisplayList,
@@ -2932,26 +3139,18 @@ fn push_tab_body(
     let scale = ctx.scale;
     let m = ctx.metrics();
     let pad = scale.px(TAB_PAD_X);
-    if active || hovered {
-        let x0 = tab.rect.x.max(clip[0]);
-        let x1 = (tab.rect.x + tab.rect.w).min(clip[1]);
-        if x1 > x0 {
-            list.push(DrawCmd::Fill {
-                rect: Rect {
-                    x: x0,
-                    w: x1 - x0,
-                    ..tab.rect
-                },
-                color: if active { TAB_ACTIVE_BG } else { TAB_HOVER_BG },
-            });
-        }
+    if active {
+        push_joined_tab(list, scale, tab.rect, clip);
+    } else if hovered {
+        push_hovered_tab(list, scale, tab.rect, clip);
     }
-    let color = if active {
+    let color = if active || hovered {
         TAB_ACTIVE_TEXT
     } else {
         TAB_INACTIVE_TEXT
     };
-    let baseline = tab.rect.y + (tab.rect.h - (m.ascent + m.descent)) / 2 + m.ascent;
+    let band = tab_band(tab.rect, scale);
+    let baseline = band.y + (band.h - (m.ascent + m.descent)) / 2 + m.ascent;
     // The label hard-cuts at the gap before the close box (no ellipsis), and never
     // past the viewport, so a long name fills the space and slides under both edges.
     let label_right = (tab.close.x - scale.px(TAB_CLOSE_GAP)).min(clip[1]);
@@ -2995,7 +3194,7 @@ fn push_tab_body(
         let dot = scale.px(TAB_UNSAVED_DOT);
         let rect = Rect {
             x: tab.rect.x + (pad - dot) / 2,
-            y: tab.rect.y + (tab.rect.h - dot) / 2,
+            y: band.y + (band.h - dot) / 2,
             w: dot,
             h: dot,
         };
@@ -3011,12 +3210,13 @@ fn push_tab_body(
     // A pin badge stands where the close cross would, so the click there unpins the
     // tab.
     let close_in = tab.close.x >= clip[0] && tab.close.x + tab.close.w <= clip[1];
+    let lit = close_hover.then_some(if active { TAB_ACTIVE_BG } else { TAB_HOVER_BG });
     if view.hold == Hold::Pinned {
         if close_in {
-            push_pin_badge(list, ctx, tab.close, active || close_hover, close_hover);
+            push_pin_badge(list, ctx, tab.close, active || close_hover, lit);
         }
     } else if (active || hovered) && close_in {
-        push_glyph_button(list, ctx, tab.close, "×", close_hover);
+        push_glyph_button(list, ctx, tab.close, "×", lit);
     }
 }
 
@@ -5654,12 +5854,12 @@ mod tests {
             None,
         ];
         // A splitter divider between the vault region and pane A.
-        let dividers = [Rect {
+        let splitter = Rect {
             x: 200,
             y: top,
             w: 6,
             h: 100,
-        }];
+        };
         let mut list: DisplayList = Vec::new();
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
         push_top_bar(
@@ -5668,7 +5868,7 @@ mod tests {
             bar,
             Some((vrect, "Notes")),
             strips,
-            &dividers,
+            [Some(splitter), None],
         );
 
         let has_text = |s: &str| {
@@ -5684,19 +5884,238 @@ mod tests {
         assert!(has_text("Notes"), "vault label");
         assert!(has_text("intro"), "resting tab label");
         assert!(has_text("todo"), "active tab label");
-        // The active tab (index 1) melts into the pane background over its whole
-        // square box and shows a close glyph.
+        // The active tab (index 1) opens into the pane: its background covers the line
+        // along the pane's top, and it shows a close glyph.
         let hits = tab_rects(strip_rect, &tabs, Scale::ONE, 0);
         let active = hits[1].rect;
-        assert!(
-            list.iter().any(
-                |c| matches!(c, DrawCmd::Fill { rect, color } if *rect == active && *color == TAB_ACTIVE_BG)
-            ),
-            "active tab highlight"
+        let fill = list
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::RoundRect { rect, color, .. } if *color == TAB_ACTIVE_BG => Some(*rect),
+                _ => None,
+            })
+            .expect("active tab highlight");
+        assert_eq!(
+            (fill.x, fill.x + fill.w),
+            (active.x, active.x + active.w - 1)
         );
+        assert_eq!(fill.y + fill.h, top);
         assert!(has_text("×"), "close glyph on the active tab");
         // The new-tab button sits at the end of the strip.
         assert!(has_text("+"), "new-tab button");
+    }
+
+    /// A strip of `count` tabs right of a sidebar's splitter: the strip, its tabs, and
+    /// what the bar drew.
+    fn painted_strip(
+        scale: Scale,
+        count: usize,
+        active: usize,
+        scroll_x: i32,
+        drag: Option<TabDragView>,
+    ) -> (Rect, Vec<TabHit>, DisplayList) {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let top = top_bar_height(fonts.metrics(FONT_SIZE), scale);
+        let bar = Rect {
+            x: 50,
+            y: 0,
+            w: 650,
+            h: top,
+        };
+        let splitter = Rect {
+            x: 200,
+            y: top,
+            w: 6,
+            h: 100,
+        };
+        let divider = crate::pane::divider_line(splitter, scale);
+        let x = divider.x + divider.w;
+        let strip = Rect {
+            x,
+            w: bar.x + bar.w - x,
+            ..bar
+        };
+        let tabs = plain_views(count);
+        let strips = [
+            Some(TabStrip {
+                rect: strip,
+                tabs: &tabs,
+                active,
+                hovered: None,
+                close_hover: None,
+                new_hover: false,
+                scroll_x,
+                drag,
+            }),
+            None,
+        ];
+        let mut list = DisplayList::new();
+        let ctx = BarCtx::new(&fonts, scale, FONT_SIZE);
+        push_top_bar(&mut list, &ctx, bar, None, strips, [Some(splitter), None]);
+        (strip, tab_rects(strip, &tabs, scale, scroll_x), list)
+    }
+
+    /// The curves drawn in `color`, as the corner each fills and its box.
+    fn curves(list: &[DrawCmd], color: u32) -> Vec<(display::Corner, Rect)> {
+        list.iter()
+            .filter_map(|c| match c {
+                DrawCmd::Fillet {
+                    rect,
+                    color: of,
+                    corner,
+                } if *of == color => Some((*corner, *rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_active_tab_curves_into_its_pane_on_the_sides_with_room() {
+        use display::Corner::{BottomLeft, BottomRight};
+        for scale in [Scale::ONE, Scale::from_120(150), Scale::from_120(240)] {
+            // A tab between two others curves out on both sides, each curve starting on
+            // the tab's side line and ending on the pane's top line.
+            let (strip, tabs, list) = painted_strip(scale, 3, 1, 0, None);
+            let tab = tabs[1].rect;
+            let feet = curves(&list, TAB_ACTIVE_BG);
+            let [(BottomRight, left), (BottomLeft, right)] = feet[..] else {
+                panic!("one curve on each side: {feet:?}");
+            };
+            assert_eq!(left.x + left.w, tab.x);
+            assert_eq!(right.x, tab.x + tab.w - scale.px(1));
+            for foot in [left, right] {
+                assert_eq!(foot.w, foot.h, "a quarter circle");
+                assert_eq!(foot.y + foot.h, strip.h);
+            }
+            // The first tab's left side is the pane's own divider, so it runs straight on.
+            let (_, _, list) = painted_strip(scale, 3, 0, 0, None);
+            let feet = curves(&list, TAB_ACTIVE_BG);
+            assert!(matches!(feet[..], [(BottomLeft, _)]), "{feet:?}");
+        }
+    }
+
+    #[test]
+    fn a_tab_scrolled_under_an_edge_is_cut_straight_there() {
+        let (strip, tabs, _) = painted_strip(Scale::ONE, 20, 0, 0, None);
+        let lane = tab_layout(strip, &plain_views(20), Scale::ONE).avail;
+        let width = tabs[0].rect.w;
+        // The active tab's outline and its fill, how many sides curve out, and whether
+        // a line marks where the tabs go under the lane's right edge.
+        let shape = |active: i32, scroll_x: i32| {
+            let (_, _, list) = painted_strip(Scale::ONE, 20, active as usize, scroll_x, None);
+            let layers: Vec<_> = list
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCmd::RoundRect { rect, corners, .. } => Some((*rect, *corners)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(layers.len(), 2);
+            let marked = list.iter().any(|c| {
+                matches!(c, DrawCmd::Fill { rect, .. }
+                    if rect.x == strip.x + lane && rect.w == 1 && rect.h == strip.h)
+            });
+            (layers, curves(&list, TAB_ACTIVE_BG).len(), marked)
+        };
+        let (layers, feet, marked) = shape(2, 2 * width + width / 2);
+        assert_eq!((feet, marked), (1, true));
+        for (rect, corners) in layers {
+            assert_eq!(rect.x, strip.x);
+            assert!(!corners.top_left && corners.top_right);
+        }
+        let last = lane / width;
+        let (layers, feet, marked) = shape(last, last * width + width / 2 - lane);
+        assert_eq!((feet, marked), (1, true));
+        for (rect, corners) in layers {
+            assert_eq!(rect.x + rect.w, strip.x + lane);
+            assert!(corners.top_left && !corners.top_right);
+        }
+        // Scrolled to its end, the run stops at the edge and the last tab is whole.
+        let (_, feet, marked) = shape(19, 20 * width - lane);
+        assert_eq!((feet, marked), (2, false));
+    }
+
+    #[test]
+    fn a_pane_corner_is_rounded_unless_a_tab_or_a_scrolled_strip_is_there() {
+        let corner = |active: usize, scroll_x: i32, drag: Option<i32>| {
+            let drag = drag.map(|left| TabDragView { tab: active, left });
+            let (strip, _, list) = painted_strip(Scale::ONE, 20, active, scroll_x, drag);
+            let rounded = !curves(&list, TOP_BAR_BG).is_empty();
+            // The divider carried up through the bar, left of the strip.
+            let marked = list.iter().any(|c| {
+                matches!(c, DrawCmd::Fill { rect, .. }
+                    if rect.x == strip.x - 1 && rect.w == 1 && rect.h == strip.h)
+            });
+            (rounded, marked)
+        };
+        assert_eq!(corner(3, 0, None), (true, false));
+        assert_eq!(
+            corner(0, 0, None),
+            (false, false),
+            "the first tab joins there"
+        );
+        assert_eq!(corner(3, 10, None), (false, true), "tabs go under the edge");
+        assert_eq!(
+            corner(3, 0, Some(-50)),
+            (false, false),
+            "a tab dragged there"
+        );
+        assert_eq!(
+            corner(0, 0, Some(400)),
+            (true, false),
+            "the first dragged away"
+        );
+        // A pane with no tabs keeps its corner.
+        let (_, _, list) = painted_strip(Scale::ONE, 0, 0, 0, None);
+        assert_eq!(curves(&list, TOP_BAR_BG).len(), 1);
+    }
+
+    #[test]
+    fn a_lit_button_is_lighter_than_the_surface_it_sits_on() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 500,
+            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+        };
+        let tabs = plain_views(2);
+        let hits = tab_rects(rect, &tabs, Scale::ONE, 0);
+        let plus = new_tab_button_rect(rect, tab_layout(rect, &tabs, Scale::ONE), Scale::ONE);
+        // The light drawn in `button`, with the pointer on that tab's close glyph, or on
+        // the new-tab button for None.
+        let light = |close: Option<usize>, button: Rect| {
+            let strip = TabStrip {
+                rect,
+                tabs: &tabs,
+                active: 0,
+                hovered: close,
+                close_hover: close,
+                new_hover: close.is_none(),
+                scroll_x: 0,
+                drag: None,
+            };
+            let mut list = DisplayList::new();
+            let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+            push_top_bar(&mut list, &ctx, rect, None, [Some(strip), None], [None; 2]);
+            list.iter()
+                .find_map(|c| match c {
+                    DrawCmd::RoundRect { rect, color, .. } if *rect == button => Some(*color),
+                    _ => None,
+                })
+                .expect("the button under the pointer is lit")
+        };
+        for (lit, surface) in [
+            (light(Some(0), hits[0].close), TAB_ACTIVE_BG),
+            (light(Some(1), hits[1].close), TAB_HOVER_BG),
+            (light(None, plus), TOP_BAR_BG),
+        ] {
+            for shift in [16, 8, 0] {
+                assert!((lit >> shift) & 0xff > (surface >> shift) & 0xff);
+            }
+        }
+        // The hovered tab is lighter than the active one, and so is its button's light.
+        assert!(light(Some(1), hits[1].close) > light(Some(0), hits[0].close));
     }
 
     #[test]
@@ -5727,7 +6146,7 @@ mod tests {
         ];
         let mut list: DisplayList = Vec::new();
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        push_top_bar(&mut list, &ctx, strip_rect, None, strips, &[]);
+        push_top_bar(&mut list, &ctx, strip_rect, None, strips, [None; 2]);
 
         let hits = tab_rects(strip_rect, &tabs, Scale::ONE, 0);
         let inside = |rect: &Rect, host: Rect| {
@@ -5778,7 +6197,7 @@ mod tests {
             ];
             let mut list: DisplayList = Vec::new();
             let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-            push_top_bar(&mut list, &ctx, strip, None, strips, &[]);
+            push_top_bar(&mut list, &ctx, strip, None, strips, [None; 2]);
             let dots = list.iter().filter_map(|c| match c {
                 DrawCmd::RoundRect { rect, color, .. } if *color == TAB_UNSAVED_COLOR => {
                     Some(*rect)
@@ -5829,7 +6248,7 @@ mod tests {
         ];
         let mut list: DisplayList = Vec::new();
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        push_top_bar(&mut list, &ctx, strip_rect, None, strips, &[]);
+        push_top_bar(&mut list, &ctx, strip_rect, None, strips, [None; 2]);
 
         let style_of = |label: &str| {
             list.iter().find_map(|c| match c {
@@ -5871,7 +6290,7 @@ mod tests {
             ];
             let mut list: DisplayList = Vec::new();
             let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-            push_top_bar(&mut list, &ctx, strip, None, strips, &[]);
+            push_top_bar(&mut list, &ctx, strip, None, strips, [None; 2]);
             let thin = (FONT_SIZE as i32 / 14).max(1);
             list.iter()
                 .filter_map(|c| match c {
@@ -6066,7 +6485,7 @@ mod tests {
             },
             None,
             strips,
-            &[],
+            [None; 2],
         );
         let vr = layout.viewport_right(strip_rect);
         // Every tab label is scissored between the strip's left edge and, at most,

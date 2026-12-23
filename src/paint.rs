@@ -3535,8 +3535,8 @@ impl<'a> Painter<'a> {
                     // Every text run of a done task dims to the marker color, so
                     // the whole item (its code and links included) reads muted.
                     markdown::SpanKind::Text(_) if done => MARKER_COLOR,
-                    markdown::SpanKind::Text(markdown::Emphasis::Code) => CODE_COLOR,
-                    markdown::SpanKind::Text(markdown::Emphasis::Link) => LINK_COLOR,
+                    markdown::SpanKind::Text(e) if e.is_link() => LINK_COLOR,
+                    markdown::SpanKind::Text(markdown::Emphasis::Code { .. }) => CODE_COLOR,
                     // Heading prose takes the level's color (the marker and any
                     // inline code on the line keep their own); body prose is FG.
                     markdown::SpanKind::Text(_) => match line.heading {
@@ -3564,9 +3564,7 @@ impl<'a> Painter<'a> {
                 // task only dims its text (the color above), so its label stays
                 // legible rather than crossed out.
                 let deco = match run.kind {
-                    markdown::SpanKind::Text(markdown::Emphasis::Link) => {
-                        Some(baseline + m.descent / 3)
-                    }
+                    markdown::SpanKind::Text(e) if e.is_link() => Some(baseline + m.descent / 3),
                     markdown::SpanKind::Text(markdown::Emphasis::Strikethrough) => {
                         Some(baseline - m.ascent / 3)
                     }
@@ -3675,8 +3673,8 @@ impl<'a> Painter<'a> {
                 markdown::SpanKind::Marker if is_code_marker(self.rope, run) => CODE_MARKER_COLOR,
                 markdown::SpanKind::Marker => MARKER_COLOR,
                 markdown::SpanKind::Code(tok) => code_token_color(tok),
-                markdown::SpanKind::Text(markdown::Emphasis::Code) => CODE_COLOR,
-                markdown::SpanKind::Text(markdown::Emphasis::Link) => LINK_COLOR,
+                markdown::SpanKind::Text(e) if e.is_link() => LINK_COLOR,
+                markdown::SpanKind::Text(markdown::Emphasis::Code { .. }) => CODE_COLOR,
                 markdown::SpanKind::Text(_) => FOREGROUND,
             };
             // A run's glyphs sit its leading pill pad in from the pen, and the pen
@@ -3694,9 +3692,7 @@ impl<'a> Painter<'a> {
             );
             pen = run_end + trail;
             let deco = match run.kind {
-                markdown::SpanKind::Text(markdown::Emphasis::Link) => {
-                    Some(baseline + m.descent / 3)
-                }
+                markdown::SpanKind::Text(e) if e.is_link() => Some(baseline + m.descent / 3),
                 markdown::SpanKind::Text(markdown::Emphasis::Strikethrough) => {
                     Some(baseline - m.ascent / 3)
                 }
@@ -6866,6 +6862,49 @@ mod tests {
                 (MARGIN, right, false, true),
             ]
         );
+    }
+
+    #[test]
+    fn code_in_a_link_keeps_its_panel_and_takes_the_links_color_and_underline() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let src = "top\n\n`one` [`two`](a.md)\n\n| h |\n| - |\n| `three` [`four`](b.md) |\n";
+        let rope = Rope::from_str(src);
+        let (w, h) = (600i32, 300i32);
+        let wrap = w - 2 * MARGIN;
+        let layout = Layout::build(&fonts, &rope, MARGIN, MARGIN, wrap, FONT_SIZE, (0, 0));
+        let list = build_display_list(&fonts, &layout, &rope, &paint_params(w, h));
+
+        // Each run's color, and whether a line of that color starts under its first glyph.
+        let drawn = |word: &str| {
+            let (x, baseline, color) = list
+                .iter()
+                .find_map(|c| match c {
+                    DrawCmd::Text {
+                        x,
+                        baseline,
+                        color,
+                        text,
+                        ..
+                    } if text == word => Some((*x, *baseline, *color)),
+                    _ => None,
+                })
+                .expect("the word is drawn");
+            let underlined = list.iter().any(|c| {
+                matches!(c, DrawCmd::Fill { rect, color: fill }
+                    if *fill == color && rect.x == x && rect.w > 0
+                        && (baseline..baseline + FONT_SIZE as i32).contains(&rect.y))
+            });
+            (color, underlined)
+        };
+        assert_eq!(drawn("one"), (CODE_COLOR, false));
+        assert_eq!(drawn("two"), (LINK_COLOR, true));
+        assert_eq!(drawn("three"), (CODE_COLOR, false), "in a table cell");
+        assert_eq!(drawn("four"), (LINK_COLOR, true), "in a table cell");
+        let panels = list
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::RoundRect { color, .. } if *color == CODE_BG))
+            .count();
+        assert_eq!(panels, 4, "linked code keeps its panel");
     }
 
     #[test]

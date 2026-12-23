@@ -423,8 +423,9 @@ pub fn all_sizes(base: u32) -> Vec<u32> {
 pub enum Emphasis {
     /// Ordinary body text.
     Regular,
-    /// An inline code span, drawn monospace on a tinted background.
-    Code,
+    /// An inline code span, drawn monospace on a tinted background. One in a link's
+    /// text is linked, and takes the link's color and underline too.
+    Code { linked: bool },
     /// `**bold**` / `__bold__`, drawn in the bold face.
     Bold,
     /// `*italic*` / `_italic_`, drawn in the italic face.
@@ -437,6 +438,13 @@ pub enum Emphasis {
     Link,
     /// `~~struck~~`, drawn body weight with a line through its middle.
     Strikethrough,
+}
+
+impl Emphasis {
+    /// Whether the run is text a link shows, code or not.
+    pub fn is_link(self) -> bool {
+        matches!(self, Emphasis::Link | Emphasis::Code { linked: true })
+    }
 }
 
 /// What one inline span is: text to render with an [`Emphasis`], a delimiter
@@ -631,7 +639,9 @@ pub fn inline_spans_append(content: &str, scratch: &mut InlineScratch, out: &mut
         if fl & (F_CODE_MARKER | F_EM_MARKER | F_LINK_MARKER) != 0 {
             SpanKind::Marker
         } else if fl & F_CODE_CONTENT != 0 {
-            SpanKind::Text(Emphasis::Code)
+            SpanKind::Text(Emphasis::Code {
+                linked: fl & F_LINK_TEXT != 0,
+            })
         } else if fl & F_LINK_TEXT != 0 {
             SpanKind::Text(Emphasis::Link)
         } else if fl & F_STRIKE != 0 {
@@ -645,11 +655,14 @@ pub fn inline_spans_append(content: &str, scratch: &mut InlineScratch, out: &mut
             })
         }
     };
+    // A code span's delimiter stays apart from a bracket or a star beside it, so the
+    // layout can put the delimiter, and only it, on the code's panel.
+    let is_tick = |b: usize| flags[b] & (F_CODE_MARKER | F_LINK_MARKER) == F_CODE_MARKER;
     let mut start = 0;
     let mut cur = kind_at(0);
     for b in 1..n {
         let kind = kind_at(b);
-        if kind != cur {
+        if kind != cur || is_tick(b) != is_tick(b - 1) {
             out.push(Span {
                 start,
                 end: b,
@@ -1685,7 +1698,7 @@ mod tests {
             vec![
                 (0, 2, SpanKind::Text(Emphasis::Regular)),
                 (2, 3, SpanKind::Marker),
-                (3, 4, SpanKind::Text(Emphasis::Code)),
+                (3, 4, SpanKind::Text(Emphasis::Code { linked: false })),
                 (4, 5, SpanKind::Marker),
                 (5, 7, SpanKind::Text(Emphasis::Regular)),
             ]
@@ -1749,7 +1762,7 @@ mod tests {
         let markers = sp.iter().filter(|s| s.2 == SpanKind::Marker).count();
         let code = sp
             .iter()
-            .filter(|s| s.2 == SpanKind::Text(Emphasis::Code))
+            .filter(|s| s.2 == SpanKind::Text(Emphasis::Code { linked: false }))
             .count();
         assert_eq!(markers, 4, "two pairs of backticks");
         assert_eq!(code, 2, "two code runs");
@@ -1762,7 +1775,7 @@ mod tests {
             spans("``a`b``"),
             vec![
                 (0, 2, SpanKind::Marker),
-                (2, 5, SpanKind::Text(Emphasis::Code)),
+                (2, 5, SpanKind::Text(Emphasis::Code { linked: false })),
                 (5, 7, SpanKind::Marker),
             ]
         );
@@ -1885,7 +1898,7 @@ mod tests {
                 (0, 1, SpanKind::Marker),
                 (1, 3, SpanKind::Text(Emphasis::Italic)),
                 (3, 4, SpanKind::Marker),
-                (4, 5, SpanKind::Text(Emphasis::Code)),
+                (4, 5, SpanKind::Text(Emphasis::Code { linked: false })),
                 (5, 6, SpanKind::Marker),
                 (6, 8, SpanKind::Text(Emphasis::Italic)),
                 (8, 9, SpanKind::Marker),
@@ -1900,7 +1913,7 @@ mod tests {
             spans("`a*b*c`"),
             vec![
                 (0, 1, SpanKind::Marker),
-                (1, 6, SpanKind::Text(Emphasis::Code)),
+                (1, 6, SpanKind::Text(Emphasis::Code { linked: false })),
                 (6, 7, SpanKind::Marker),
             ]
         );
@@ -1947,6 +1960,40 @@ mod tests {
                 (4, 10, SpanKind::Marker),
             ]
         );
+    }
+
+    #[test]
+    fn code_is_linked_only_inside_a_links_text() {
+        assert_eq!(
+            spans("`x` [the `a`](b)"),
+            vec![
+                (0, 1, SpanKind::Marker),
+                (1, 2, SpanKind::Text(Emphasis::Code { linked: false })),
+                (2, 3, SpanKind::Marker),
+                (3, 4, SpanKind::Text(Emphasis::Regular)),
+                (4, 5, SpanKind::Marker),
+                (5, 9, SpanKind::Text(Emphasis::Link)),
+                (9, 10, SpanKind::Marker),
+                (10, 11, SpanKind::Text(Emphasis::Code { linked: true })),
+                (11, 12, SpanKind::Marker),
+                (12, 16, SpanKind::Marker),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_code_spans_delimiter_does_not_merge_with_the_markup_beside_it() {
+        let markers = |s| -> Vec<(usize, usize)> {
+            spans(s)
+                .into_iter()
+                .filter(|s| s.2 == SpanKind::Marker)
+                .map(|s| (s.0, s.1))
+                .collect()
+        };
+        assert_eq!(markers("[`a`](b)"), [(0, 1), (1, 2), (3, 4), (4, 8)]);
+        assert_eq!(markers("**`a`**"), [(0, 2), (2, 3), (4, 5), (5, 7)]);
+        // A backtick in a destination delimits nothing.
+        assert_eq!(markers("[a](`b`)"), [(0, 1), (2, 8)]);
     }
 
     #[test]
@@ -2114,7 +2161,7 @@ mod tests {
             spans("`https://x.com`"),
             vec![
                 (0, 1, SpanKind::Marker),
-                (1, 14, SpanKind::Text(Emphasis::Code)),
+                (1, 14, SpanKind::Text(Emphasis::Code { linked: false })),
                 (14, 15, SpanKind::Marker),
             ]
         );

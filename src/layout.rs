@@ -529,7 +529,12 @@ pub(crate) fn run_face(fonts: &Fonts, size: u32, kind: markdown::SpanKind, headi
 /// (its own full-width panel, drawn by the app) and for anything but inline code. The
 /// local [`CODE_PAD_X`] here is the unrelated fenced-block inset.
 pub(crate) fn inline_code_pad(kind: markdown::SpanKind, code_block: bool, scale: Scale) -> i32 {
-    if !code_block && matches!(kind, markdown::SpanKind::Text(markdown::Emphasis::Code)) {
+    if !code_block
+        && matches!(
+            kind,
+            markdown::SpanKind::Text(markdown::Emphasis::Code { .. })
+        )
+    {
         scale.px(crate::theme::CODE_PAD_X)
     } else {
         0
@@ -585,7 +590,7 @@ pub(crate) fn is_code_marker(rope: &Rope, run: &Run) -> bool {
 /// [`CodeInk::Block`], an inline span is [`CodeInk::Inline`].
 pub(crate) fn face_key(size: u32, kind: markdown::SpanKind, heading: bool) -> FaceKey {
     match kind {
-        markdown::SpanKind::Text(markdown::Emphasis::Code) => FaceKey::Code {
+        markdown::SpanKind::Text(markdown::Emphasis::Code { .. }) => FaceKey::Code {
             size,
             ink: CodeInk::Inline,
         },
@@ -1538,7 +1543,10 @@ impl Layout {
             let runs = self.run_slice(line);
             for (i, run) in runs.iter().enumerate() {
                 if !run.visible
-                    || !matches!(run.kind, markdown::SpanKind::Text(markdown::Emphasis::Code))
+                    || !matches!(
+                        run.kind,
+                        markdown::SpanKind::Text(markdown::Emphasis::Code { .. })
+                    )
                 {
                     continue;
                 }
@@ -1607,7 +1615,10 @@ impl Layout {
                     let glyph_x = pen + lead;
                     let face = run_face(fonts, line.size, run.kind, t.header);
                     let w = shape::text_advance(face, &rope.slice(run.start..run.end).as_cow());
-                    if matches!(run.kind, markdown::SpanKind::Text(markdown::Emphasis::Code)) {
+                    if matches!(
+                        run.kind,
+                        markdown::SpanKind::Text(markdown::Emphasis::Code { .. })
+                    ) {
                         let open = backtick_marker_width(
                             &cl.runs, i, false, fonts, line.size, t.header, rope,
                         );
@@ -3526,8 +3537,13 @@ fn assign_pill_pads(runs: &mut [Run], line: &str, ls: usize, code_block: bool) {
             .and_then(|(s, e)| line.get(s..e))
             .unwrap_or("")
     };
-    let is_code =
-        |r: &Run| r.visible && matches!(r.kind, markdown::SpanKind::Text(markdown::Emphasis::Code));
+    let is_code = |r: &Run| {
+        r.visible
+            && matches!(
+                r.kind,
+                markdown::SpanKind::Text(markdown::Emphasis::Code { .. })
+            )
+    };
     // A delimiter is a shown marker of nothing but backticks, the run the inline
     // parser emits on each side of a code span.
     let is_tick = |r: &Run| {
@@ -3650,7 +3666,10 @@ fn wrap_segments(
         // wrap keeps the pill's full width on one line. The exact placement within
         // the run does not change the total width the line has to fit. A fenced
         // block draws no pill, so it reserves no pad.
-        let is_code = matches!(kind, markdown::SpanKind::Text(markdown::Emphasis::Code));
+        let is_code = matches!(
+            kind,
+            markdown::SpanKind::Text(markdown::Emphasis::Code { .. })
+        );
         if !class.code_block && is_code && !prev_code {
             w += (2 * scale.px(crate::theme::CODE_PAD_X)) as f32;
         }
@@ -4530,7 +4549,7 @@ mod tests {
 
     #[test]
     fn inline_code_pad_scales_with_the_display() {
-        let code = markdown::SpanKind::Text(markdown::Emphasis::Code);
+        let code = markdown::SpanKind::Text(markdown::Emphasis::Code { linked: false });
         let one = inline_code_pad(code, false, Scale::ONE);
         assert!(one > 0);
         assert_eq!(inline_code_pad(code, false, Scale::from_120(240)), 2 * one);
@@ -6296,7 +6315,7 @@ mod tests {
             vec![
                 markdown::SpanKind::Text(markdown::Emphasis::Regular),
                 markdown::SpanKind::Marker,
-                markdown::SpanKind::Text(markdown::Emphasis::Code),
+                markdown::SpanKind::Text(markdown::Emphasis::Code { linked: false }),
                 markdown::SpanKind::Marker,
                 markdown::SpanKind::Text(markdown::Emphasis::Regular),
             ]
@@ -6328,7 +6347,7 @@ mod tests {
                 .iter()
                 .filter(|run| matches!(
                     run.kind,
-                    markdown::SpanKind::Text(markdown::Emphasis::Code)
+                    markdown::SpanKind::Text(markdown::Emphasis::Code { .. })
                 ))
                 .all(|run| run.visible),
             "the code text stays shown"
@@ -6435,7 +6454,7 @@ mod tests {
         let face = run_face(
             &f,
             content.size,
-            markdown::SpanKind::Text(markdown::Emphasis::Code),
+            markdown::SpanKind::Text(markdown::Emphasis::Code { linked: false }),
             false,
         );
         let mn_w = shape::text_advance(face, "mn").round() as i32;
@@ -6590,6 +6609,23 @@ mod tests {
             2 * tick,
             "the following text shifts by the delimiters alone"
         );
+    }
+
+    #[test]
+    fn a_revealed_code_span_in_a_link_has_its_delimiters_on_its_pill() {
+        let f = fonts();
+        let pill_width = |src: &str| {
+            let r = rope(src);
+            let at = src.find("cd").expect("the code");
+            let l = Layout::build(&f, &r, LEFT, TOP, 1_000_000, BODY, (at, at));
+            let pills = l.code_rects(&f, &r);
+            assert_eq!(pills.len(), 1, "one pill in {src:?}");
+            pills[0].w
+        };
+        let plain = pill_width("ab `cd` ef");
+        assert_eq!(pill_width("ab [`cd`](a.md) ef"), plain);
+        assert_eq!(pill_width("ab **`cd`** ef"), plain);
+        assert_eq!(pill_width("| h |\n| - |\n| [`cd`](a.md) |\n"), plain);
     }
 
     #[test]
@@ -7790,7 +7826,12 @@ mod tests {
         let code = l
             .run_slice(line)
             .iter()
-            .find(|run| matches!(run.kind, markdown::SpanKind::Text(markdown::Emphasis::Code)))
+            .find(|run| {
+                matches!(
+                    run.kind,
+                    markdown::SpanKind::Text(markdown::Emphasis::Code { .. })
+                )
+            })
             .expect("the code run");
         // Same face and size as a fenced block's tokens, but inline ink: it sits at
         // the prose size in a line of prose, so it takes the prose thinning rather

@@ -58,6 +58,7 @@ mod search;
 mod store;
 mod syntax;
 mod table;
+mod target;
 mod text;
 mod theme;
 mod tree;

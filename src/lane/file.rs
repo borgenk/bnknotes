@@ -470,6 +470,9 @@ pub(crate) struct Settled {
     pub at_risk: bool,
     /// A departing document came back as a tab.
     pub returned: bool,
+    /// Its tab joined or left the ones the session keeps, its note having turned out
+    /// not to exist or having turned up.
+    pub relisted: bool,
 }
 
 impl Settled {
@@ -478,6 +481,7 @@ impl Settled {
         self.moved |= other.moved;
         self.at_risk |= other.at_risk;
         self.returned |= other.returned;
+        self.relisted |= other.relisted;
     }
 }
 

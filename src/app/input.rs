@@ -9,7 +9,10 @@ use crate::confirm::Confirm;
 use crate::find;
 use crate::keymap::{self, KeyAction};
 use crate::menu::{Menu, MenuLayout};
-use crate::paint::{BannerButton, BarCtx, ConfirmLayout, conflict_banner_layout};
+use crate::paint::{
+    BannerButton, BarCtx, ConfirmLayout, MissingNoteLayout, conflict_banner_layout,
+    missing_note_layout,
+};
 use crate::palette::{Palette, PaletteLayout, Rows, Submit};
 use crate::pane::{
     CaretAnim, Columns, DeleteKey, DiskConflict, EditorPane, Focus, Hit, ImagePress, Opening,
@@ -26,6 +29,7 @@ use crate::platform::protocol::{
 };
 use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{Arg, Reader};
+use crate::target::Target;
 use crate::text::SOFT_TAB;
 use crate::theme::{DRAG_THRESHOLD, SCROLL_MIN_THUMB, TREE_PAD};
 use crate::tree;
@@ -308,11 +312,13 @@ impl State {
         let lit = self.tree.hovered.is_some()
             || self.tree.filter_hovered
             || self.hovered_tab.is_some()
+            || self.hovered_create.is_some()
             || self.hovered_vault.is_some();
         self.tree.hovered = None;
         self.hovered_vault = None;
         self.tree.filter_hovered = false;
         self.hovered_tab = None;
+        self.hovered_create = None;
         let lit = lit | self.confirm.as_mut().is_some_and(|c| c.set_hover(None));
         let mut bars = false;
         for region in [Focus::Tree, Focus::Editor(0), Focus::Editor(1)] {
@@ -989,6 +995,7 @@ impl State {
                         self.update_rail_hover();
                         self.update_tree_hover();
                         self.update_tab_hover();
+                        self.update_create_hover();
                         self.update_scrollbar_hover();
                     }
                 }
@@ -1461,6 +1468,22 @@ impl State {
         }
     }
 
+    /// Update which pane's Create note button the pointer is on, repainting if it
+    /// changed.
+    fn update_create_hover(&mut self) {
+        let (px, py) = (self.pointer_x, self.pointer_y);
+        let hovered = match self.hit_test(px, py) {
+            Hit::Editor(i, rect) => self
+                .missing_note(i, rect)
+                .and_then(|layout| layout.on_button(px, py).then_some(i)),
+            _ => None,
+        };
+        if hovered != self.hovered_create {
+            self.hovered_create = hovered;
+            self.dirty = true;
+        }
+    }
+
     /// Update what the pointer is over in a tab strip, repainting if it changed (a
     /// hovered tab shows a highlight, its close glyph and the new-tab button light
     /// up under the pointer).
@@ -1668,7 +1691,11 @@ impl State {
                 // A diff review is not editable, so its body takes the plain arrow
                 // rather than the text I-beam.
                 Hit::Editor(i, _) if self.editors[i].active_is_diff() => SHAPE_DEFAULT,
-                Hit::Editor(i, rect) => self.editors[i].cursor_shape_at(&self.fonts, rect, px, py),
+                Hit::Editor(i, rect) => match self.missing_note(i, rect) {
+                    Some(layout) if layout.on_button(px, py) => SHAPE_POINTER,
+                    Some(_) => SHAPE_DEFAULT,
+                    None => self.editors[i].cursor_shape_at(&self.fonts, rect, px, py),
+                },
                 Hit::Tab(..)
                 | Hit::TabClose(..)
                 | Hit::NewTab(_)
@@ -1913,6 +1940,14 @@ impl State {
                     self.focus_pane(i);
                     return;
                 }
+                // A tab whose note does not exist holds one button and no text.
+                if let Some(layout) = self.missing_note(i, rect) {
+                    self.focus_pane(i);
+                    if layout.on_button(px, py) {
+                        self.create_press(i, px, py);
+                    }
+                    return;
+                }
                 // A disk-conflict banner sits over the pane's top edge; a press on
                 // it acts on its buttons rather than placing a caret beneath it.
                 if self.conflict_banner_press(i, rect, px, py) {
@@ -1957,6 +1992,33 @@ impl State {
             self.resolve_conflict(i, kind, button);
         }
         true
+    }
+
+    /// Where pane i, whose body is rect, offers to make the note its tab found
+    /// missing. None for a tab showing anything else.
+    pub(super) fn missing_note(&self, i: usize, rect: Rect) -> Option<MissingNoteLayout> {
+        let ed = &self.editors[i];
+        ed.missing_path()?;
+        let column = (rect, ed.body_left(rect));
+        Some(missing_note_layout(
+            &self.fonts,
+            column,
+            self.scale(),
+            self.body_size,
+        ))
+    }
+
+    /// A press on pane i's Create note button.
+    fn create_press(&mut self, i: usize, px: f32, py: f32) {
+        if !self.editors[i].press_create((px, py), Instant::now()) {
+            return;
+        }
+        self.hovered_create = None;
+        self.dirty = true;
+        self.bump_caret();
+        self.update_cursor_shape();
+        self.refresh_title();
+        self.save_session();
     }
 
     /// Whether the point is on pane i's disk-conflict banner.
@@ -2119,6 +2181,7 @@ impl State {
     /// Settle the window after a tab of pane g closed.
     pub(super) fn after_close(&mut self, g: usize) {
         self.hovered_tab = None;
+        self.hovered_create = None;
         self.focus_pane(g);
         self.save_session();
     }
@@ -2246,6 +2309,9 @@ impl State {
     /// after handling image/checkbox/rule/link interactions. Routed from
     /// [`Self::on_left_press`] once the pane is chosen and focused.
     pub(super) fn editor_press(&mut self, i: usize, rect: Rect, px: f32, py: f32) {
+        if self.editors[i].clicks.absorbs(px, py, Instant::now()) {
+            return;
+        }
         let shift = self.xkb.shift_active();
         // A click takes focus back from this editor's find bar.
         if self.editors[i].find.is_open() {
@@ -2321,10 +2387,17 @@ impl State {
         // is reported when the file lane answers.
         if !chained
             && !shift
-            && let Some(dest) = self.editors[i].link_under_pointer(&self.fonts, rect, px, py)
+            && let Some(target) = self.editors[i].link_under_pointer(&self.fonts, rect, px, py)
         {
-            self.open_link(dest);
             self.editors[i].end_drag();
+            match target {
+                Target::Url(url) => self.open_link(url),
+                Target::Note { path, heading } => {
+                    self.editors[i].follow_note(&path, heading, (px, py), Instant::now());
+                    self.focus_pane(i);
+                    self.save_session();
+                }
+            }
             return;
         }
         match click_count {

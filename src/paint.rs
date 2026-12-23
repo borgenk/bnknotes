@@ -4643,6 +4643,92 @@ pub(crate) fn push_pane_status(
     ));
 }
 
+/// Where the body of a tab whose note does not exist puts its two lines and the
+/// button that makes the note. Shared by the painter and the pointer hit-testing.
+#[derive(Clone, Copy)]
+pub(crate) struct MissingNoteLayout {
+    left: i32,
+    right: i32,
+    /// The baseline of each line: what is wrong, and the note's path.
+    baselines: [i32; 2],
+    button: Rect,
+}
+
+impl MissingNoteLayout {
+    /// Whether window point (x, y) is on the button.
+    pub(crate) fn on_button(&self, x: f32, y: f32) -> bool {
+        rect_contains(self.button, x, y)
+    }
+}
+
+const MISSING_NOTE: &str = "This note does not exist";
+const CREATE_NOTE: &str = "Create note";
+
+/// Lay out the body of a tab whose note does not exist, down the column whose left
+/// edge is left.
+pub(crate) fn missing_note_layout(
+    fonts: &Fonts,
+    (rect, left): (Rect, i32),
+    scale: Scale,
+    body_size: u32,
+) -> MissingNoteLayout {
+    let m = fonts.metrics(body_size);
+    let face = fonts.face(body_size, FontStyle::Regular);
+    let row_h = m.ascent + m.descent;
+    let line_h = row_h + scale.px(CONFIRM_LINE_VPAD);
+    let pad = (body_size as i32 / 2).max(4);
+    let top = rect.y + scale.px(MARGIN);
+    let right = (rect.x + rect.w - scale.px(MARGIN)).max(left);
+    let label_w = shape::text_advance(face, CREATE_NOTE).ceil() as i32;
+    MissingNoteLayout {
+        left,
+        right,
+        baselines: [top + m.ascent, top + line_h + m.ascent],
+        button: Rect {
+            x: left,
+            y: top + 2 * line_h + scale.px(CONFIRM_GAP),
+            w: label_w + 2 * pad,
+            h: row_h + pad,
+        },
+    }
+}
+
+/// Draw the body of a tab whose note does not exist: that it does not, the path the
+/// link led to, and the button that makes the note, lit under the pointer.
+pub(crate) fn push_missing_note(
+    list: &mut DisplayList,
+    fonts: &Fonts,
+    layout: &MissingNoteLayout,
+    body_size: u32,
+    path: String,
+    lit: bool,
+) {
+    let m = fonts.metrics(body_size);
+    let face = fonts.face(body_size, FontStyle::Regular);
+    let key = FaceKey::Prose {
+        size: body_size,
+        style: FontStyle::Regular,
+    };
+    let lines = [
+        (MISSING_NOTE.to_string(), FOREGROUND),
+        (path, PANE_STATUS_TEXT),
+    ];
+    for ((text, color), baseline) in lines.into_iter().zip(layout.baselines) {
+        let end = layout.left + shape::text_advance(face, &text).ceil() as i32;
+        list.push(clip_text_x(
+            text_cmd(key, layout.left, baseline, end, color, text, m),
+            layout.left,
+            layout.right,
+        ));
+    }
+    let fill = if lit {
+        CONFIRM_BUTTON_HOVER_BG
+    } else {
+        CONFIRM_BUTTON_BG
+    };
+    push_button(list, (face, key, m), layout.button, CREATE_NOTE, fill);
+}
+
 /// Draw the confirm: a shade over the whole window, then the panel with its heading,
 /// the documents at risk, and its buttons, the focused one filled the way a
 /// selected row is.
@@ -7601,6 +7687,47 @@ mod tests {
             !banner.contains(px, (banner.bar.y + banner.bar.h + 5) as f32),
             "a point below the strip is not on the banner"
         );
+    }
+
+    #[test]
+    fn a_missing_notes_button_is_hit_where_it_is_drawn() {
+        let fonts = test_fonts();
+        let view = Rect {
+            x: 40,
+            y: 12,
+            w: 300,
+            h: 400,
+        };
+        let layout = missing_note_layout(&fonts, (view, 60), Scale::ONE, FONT_SIZE);
+        let draw = |lit| {
+            let mut list: DisplayList = Vec::new();
+            let path = "a/folder/with/a/long/name/".repeat(4) + "note.md";
+            push_missing_note(&mut list, &fonts, &layout, FONT_SIZE, path, lit);
+            list
+        };
+        let fill = |list: &DisplayList| {
+            let fills = list.iter().filter_map(|cmd| match cmd {
+                DrawCmd::Fill { rect, color } => Some((*rect, *color)),
+                _ => None,
+            });
+            let fills: Vec<_> = fills.collect();
+            assert_eq!(fills.len(), 1, "one button");
+            fills[0]
+        };
+        let (button, plain) = fill(&draw(false));
+        assert_ne!(plain, fill(&draw(true)).1, "it lights up");
+        let (cx, cy) = (button.x + button.w / 2, button.y + button.h / 2);
+        assert!(layout.on_button(cx as f32, cy as f32));
+        assert!(!layout.on_button(cx as f32, (button.y - 1) as f32));
+        assert!(!layout.on_button((button.x + button.w) as f32, cy as f32));
+
+        // A long path stops at the pane's margin, above the button.
+        for cmd in draw(false) {
+            if let DrawCmd::Text { bounds, .. } = cmd {
+                assert!(bounds.x >= 60 && bounds.x + bounds.w <= view.x + view.w);
+                assert!(bounds.y + bounds.h <= button.y || bounds.y >= button.y);
+            }
+        }
     }
 
     #[test]

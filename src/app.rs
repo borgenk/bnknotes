@@ -38,9 +38,9 @@ use crate::paint::{
     BarCtx, CaretPaint, PaintParams, RailDragView, RailView, TabStrip, TreeDrop, TreeMarks,
     build_display_list_into, build_find_paint, conflict_banner_layout, diff_columns, font_sizes,
     measure_tree, measure_tree_field, push_ai_preview, push_confirm, push_conflict_banner,
-    push_diff_view, push_image_view, push_menu, push_no_vault, push_palette, push_pane_status,
-    push_quit_notice, push_rail, push_splitter, push_top_bar, push_tree, push_tree_drag_label,
-    push_tree_note, top_bar_height, tree_metrics,
+    push_diff_view, push_image_view, push_menu, push_missing_note, push_no_vault, push_palette,
+    push_pane_status, push_quit_notice, push_rail, push_splitter, push_top_bar, push_tree,
+    push_tree_drag_label, push_tree_note, top_bar_height, tree_metrics,
 };
 use crate::palette::{Palette, PaletteAction, PaletteRow, Rows};
 use crate::pane::{
@@ -69,7 +69,7 @@ use crate::search;
 use crate::store;
 use crate::text::TextBuffer;
 use crate::theme::{
-    BACKGROUND, CARET_WIDTH, FONT_SIZE, MARGIN, PANE_STATUS_ERROR, PANE_STATUS_TEXT, RAIL_RADIUS,
+    BACKGROUND, CARET_WIDTH, FONT_SIZE, PANE_STATUS_ERROR, PANE_STATUS_TEXT, RAIL_RADIUS,
 };
 use crate::tree;
 
@@ -698,6 +698,8 @@ struct State {
     /// What the pointer is over in a tab strip (a tab, its close glyph, or the
     /// new-tab button), for the hover highlights; `None` when off every strip.
     hovered_tab: Option<TabHover>,
+    /// The pane whose Create note button the pointer is on.
+    hovered_create: Option<usize>,
     /// Each pane's horizontal tab-strip scroll, in device pixels, when its tabs
     /// overflow. The wheel drives it while the pointer is over the strip; it is
     /// clamped and nudged to keep the active tab in view each frame (see
@@ -1096,6 +1098,7 @@ impl State {
                 Focus::Tree => 0,
             },
             hovered_tab: None,
+            hovered_create: None,
             tab_scroll: [0, 0],
             tab_clicks: ClickChain::new(),
             tab_anchor: [(0, 0); 2],
@@ -2711,7 +2714,7 @@ impl State {
             self.refresh_title();
         }
         // The session holds the tabs' paths and the open folders.
-        if followed || files.returned || !moves.is_empty() {
+        if followed || files.returned || files.relisted || !moves.is_empty() {
             self.save_session();
         }
         if followed || changed || rows_changed || status {
@@ -3077,12 +3080,23 @@ impl State {
                 continue;
             }
             self.editors[i].ensure_layout(&self.fonts, rect);
+            if let Some(layout) = self.missing_note(i, rect) {
+                let path = self.editors[i].missing_path().unwrap_or(Path::new(""));
+                let root = self.tree.root().unwrap_or(Path::new(""));
+                let shown = path.strip_prefix(root).unwrap_or(path);
+                push_missing_note(
+                    &mut list,
+                    &self.fonts,
+                    &layout,
+                    self.body_size,
+                    shown.display().to_string(),
+                    self.hovered_create == Some(i),
+                );
+                continue;
+            }
             if !self.editors[i].is_ready() {
                 let ed = &self.editors[i];
-                let left = ed
-                    .layout_cache
-                    .as_ref()
-                    .map_or(rect.x + self.scale().px(MARGIN), |l| l.left());
+                let left = ed.body_left(rect);
                 let status = match ed.load_error() {
                     Some(why) => (why, PANE_STATUS_ERROR),
                     None => ("Loading", PANE_STATUS_TEXT),
@@ -3445,7 +3459,8 @@ impl State {
             return None;
         };
         let ed = &self.editors[i];
-        (ed.cursor_in_window() && ed.selected_picture().is_none()).then(|| ed.caret_anim())
+        (ed.is_ready() && ed.cursor_in_window() && ed.selected_picture().is_none())
+            .then(|| ed.caret_anim())
     }
 
     /// When the loop should next tick the caret while it eases, or `None` when it is
@@ -3950,6 +3965,7 @@ impl State {
         self.close_image_view();
         self.end_left_drags(false);
         self.hovered_tab = None;
+        self.hovered_create = None;
         self.confirm = Some(confirm);
         self.update_confirm_hover();
         self.update_cursor_shape();

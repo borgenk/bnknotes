@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::platform::error::{Error, Result};
@@ -316,6 +317,14 @@ fn plain_path(path: &str) -> bool {
     path.starts_with('/') && !path.bytes().any(|b| b < 0x20 || b == 0x7F || b == b'\\')
 }
 
+/// The file:// URL that decodes to exactly path, or None for a path an opener could
+/// read another way.
+pub fn file_url(path: &Path) -> Option<String> {
+    path.to_str()
+        .filter(|path| plain_path(path))
+        .map(encode_file_url)
+}
+
 /// A file:// URL for path with every byte outside the unreserved set and / percent
 /// encoded, so an opener decodes it back to exactly path.
 fn encode_file_url(path: &str) -> String {
@@ -376,7 +385,7 @@ fn decodes_to(name: &str, allowed: &str) -> bool {
 
 /// The bytes text percent-decodes to, strictly: a percent sign not followed by two
 /// hex digits yields None, and the caller decides what that means.
-fn percent_decoded(text: &str) -> impl Iterator<Item = Option<u8>> + '_ {
+pub fn percent_decoded(text: &str) -> impl Iterator<Item = Option<u8>> + '_ {
     let mut bytes = text.bytes();
     std::iter::from_fn(move || {
         let byte = bytes.next()?;
@@ -452,7 +461,7 @@ pub fn can_open(url: &str) -> bool {
 }
 
 /// Whether url carries a control character or a bidi control.
-fn hides_a_character(url: &str) -> bool {
+pub fn hides_a_character(url: &str) -> bool {
     if url.is_ascii() {
         url.bytes().any(|b| b.is_ascii_control())
     } else {

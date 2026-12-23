@@ -26,6 +26,7 @@ use crate::render::image::{Fulfilled, Image, ImageStore, Waiting};
 use crate::rope::Rope;
 use crate::scale::Scale;
 use crate::store;
+use crate::target::{self, Target, names_heading};
 use crate::text::{DragGrain, TextBuffer};
 use crate::theme::{CARET_COLOR, CARET_RESTING_COLOR, DIFF_MARGIN, FONT_SIZE, MARGIN, RAIL_W};
 use crate::tree;
@@ -55,6 +56,9 @@ pub(crate) struct ClickChain {
     last_pos: (f32, f32),
     /// The current run length: 1 = single, 2 = double, 3 = triple, ...
     count: u32,
+    /// The run's first click brought other text under the pointer, so the presses
+    /// that chain onto it act on nothing.
+    spent: bool,
 }
 
 impl ClickChain {
@@ -63,19 +67,44 @@ impl ClickChain {
             last: None,
             last_pos: (0.0, 0.0),
             count: 0,
+            spent: false,
         }
+    }
+
+    /// The chain a click at (px, py) leaves on the text it brought there.
+    fn spent(px: f32, py: f32, now: Instant) -> Self {
+        Self {
+            last: Some(now),
+            last_pos: (px, py),
+            count: 1,
+            spent: true,
+        }
+    }
+
+    /// Whether a press at (px, py) is the rest of a spent click, for the caller to
+    /// drop. A press that is not ends the spent run.
+    pub(crate) fn absorbs(&mut self, px: f32, py: f32, now: Instant) -> bool {
+        self.spent &= self.chains(px, py, now);
+        if self.spent {
+            self.last = Some(now);
+        }
+        self.spent
+    }
+
+    /// Whether a click at (px, py) is close enough to the last one to chain.
+    fn chains(&self, px: f32, py: f32, now: Instant) -> bool {
+        let (lx, ly) = self.last_pos;
+        let near = (px - lx).abs() <= MULTI_CLICK_RADIUS && (py - ly).abs() <= MULTI_CLICK_RADIUS;
+        near && self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) <= MULTI_CLICK_INTERVAL)
     }
 
     /// Record a click at window position `(px, py)` occurring at `now`. Returns
     /// the resulting click count (1 = single, 2 = double, ...) and whether it
     /// chained onto the previous click.
     pub(crate) fn register(&mut self, px: f32, py: f32, now: Instant) -> (u32, bool) {
-        let (lx, ly) = self.last_pos;
-        let near = (px - lx).abs() <= MULTI_CLICK_RADIUS && (py - ly).abs() <= MULTI_CLICK_RADIUS;
-        let chained = near
-            && self
-                .last
-                .is_some_and(|t| now.saturating_duration_since(t) <= MULTI_CLICK_INTERVAL);
+        let chained = self.chains(px, py, now);
         self.count = if chained { self.count + 1 } else { 1 };
         self.last = Some(now);
         self.last_pos = (px, py);
@@ -1097,9 +1126,15 @@ pub(crate) enum LoadState {
         ticket: u32,
         view: PendingView,
     },
-    /// The read failed, and the tab says why. It closes normally.
+    /// The read failed, and the tab says why. It closes normally, and the note loads
+    /// if its file can be read later.
     Failed {
         message: String,
+        view: PendingView,
+    },
+    /// A link led to a note that does not exist. The tab says so and offers to make
+    /// it, and the note loads if its file turns up.
+    Missing {
         view: PendingView,
     },
 }
@@ -1181,6 +1216,9 @@ struct Reload {
 #[derive(Debug)]
 struct FileWork {
     load: LoadState,
+    /// The tab was opened by a link, so a read that finds no file leaves it Missing.
+    /// Any other tab with no file is a new note, empty until it is saved.
+    linked: bool,
     save: SaveState,
     check: CheckState,
     follow: Option<Follow>,
@@ -1203,6 +1241,7 @@ impl Default for FileWork {
     fn default() -> Self {
         Self {
             load: LoadState::Ready,
+            linked: false,
             save: SaveState::default(),
             check: CheckState::default(),
             follow: None,
@@ -1328,6 +1367,9 @@ pub(crate) struct EditorPane {
     /// A caret placed before the text arrived is brought into view, the folds over
     /// it opened, at the first layout once the text is here.
     reveal_caret: bool,
+    /// The heading a followed link names, gone to at the first layout with the text
+    /// here, since the layout's index is what knows the headings.
+    wanted_heading: Option<String>,
 }
 
 impl EditorPane {
@@ -1371,6 +1413,7 @@ impl EditorPane {
             body_size: FONT_SIZE,
             autosave_seen: 0,
             reveal_caret: false,
+            wanted_heading: None,
         }
     }
 
@@ -1464,13 +1507,45 @@ impl EditorPane {
         }
     }
 
+    /// The path a link led to and no file is at, for a tab that says so.
+    pub(crate) fn missing_path(&self) -> Option<&Path> {
+        match self.work.load {
+            LoadState::Missing { .. } => self.path.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Make the missing note, for a press at point at on the button offering it: the
+    /// buffer takes edits, and a save writes the file and the folders over it. The
+    /// rest of the click that followed the link makes nothing. Returns whether the
+    /// note is being made.
+    pub(crate) fn press_create(&mut self, at: (f32, f32), now: Instant) -> bool {
+        if self.missing_path().is_none() || self.clicks.absorbs(at.0, at.1, now) {
+            return false;
+        }
+        self.work.load = LoadState::Ready;
+        self.wanted_heading = None;
+        self.text.reload(String::new());
+        self.text.mark_unsaved();
+        self.save_on_request();
+        true
+    }
+
+    /// The left edge of the text column in rect.
+    pub(crate) fn body_left(&self, rect: Rect) -> i32 {
+        self.layout_cache
+            .as_ref()
+            .map_or(rect.x + self.scale.px(MARGIN), Layout::left)
+    }
+
     /// The place a document that has not loaded keeps for its text.
     fn pending_view(&self) -> Option<&PendingView> {
         match &self.work.load {
             LoadState::Ready => None,
             LoadState::Wanted { view }
             | LoadState::Loading { view, .. }
-            | LoadState::Failed { view, .. } => Some(view),
+            | LoadState::Failed { view, .. }
+            | LoadState::Missing { view } => Some(view),
         }
     }
 
@@ -1478,15 +1553,50 @@ impl EditorPane {
     /// its text is brought into view when the text is laid out, wherever the tab
     /// was scrolled and folded when it was last open.
     pub(crate) fn place_cursor(&mut self, offset: usize) {
+        self.wanted_heading = None;
         match &mut self.work.load {
             LoadState::Ready => self.text.set_cursor(offset, false),
             LoadState::Wanted { view }
             | LoadState::Loading { view, .. }
-            | LoadState::Failed { view, .. } => {
+            | LoadState::Failed { view, .. }
+            | LoadState::Missing { view } => {
                 view.cursor = Some(offset);
                 self.reveal_caret = true;
             }
         }
+    }
+
+    /// Go to the heading a link calls name, now or when the text arrives. A note
+    /// with no such heading stays where it is.
+    pub(crate) fn go_to_heading(&mut self, name: String) {
+        self.wanted_heading = Some(name);
+    }
+
+    /// Put the caret on the first heading called name, at the top of the view.
+    fn land_on_heading(&mut self, fonts: &Fonts, rect: Rect, name: &str) {
+        self.ensure_index(fonts, rect);
+        let rope = self.text.rope();
+        let Some(at) = self.line_index.as_ref().and_then(|index| {
+            (0..index.len())
+                .filter(|&line| index.heading_at(line).is_some())
+                .map(|line| rope.line_content_range(line))
+                .find(|&(start, end)| names_heading(name, &rope.slice(start..end).as_cow()))
+                .map(|(start, _)| start)
+        }) else {
+            return;
+        };
+        self.text.set_cursor(at, false);
+        self.request_caret_snap();
+        self.open_folds_at_cursor(fonts, rect);
+        // The folds just opened, and the frontmatter the caret left, change the height
+        // the scroll is measured in.
+        self.ensure_index(fonts, rect);
+        let Some(window) = self.cursor_window(fonts, rect) else {
+            return;
+        };
+        let (_, top, _) = window.caret(fonts, self.text.rope(), at);
+        let above = self.scale.px(MARGIN);
+        self.scroll_y = scroll::clamp(top - rect.y - above, self.content_height, rect.h);
     }
 
     /// Mark the document as gone from the tabs of the vault at generation vault.
@@ -1727,8 +1837,8 @@ impl EditorPane {
         })
     }
 
-    /// The check this document wants, once its text is here and nothing else of it
-    /// is in flight that would change what the check compares.
+    /// The check this document wants, once its first read has answered and nothing else
+    /// of it is in flight that would change what the check compares.
     pub(crate) fn take_check(&mut self) -> Option<Request> {
         let work = &mut self.work;
         if !work.check.wanted
@@ -1736,7 +1846,10 @@ impl EditorPane {
             || work.save.in_flight.is_some()
             || work.follow.is_some()
             || work.reload.is_some()
-            || !matches!(work.load, LoadState::Ready)
+            || matches!(
+                work.load,
+                LoadState::Wanted { .. } | LoadState::Loading { .. }
+            )
         {
             return None;
         }
@@ -1870,15 +1983,11 @@ impl EditorPane {
             && *t == ticket
         {
             let view = std::mem::take(view);
-            match result {
-                Ok(loaded) => {
-                    self.work.load = LoadState::Ready;
-                    self.take_text(loaded);
-                    self.apply_view(view);
-                }
-                Err(message) => self.work.load = LoadState::Failed { message, view },
-            }
-            return changed;
+            self.take_read(result, view);
+            return Settled {
+                relisted: self.missing_path().is_some(),
+                ..changed
+            };
         }
         let Some(reload) = self.work.reload.filter(|r| r.ticket == Some(ticket)) else {
             return Settled::default();
@@ -1902,6 +2011,22 @@ impl EditorPane {
             Err(e) => eprintln!("bnknotes: reload failed: {e}"),
         }
         changed
+    }
+
+    /// Take the first read of the file: its text, at the place view keeps for it, or
+    /// what the tab shows with no text.
+    fn take_read(&mut self, result: std::result::Result<Loaded, String>, view: PendingView) {
+        match result {
+            Ok(loaded) if loaded.disk.is_none() && self.work.linked => {
+                self.work.load = LoadState::Missing { view };
+            }
+            Ok(loaded) => {
+                self.work.load = LoadState::Ready;
+                self.take_text(loaded);
+                self.apply_view(view);
+            }
+            Err(message) => self.work.load = LoadState::Failed { message, view },
+        }
     }
 
     /// Take text freshly read from the file as the buffer, clean and in sync.
@@ -1987,6 +2112,22 @@ impl EditorPane {
             check.wanted = true;
             return Settled::default();
         }
+        let missing = self.missing_path().is_some();
+        if let LoadState::Missing { view } | LoadState::Failed { view, .. } = &mut self.work.load {
+            let Seen::Changed {
+                text: Some(read), ..
+            } = seen
+            else {
+                return Settled::default();
+            };
+            let view = std::mem::take(view);
+            self.take_read(read, view);
+            return Settled {
+                changed: true,
+                relisted: missing != self.missing_path().is_some(),
+                ..Settled::default()
+            };
+        }
         if self.conflict == Some(DiskConflict::Changed) || !self.is_ready() {
             return Settled::default();
         }
@@ -2070,6 +2211,7 @@ impl EditorPane {
                 self.work.load = LoadState::Wanted { view };
             }
             LoadState::Ready => self.want_reload(),
+            LoadState::Missing { .. } => self.want_check(),
             LoadState::Wanted { .. } | LoadState::Failed { .. } => {}
         }
     }
@@ -2593,6 +2735,11 @@ impl EditorPane {
             self.open_folds_at_cursor(fonts, rect);
             self.scroll_caret_into_view(fonts, rect);
         }
+        if self.is_ready()
+            && let Some(name) = self.wanted_heading.take()
+        {
+            self.land_on_heading(fonts, rect, &name);
+        }
         self.ensure_index(fonts, rect);
         self.ensure_window(fonts, rect);
         self.show_pictures(rect);
@@ -3092,15 +3239,15 @@ impl EditorPane {
         true
     }
 
-    /// The destination of the openable link under a window position, if its line
-    /// is rendered (markup collapsed) and the scheme is one the browser opens. An
-    /// inline `[text](dest)` and a bare URL both resolve here, since a bare URL is
-    /// just the link whose text is its own destination.
+    /// What the link under a window position opens, if its line is rendered (markup
+    /// collapsed) and its destination is one the editor follows. An inline link and a
+    /// bare URL both resolve here, since a bare URL is just the link whose text is its
+    /// own destination.
     ///
     /// The pointer has to sit on the link's own glyphs. The empty space around them
     /// (the margins, the padding above the first line, the run-out past the end of a
     /// wrapped URL) is space the painter drew no link on, so a click there drops the
-    /// caret rather than opening a browser: a note that is mostly link stays a note
+    /// caret rather than following it: a note that is mostly link stays a note
     /// you can edit.
     pub(crate) fn link_under_pointer(
         &mut self,
@@ -3108,7 +3255,7 @@ impl EditorPane {
         rect: Rect,
         px: f32,
         py: f32,
-    ) -> Option<String> {
+    ) -> Option<Target> {
         self.ensure_layout(fonts, rect);
         let y = self.content_y(py);
         let (a0, a1) = self.reveal_range();
@@ -3130,11 +3277,9 @@ impl EditorPane {
         let link = markdown::links(&content, &mut self.link_scratch)
             .into_iter()
             .find(|l| layout.span_hit(fonts, rope, row, (ls + l.text.0, ls + l.text.1), px, y))?;
-        let dest = content[link.dest.0..link.dest.1].to_string();
+        let dest = &content[link.dest.0..link.dest.1];
         let text = &content[link.text.0..link.text.1];
-        (crate::platform::browser::can_open(&dest)
-            && crate::platform::browser::text_agrees(text, &dest))
-        .then_some(dest)
+        target::resolve(dest, self.path.as_deref()).filter(|target| target.agrees_with(text))
     }
 
     /// The logical-line start of the rendered task checkbox under a window
@@ -4550,7 +4695,12 @@ impl PaneGroup {
                 self.keep(i);
             }
             self.active = i;
-            self.active_doc_mut().request_caret_snap();
+            let doc = self.active_doc_mut();
+            doc.request_caret_snap();
+            if doc.missing_path().is_some() || doc.load_error().is_some() {
+                // Its folder may be one no watch reports on.
+                doc.want_check();
+            }
             return i;
         }
         let mut doc = EditorPane::pending(path, PendingView::default());
@@ -4584,6 +4734,27 @@ impl PaneGroup {
             self.active = self.tabs.len() - 1;
         }
         self.active
+    }
+
+    /// Go where a link clicked at point at leads: to a heading of the note it is in, or
+    /// to another note, opened as a tab that stays so the note holding the link keeps
+    /// its own. The click is spent, so a double-click does nothing to what it opened.
+    pub(crate) fn follow_note(
+        &mut self,
+        path: &Path,
+        heading: Option<String>,
+        at: (f32, f32),
+        now: Instant,
+    ) {
+        if self.path.as_deref() != Some(path) {
+            self.open_or_focus(path, Opening::Keep);
+        }
+        let doc = self.active_doc_mut();
+        doc.work.linked = true;
+        doc.clicks = ClickChain::spent(at.0, at.1, now);
+        if let Some(heading) = heading {
+            doc.go_to_heading(heading);
+        }
     }
 
     /// Close tab `i`. Closing the last tab empties the pane (no tabs). The active
@@ -4719,23 +4890,24 @@ impl PaneGroup {
     }
 
     /// The persisted form of this pane: each document tab's file, caret, scroll, and
-    /// folded headings, plus the active index. Non-document tabs (a diff view) are
-    /// transient and not persisted.
+    /// folded headings, plus the active index. A diff view and a tab whose note does
+    /// not exist are transient and not persisted.
     pub(crate) fn to_session(&self) -> store::PaneGroupSession {
-        // Only documents persist, so the active index is measured in the document-only
-        // list: the count of documents ahead of the active tab, clamped into that list.
-        // When the active tab is itself a diff (transient), this lands on the nearest
-        // saved document rather than off the end.
-        let doc_count = self.docs().count();
+        let lasting = |t: &Tab| t.as_doc().is_some_and(|d| d.missing_path().is_none());
+        // The active index is measured in the list of tabs that persist: how many are
+        // ahead of the active tab, clamped into that list. When the active tab is not
+        // one of them, this lands on the nearest saved document.
+        let count = self.tabs.iter().filter(|t| lasting(t)).count();
         let active = self.tabs[..self.active.min(self.tabs.len())]
             .iter()
-            .filter(|t| t.as_doc().is_some())
+            .filter(|t| lasting(t))
             .count()
-            .min(doc_count.saturating_sub(1));
+            .min(count.saturating_sub(1));
         store::PaneGroupSession {
             tabs: self
                 .tabs
                 .iter()
+                .filter(|t| lasting(t))
                 .filter_map(|t| {
                     t.as_doc().map(|d| match d.pending_view() {
                         // A tab whose text has not arrived keeps the place it was
@@ -6613,7 +6785,10 @@ ran the numbers
         let (mut pane, fonts, rect) = laid_out(&doc, 0);
         let at = doc.find(needle).expect("needle not in text");
         let (px, py) = over(&pane, &fonts, at);
-        pane.link_under_pointer(&fonts, rect, px, py)
+        match pane.link_under_pointer(&fonts, rect, px, py)? {
+            Target::Url(url) => Some(url),
+            Target::Note { path, .. } => panic!("{needle:?} opens the note {path:?}"),
+        }
     }
 
     #[test]
@@ -6666,7 +6841,7 @@ ran the numbers
         let (px, py) = over(&pane, &fonts, 0);
         assert_eq!(
             pane.link_under_pointer(&fonts, rect, px, py),
-            Some(url.into()),
+            Some(Target::Url(url.into())),
             "the URL's own glyphs follow"
         );
         let (end_x, _) = over(&pane, &fonts, url.len());
@@ -6706,7 +6881,7 @@ ran the numbers
         let (tail_x, tail_y) = over(&pane, &fonts, doc.len() - 1);
         assert_eq!(
             pane.link_under_pointer(&fonts, rect, tail_x, tail_y),
-            Some(url.into()),
+            Some(Target::Url(url.into())),
             "the wrapped tail still follows"
         );
         let (end_x, _) = over(&pane, &fonts, doc.len());
@@ -6731,7 +6906,7 @@ ran the numbers
         let (px, py) = over(&pane, &fonts, doc.find("docs").expect("link text"));
         assert_eq!(
             pane.link_under_pointer(&fonts, rect, px, py),
-            Some("https://example.com/t".into()),
+            Some(Target::Url("https://example.com/t".into())),
             "the cell's link text follows"
         );
         let (qx, qy) = over(&pane, &fonts, doc.find("plain").expect("plain cell"));
@@ -6740,6 +6915,296 @@ ran the numbers
             None,
             "the next cell over is not the link"
         );
+    }
+
+    #[test]
+    fn a_link_to_a_file_follows_from_its_text_to_the_note() {
+        let to = |text: &str, needle: &str| {
+            let doc = format!("spacer\n{text}");
+            let (mut pane, fonts, rect) = laid_out(&doc, 0);
+            pane.path = Some(PathBuf::from("/home/user/notes/specs/links.md"));
+            let at = doc.find(needle).expect("needle not in text");
+            let (px, py) = over(&pane, &fonts, at);
+            pane.link_under_pointer(&fonts, rect, px, py)
+        };
+        let tabs = Some(Target::Note {
+            path: PathBuf::from("/home/user/notes/specs/tabs.md"),
+            heading: None,
+        });
+        assert_eq!(to("see [the tabs](tabs.md) now", "the tabs"), tabs);
+        assert_eq!(to("see [`tabs`](tabs.md) now", "abs`"), tabs);
+        assert_eq!(to("| a |\n| - |\n| [strip](tabs.md) |", "strip"), tabs);
+        assert_eq!(to("see [the tabs](tabs.md) now", "now"), None);
+        // The reader sees a web address; the click would open a file, whatever
+        // address its path or its fragment quotes.
+        for dest in [
+            "tabs.md",
+            "tabs.md#://example.com",
+            "report.pdf#://example.com/login",
+            "./https://example.com/x.md",
+        ] {
+            let link = format!("[https://example.com]({dest})");
+            assert_eq!(to(&link, "example"), None, "{dest:?}");
+        }
+        assert_eq!(to("[run](javascript:alert)", "run"), None);
+    }
+
+    #[test]
+    fn a_followed_link_opens_a_tab_that_stays_and_a_jump_in_the_note_opens_none() {
+        let dir = TestDir::new("follow-link");
+        let (from, to) = (dir.join("from.md"), dir.join("to.md"));
+        std::fs::write(&from, "# From\n## Below\n").unwrap();
+        std::fs::write(&to, "- [ ] milk\n").unwrap();
+        let mut group = PaneGroup::empty();
+        group.open_or_focus(&from, Opening::Preview);
+        group.serve_inline();
+        let holds = |group: &PaneGroup| group.tabs.iter().map(|t| t.hold).collect::<Vec<_>>();
+        let (at, start) = ((400.0, 140.0), Instant::now());
+
+        group.follow_note(&from, Some("below".to_string()), at, start);
+        assert_eq!(
+            holds(&group),
+            [Hold::Preview],
+            "a jump leaves the tab as it is"
+        );
+        assert_eq!(group.wanted_heading.as_deref(), Some("below"));
+
+        group.follow_note(&to, None, at, start);
+        group.serve_inline();
+        assert_eq!(holds(&group), [Hold::Preview, Hold::Open]);
+        assert_eq!(group.path.as_deref(), Some(to.as_path()));
+        group.follow_note(&from, None, at, start);
+        group.follow_note(&to, None, at, start);
+        assert_eq!(group.tabs.len(), 2, "an open note takes focus");
+
+        // The rest of a double or triple click is dropped; a new click is not.
+        let later = |ms| start + Duration::from_millis(ms);
+        assert!(group.clicks.absorbs(401.0, 140.0, later(150)));
+        assert!(group.clicks.absorbs(400.0, 141.0, later(300)));
+        assert!(!group.clicks.absorbs(400.0, 140.0, later(5_000)));
+        assert_eq!(
+            group.clicks.register(400.0, 140.0, later(5_000)),
+            (1, false)
+        );
+        group.follow_note(&to, None, at, start);
+        assert!(!group.clicks.absorbs(400.0, 300.0, later(150)), "elsewhere");
+    }
+
+    /// A pane showing a note, after a link in it to path was followed at point at.
+    fn followed(dir: &TestDir, path: &Path, at: (f32, f32), now: Instant) -> PaneGroup {
+        let from = dir.join("from.md");
+        std::fs::write(&from, "# From\n").unwrap();
+        let mut group = PaneGroup::empty();
+        group.open_loaded(&from);
+        group.follow_note(path, Some("later".to_string()), at, now);
+        assert!(
+            group.serve_inline().relisted,
+            "the session saved at the click lists a tab that is not to come back"
+        );
+        group
+    }
+
+    #[test]
+    fn a_link_to_a_note_that_does_not_exist_says_so_and_writes_nothing() {
+        let dir = TestDir::new("missing-link");
+        let to = dir.join("nowhere/new.md");
+        let mut group = followed(&dir, &to, (0.0, 0.0), Instant::now());
+        assert_eq!(group.missing_path(), Some(to.as_path()));
+        assert_eq!(group.tab_count(), 2, "the note holding the link stays open");
+
+        // Typing, autosave and Ctrl+S have no note to act on.
+        group.text.insert_str("typed");
+        assert_eq!(group.text.text(), "");
+        assert!(!group.want_saves());
+        group.active_doc_mut().save_on_request();
+        group.serve_inline();
+        assert_eq!(group.missing_path(), Some(to.as_path()));
+
+        // A restart does not bring the tab back as an empty note.
+        let session = group.to_session();
+        let paths: Vec<_> = session.tabs.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(paths, [Some(dir.join("from.md"))]);
+        assert_eq!(session.active, 0);
+        group.open_loaded(&dir.join("from.md"));
+        group.move_tab(1, 0);
+        group.open_or_focus(&dir.join("last.md"), Opening::Keep);
+        group.activate(1);
+        assert_eq!(
+            group.to_session().active,
+            0,
+            "the one after the missing note"
+        );
+        assert!(matches!(group.close_tab(2), Closing::Closed));
+        assert!(matches!(group.close_tab(0), Closing::Closed));
+        assert!(!dir.join("nowhere").exists());
+
+        // A path named any other way is a new note, there to be written.
+        group.open_loaded(&to);
+        assert!(group.is_ready());
+        assert_eq!(group.missing_path(), None);
+    }
+
+    #[test]
+    fn a_missing_note_is_made_by_its_button_with_the_folders_over_it() {
+        let dir = TestDir::new("create-link");
+        let to = dir.join("nowhere/deep/new.md");
+        let (at, start) = ((60.0, 120.0), Instant::now());
+        let later = |ms| start + Duration::from_millis(ms);
+        let mut group = followed(&dir, &to, at, start);
+
+        // The button came up under the pointer, so a double-click on the link ends
+        // on it.
+        assert!(!group.press_create(at, later(150)));
+        group.serve_inline();
+        assert!(!dir.join("nowhere").exists());
+
+        assert!(group.press_create(at, later(5_000)));
+        assert!(
+            group.text.is_modified(),
+            "unsaved until the write is confirmed"
+        );
+        group.serve_inline();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "");
+        assert!(!group.text.is_modified());
+        assert_eq!(group.missing_path(), None);
+        assert_eq!(group.to_session().tabs.len(), 2);
+
+        // From here it is a note like any other.
+        group.text.insert_str("words");
+        assert!(group.want_saves());
+        group.serve_inline();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "words");
+        assert!(!group.press_create(at, later(9_000)), "made once");
+        assert_eq!(group.text.text(), "words");
+    }
+
+    #[test]
+    fn a_missing_note_loads_when_its_file_turns_up() {
+        let dir = TestDir::new("found-link");
+        let now = Instant::now();
+        let to = dir.join("later.md");
+
+        // A change in its folder that is not the note leaves the tab as it was.
+        let mut group = followed(&dir, &to, (0.0, 0.0), now);
+        group.want_checks_in(&[dir.to_path_buf()]);
+        assert_eq!(group.serve_inline(), Settled::default());
+        assert!(group.missing_path().is_some());
+        // Caught in the middle of a write, it cannot be read yet.
+        std::fs::write(&to, b"# First\n# Later \xc3").unwrap();
+        group.want_checks_in(&[dir.to_path_buf()]);
+        assert!(group.serve_inline().relisted, "the session lists it now");
+        assert!(group.load_error().is_some());
+        let text = "# First\n# Later\n";
+        std::fs::write(&to, text).unwrap();
+        group.want_checks_in(&[dir.to_path_buf()]);
+        assert!(group.serve_inline().changed);
+        assert_eq!(group.text.text(), text);
+        assert!(!group.text.is_modified());
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        group.ensure_layout(&fonts, fold_rect());
+        assert_eq!(group.text.cursor(), 8, "at the heading the link named");
+
+        // The link followed again looks again, where no watch told of the file.
+        let to = dir.join("unwatched/note.md");
+        let mut group = followed(&dir, &to, (0.0, 0.0), now);
+        std::fs::create_dir(dir.join("unwatched")).unwrap();
+        std::fs::write(&to, "here\n").unwrap();
+        group.activate(0);
+        group.follow_note(&to, None, (0.0, 0.0), now);
+        group.serve_inline();
+        assert_eq!(group.text.text(), "here\n");
+
+        // A folder renamed outside may bring a note to where the link leads.
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        let mut group = followed(&dir, &old.join("note.md"), (0.0, 0.0), now);
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(new.join("note.md"), "moved\n").unwrap();
+        assert!(group.follow_now(&[moved(&old, &new)]));
+        assert_eq!(group.text.text(), "moved\n");
+
+        // The file written as the button is pressed is left for the user to choose.
+        let to = dir.join("raced.md");
+        let mut group = followed(&dir, &to, (0.0, 0.0), now);
+        std::fs::write(&to, "theirs\n").unwrap();
+        assert!(group.press_create((0.0, 0.0), now + Duration::from_secs(5)));
+        group.serve_inline();
+        assert_eq!(group.conflict, Some(DiskConflict::Changed));
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "theirs\n");
+    }
+
+    #[test]
+    fn a_link_to_a_heading_opens_the_note_at_it() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = fold_rect();
+        let filler = "line\n".repeat(80);
+        let text = format!(
+            "---\ntitle: x\n---\n# Guide\n```\n## Set up\n```\n{filler}## Set up\n{filler}"
+        );
+        let (_dir, path) = tmp_note("heading-link", &text);
+        let at = text.rfind("## Set up").expect("the heading");
+
+        let mut group = PaneGroup::empty();
+        group.open_or_focus(&path, Opening::Keep);
+        group.active_doc_mut().go_to_heading("set-up".to_string());
+        group.ensure_layout(&fonts, rect);
+        group.serve_inline();
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(
+            group.text.cursor(),
+            at,
+            "the heading, not the code above it"
+        );
+        let caret_top = |group: &PaneGroup| {
+            let layout = group.layout_cache.as_ref().expect("a built layout");
+            layout
+                .caret(&fonts, group.text.rope(), group.text.cursor())
+                .1
+                - group.scroll_y
+        };
+        assert_eq!(caret_top(&group), group.scale.px(MARGIN), "at the top");
+
+        // The place is gone to once, and an open note goes to it as well.
+        group.scroll_y = 0;
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(group.scroll_y, 0);
+        group.active_doc_mut().go_to_heading("guide".to_string());
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(group.text.cursor(), text.find("# Guide").expect("a title"));
+
+        // A heading inside a folded section, once its fold is open.
+        let (_dir, path) = tmp_note(
+            "folded-heading-link",
+            &format!("# Outer\n{filler}## Inner\n{filler}"),
+        );
+        group.open_or_focus(&path, Opening::Keep);
+        group.serve_inline();
+        assert!(group.toggle_fold_at(&fonts, rect, 0));
+        group.ensure_layout(&fonts, rect);
+        group.active_doc_mut().go_to_heading("inner".to_string());
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(caret_top(&group), group.scale.px(MARGIN), "out of the fold");
+
+        // From a caret in the frontmatter, which hides once the caret has left it.
+        let (_dir, path) = tmp_note(
+            "front-heading-link",
+            &format!(
+                "---\n{}---\n{filler}## Inner\n{filler}",
+                "key: x\n".repeat(20)
+            ),
+        );
+        group.open_or_focus(&path, Opening::Keep);
+        group.serve_inline();
+        group.text.set_cursor(6, false);
+        group.ensure_layout(&fonts, rect);
+        group.active_doc_mut().go_to_heading("inner".to_string());
+        group.ensure_layout(&fonts, rect);
+        assert_eq!(caret_top(&group), group.scale.px(MARGIN), "from the top");
+
+        // A heading the note does not have leaves the caret and the view alone.
+        let before = (group.text.cursor(), group.scroll_y);
+        group.active_doc_mut().go_to_heading("nowhere".to_string());
+        group.ensure_layout(&fonts, rect);
+        assert_eq!((group.text.cursor(), group.scroll_y), before);
     }
 
     #[test]

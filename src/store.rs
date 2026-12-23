@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use crate::icon::VaultIcon;
 use crate::pane::Hold;
 use crate::platform::error::{Error, Result};
+use crate::recent::{Command, MAX_RECENT, RecentCommands};
 
 pub(crate) const FILENAME: &str = "state.bin";
 /// Sibling of the state file, flock'd for the duration of a save so concurrent
@@ -36,9 +37,10 @@ const MAGIC: &[u8; 4] = b"BNKN";
 /// The version written. Older versions still readable are listed in
 /// [`MIN_VERSION`]; a decode fills anything they predate with its default, so a
 /// schema addition costs the user nothing.
-const VERSION: u8 = 9;
+const VERSION: u8 = 10;
 /// The oldest version [`decode`] understands. v6 is v7 without the per-tab fold
-/// list; v7 is v8 without the per-tab hold byte, which v8 limits to pinned or not.
+/// list; v7 is v8 without the per-tab hold byte, which v8 limits to pinned or not;
+/// v9 is v10 without the recent commands.
 /// Anything older is refused and the session falls back to defaults.
 const MIN_VERSION: u8 = 6;
 /// Cap on folded headings persisted per tab, matching the in-memory cap so a
@@ -214,6 +216,8 @@ pub struct Session {
     /// vault can only write that vault's entry (see [`merged_session`]), and could
     /// never record where the other chips sit.
     pub rail: Vec<RailVault>,
+    /// The commands the palette ran last, whichever vault they ran in.
+    pub recent: RecentCommands,
 }
 
 /// A chip's arrangement: which vault it is, and the color it wears. Its place in
@@ -248,6 +252,7 @@ impl Default for Session {
             active_vault: None,
             vaults: VaultPrefs::default(),
             rail: Vec::new(),
+            recent: RecentCommands::default(),
         }
     }
 }
@@ -307,6 +312,7 @@ pub(crate) fn merged_session(disk: &Session, incoming: &Session) -> Session {
     // whole. Merging two arrangements has no meaning: they are orderings of the same
     // list, and half of each is neither.
     out.rail = incoming.rail.clone();
+    out.recent = incoming.recent.clone();
     if let Some(entry) = incoming
         .active_vault
         .as_deref()
@@ -344,7 +350,38 @@ pub(crate) fn encode(s: &Session) -> Result<Vec<u8>> {
         out.extend_from_slice(&chip.color.to_le_bytes());
         write_icon(&mut out, chip.icon.as_ref())?;
     }
+
+    let recent =
+        u32::try_from(s.recent.iter().len()).map_err(|_| Error::msg("too many commands"))?;
+    out.extend_from_slice(&recent.to_le_bytes());
+    for command in s.recent.iter() {
+        write_command(&mut out, command)?;
+    }
     Ok(out)
+}
+
+/// A command's tag and its name. Every command has the string, an empty one where
+/// the tag says it all, so a reader can step over a tag it does not know.
+fn write_command(out: &mut Vec<u8>, command: &Command) -> Result<()> {
+    let (tag, name) = match command {
+        Command::Ai(label) => (0, label.as_str()),
+        Command::CustomPrompt => (1, ""),
+        Command::Vault(root) => (2, root.to_str().unwrap_or("")),
+    };
+    out.push(tag);
+    write_string(out, name)
+}
+
+/// Mirror of [`write_command`]; None for a tag no version wrote.
+fn read_command(r: &mut Reader) -> Result<Option<Command>> {
+    let tag = r.u8()?;
+    let name = r.string()?;
+    Ok(match tag {
+        0 => Some(Command::Ai(name)),
+        1 => Some(Command::CustomPrompt),
+        2 => Some(Command::Vault(PathBuf::from(name))),
+        _ => None,
+    })
 }
 
 /// A chip's picture: an optional path, then the square of it, written only when
@@ -449,6 +486,16 @@ pub(crate) fn decode(data: &[u8]) -> Result<Session> {
             icon: read_icon(&mut r)?,
         });
     }
+
+    // v9 predates the recent commands, so a session restored from one has none.
+    let recent_count = if r.version >= 10 { r.u32()? } else { 0 };
+    let mut recent = Vec::with_capacity((recent_count as usize).min(MAX_RECENT));
+    for _ in 0..recent_count {
+        let command = read_command(&mut r)?;
+        if recent.len() < MAX_RECENT {
+            recent.extend(command);
+        }
+    }
     r.expect_end()?;
     Ok(Session {
         window,
@@ -460,6 +507,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Session> {
         active_vault,
         vaults: VaultPrefs { vaults },
         rail,
+        recent: recent.into_iter().collect(),
     })
 }
 
@@ -751,6 +799,13 @@ pub(crate) mod tests {
                     icon: None,
                 },
             ],
+            recent: [
+                Command::Vault(PathBuf::from("/home/user/work")),
+                Command::CustomPrompt,
+                Command::Ai("Summarize".to_string()),
+            ]
+            .into_iter()
+            .collect(),
         }
     }
 
@@ -973,6 +1028,7 @@ pub(crate) mod tests {
                 }
             }
         }
+        want.recent = RecentCommands::default();
         let loaded = decode(&encode_v6(&sample())).expect("a v6 file must still decode");
         assert_eq!(loaded, want);
     }
@@ -984,6 +1040,64 @@ pub(crate) mod tests {
         let rewritten = encode(&loaded).expect("encode");
         assert_eq!(rewritten[4], VERSION, "saves write the current version");
         assert_eq!(decode(&rewritten).expect("decode v7"), loaded);
+    }
+
+    /// Where the recent commands start in the encoded form of `s`, the last thing in
+    /// the file.
+    fn recent_at(s: &Session, bytes: &[u8]) -> usize {
+        let names = s.recent.iter().map(|c| match c {
+            Command::Ai(label) => label.len(),
+            Command::CustomPrompt => 0,
+            Command::Vault(root) => root.as_os_str().len(),
+        });
+        bytes.len() - 4 - names.map(|len| 3 + len).sum::<usize>()
+    }
+
+    #[test]
+    fn a_v9_state_file_still_loads_with_no_recent_commands() {
+        // v9 ended at the rail.
+        let s = sample();
+        let mut bytes = encode(&s).expect("encode");
+        bytes.truncate(recent_at(&s, &bytes));
+        bytes[4] = 9;
+        let want = Session {
+            recent: RecentCommands::default(),
+            ..s
+        };
+        assert_eq!(decode(&bytes).expect("a v9 file must still decode"), want);
+    }
+
+    #[test]
+    fn a_recent_command_of_an_unknown_kind_is_dropped_and_the_rest_kept() {
+        let s = sample();
+        let mut bytes = encode(&s).expect("encode");
+        let first_tag = recent_at(&s, &bytes) + 4;
+        bytes[first_tag] = 200;
+        let loaded = decode(&bytes).expect("decode");
+        let kept: Vec<&Command> = loaded.recent.iter().collect();
+        assert_eq!(
+            kept,
+            [
+                &Command::CustomPrompt,
+                &Command::Ai("Summarize".to_string())
+            ]
+        );
+        assert_eq!(loaded.rail, s.rail);
+    }
+
+    #[test]
+    fn a_state_file_cannot_ask_for_more_recent_commands_than_the_cap() {
+        let s = Session::default();
+        let mut bytes = encode(&s).expect("encode");
+        bytes.truncate(recent_at(&s, &bytes));
+        let count = MAX_RECENT as u32 * 3;
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for i in 0..count {
+            write_command(&mut bytes, &Command::Ai(i.to_string())).expect("write");
+        }
+        let loaded = decode(&bytes).expect("decode");
+        assert_eq!(loaded.recent.iter().len(), MAX_RECENT);
+        assert_eq!(loaded.recent.rank(&Command::Ai("0".to_string())), 0);
     }
 
     #[test]
@@ -1218,5 +1332,13 @@ pub(crate) mod tests {
         incoming.rail = rail_of(&["/z", "/y", "/x"]);
         let merged = merged_session(&disk, &incoming);
         assert_eq!(merged.rail, incoming.rail);
+    }
+
+    #[test]
+    fn merge_takes_the_savers_recent_commands() {
+        let disk = sample();
+        let mut incoming = session_on("/x", vec![]);
+        incoming.recent.used(Command::Ai("Summarize".to_string()));
+        assert_eq!(merged_session(&disk, &incoming).recent, incoming.recent);
     }
 }

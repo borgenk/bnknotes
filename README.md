@@ -29,4 +29,4 @@ The config file and the session state live under the XDG config dir
 (`$XDG_CONFIG_HOME/bnknotes`, falling back to `~/.config/bnknotes`):
 
 - `config` - the vaults, one `vault <path>` line each
-- `state.bin` - open tabs, active vault, and window layout
+- `state.bin` - open tabs, active vault, window layout, and recent commands

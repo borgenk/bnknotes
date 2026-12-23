@@ -62,6 +62,7 @@ use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{self, Arg, Message, Reader};
 use crate::platform::xkb::Xkb;
 use crate::quit::{self, Quit};
+use crate::recent::{Command, RecentCommands};
 use crate::render::display::{DisplayList, DrawCmd};
 use crate::render::image::ImageStore;
 use crate::scale::Scale;
@@ -683,6 +684,8 @@ struct State {
     /// only: a "where I just was" that outlived the session would be answering a
     /// question nobody asked.
     last_vault: Option<PathBuf>,
+    /// The commands the palette ran last, kept across runs in the session.
+    recent: RecentCommands,
     /// The launch's choice of vault while the paths it rests on resolve.
     launch: Launch,
     /// A picture opened over the whole window by a double-click, `None` when none is.
@@ -923,6 +926,25 @@ fn vault_rows(vaults: &[Vault], active: Option<usize>, last: Option<&Path>) -> V
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
+/// The command a palette row runs, under the name it is remembered by. A search hit
+/// is a place in a note, not a command.
+fn command_of(action: &PaletteAction, vaults: &[Vault]) -> Option<Command> {
+    match action {
+        PaletteAction::SwitchVault(i) => vaults.get(*i).map(|v| Command::Vault(v.path.clone())),
+        PaletteAction::RunAi(i) => ai::action(*i).map(|a| Command::Ai(a.label.to_string())),
+        PaletteAction::AiCustomPrompt => Some(Command::CustomPrompt),
+        PaletteAction::OpenMatch { .. } => None,
+    }
+}
+
+/// Bring the commands used last to the top, newest first. The other rows keep their
+/// order below them.
+fn recent_first(rows: &mut [PaletteRow], recent: &RecentCommands, vaults: &[Vault]) {
+    rows.sort_by_cached_key(|row| {
+        command_of(&row.action, vaults).map_or(usize::MAX, |command| recent.rank(&command))
+    });
+}
+
 /// The region that holds focus at startup: a file argument focuses its editor
 /// pane; otherwise the saved focus, guarded so it never points at a hidden region
 /// (a saved tree or pane-B focus falls back to editor A when that region is not
@@ -1088,6 +1110,7 @@ impl State {
             confirm: None,
             search: search::Results::default(),
             last_vault: None,
+            recent: session.recent,
             launch,
             image_view: None,
             vault_prefs: session.vaults,
@@ -1468,6 +1491,7 @@ impl State {
             active_vault: self.tree.root().map(Path::to_path_buf),
             vaults: self.vault_prefs.clone(),
             rail: Vec::new(),
+            recent: self.recent.clone(),
         };
         self.launch.session(session, &self.vaults)
     }
@@ -2002,9 +2026,9 @@ impl State {
     }
 
     /// Open the command palette over the window, or close an open one: Ctrl+K is the
-    /// way in and the way back out. It is the generic command surface: the AI actions
-    /// for the focused pane first, then the vaults to switch to. A curated set, not one
-    /// entry per feature.
+    /// way in and the way back out. It is the generic command surface: the commands
+    /// used last, then the focused pane's other AI actions, then the other vaults to
+    /// switch to. A curated set, not one entry per feature.
     pub(super) fn toggle_palette(&mut self) {
         if self.close_palette() {
             return;
@@ -2026,6 +2050,7 @@ impl State {
             self.active_vault(),
             self.last_vault.as_deref(),
         ));
+        recent_first(&mut rows, &self.recent, &self.vaults);
         // A window with nothing to offer opens nothing rather than an empty panel.
         if rows.is_empty() {
             return;
@@ -2117,9 +2142,14 @@ impl State {
         true
     }
 
-    /// Run a palette row's action and close the palette behind it.
+    /// Run a palette row's action and close the palette behind it. A command is
+    /// remembered as one of the last used.
     pub(super) fn run_palette_action(&mut self, action: PaletteAction) {
         self.close_palette();
+        if let Some(command) = command_of(&action, &self.vaults) {
+            self.recent.used(command);
+            self.save_session();
+        }
         match action {
             PaletteAction::SwitchVault(i) => self.switch_vault(i),
             PaletteAction::OpenMatch { path, offset } => self.open_match(&path, offset),
@@ -4707,6 +4737,62 @@ mod tests {
         let rows = vault_rows(&v, Some(0), Some(Path::new("/home/user/wiki")));
         assert_eq!(row_labels(&rows), ["vault: wiki", "vault: work"]);
         assert_eq!(rows[0].action, PaletteAction::SwitchVault(2));
+    }
+
+    #[test]
+    fn the_commands_used_last_come_first_and_the_rest_keep_their_order() {
+        let ai = |i: usize| PaletteRow {
+            label: format!("Claude: {}", ai::ACTIONS[i].label),
+            action: PaletteAction::RunAi(i),
+        };
+        let v = vaults(&["/home/user/notes", "/home/user/work", "/home/user/wiki"]);
+        let mut recent = RecentCommands::default();
+        // Tighten prose is remembered and not offered now.
+        for command in [
+            Command::Vault(PathBuf::from("/home/user/wiki")),
+            Command::Ai("Tighten prose".to_string()),
+            Command::Ai("Summarize".to_string()),
+        ] {
+            recent.used(command);
+        }
+        let mut rows = vec![ai(0), ai(2)];
+        rows.extend(vault_rows(&v, None, None));
+        recent_first(&mut rows, &recent, &v);
+        assert_eq!(
+            row_labels(&rows),
+            [
+                "Claude: Summarize",
+                "vault: wiki",
+                "Claude: Fix spelling & grammar",
+                "vault: notes",
+                "vault: work",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_used_row_is_the_first_one_next_time_and_a_search_hit_is_not_remembered() {
+        let v = vaults(&["/home/user/notes", "/home/user/work"]);
+        let offered = || {
+            let mut rows = vec![PaletteRow {
+                label: "Claude: Custom prompt…".to_string(),
+                action: PaletteAction::AiCustomPrompt,
+            }];
+            rows.extend(vault_rows(&v, None, None));
+            rows
+        };
+        for row in offered() {
+            let mut recent = RecentCommands::default();
+            recent.used(command_of(&row.action, &v).expect("a command"));
+            let mut rows = offered();
+            recent_first(&mut rows, &recent, &v);
+            assert_eq!(rows[0], row);
+        }
+        let hit = PaletteAction::OpenMatch {
+            path: PathBuf::from("/home/user/notes/a.md"),
+            offset: 0,
+        };
+        assert_eq!(command_of(&hit, &v), None);
     }
 
     #[test]

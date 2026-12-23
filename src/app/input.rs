@@ -1427,6 +1427,7 @@ impl State {
         if end.settle {
             // The pointer is free again, so whatever it came to rest over lights up.
             self.update_rail_hover();
+            self.update_tab_hover();
             self.dirty = true;
         }
         if let Some(vault) = end.switch_vault {
@@ -2140,6 +2141,9 @@ impl State {
                 return;
             }
             drag.moved = true;
+            // The hover names a tab by index, and the drag moves the tabs out from under
+            // every index, so nothing is lit until the pointer is free again.
+            self.hovered_tab = None;
             // Moving a preview keeps it, so it also crosses the split as an
             // ordinary tab.
             self.editors[drag.pane].keep(drag.tab);

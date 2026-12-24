@@ -493,6 +493,8 @@ pub(crate) struct RailView<'a> {
     pub active: Option<usize>,
     pub hovered: Option<usize>,
     pub drag: Option<RailDragView>,
+    /// Whether the rail stands right beside a pane, the sidebar being hidden.
+    pub beside_pane: bool,
 }
 
 /// The place a chip dropped at pointer `py` lands, given the chips' resting slots:
@@ -520,12 +522,13 @@ pub(crate) fn rail_drop_index(
 }
 
 /// Draw the vault rail into its full-height column: a background a shade below the
-/// sidebar's, a divider down its right edge, and one chip per vault in `chips`, the
-/// rail below the top bar, so the first chip starts on the line the tree and the
-/// pane text do. The chip carries the vault's color and initials, solid for a
-/// saved vault and an outline for a temporary one. The pointer lifts a chip's fill;
-/// the active vault is marked by a bar at the rail's left edge, so a chip's color
-/// stays the vault's identity rather than doubling as its state.
+/// sidebar's and one chip per vault in `chips`, the rail below the top bar, so the
+/// first chip starts on the line the tree and the pane text do. A line runs down its
+/// right edge only beside a pane, whose outline it is. The chip carries the vault's
+/// color and initials, solid for a saved vault and an outline for a temporary one.
+/// The pointer lifts a chip's fill; the active vault is marked by a bar at the rail's
+/// left edge, so a chip's color stays the vault's identity rather than doubling as
+/// its state.
 ///
 /// A chip being dragged is left out of the stack and drawn last, under the pointer:
 /// the gap it leaves is its own slot, which the reorder has already moved, so the
@@ -543,15 +546,17 @@ pub(crate) fn push_rail(
         rect: rail,
         color: RAIL_BG,
     });
-    let divider = scale.px(1).max(1);
-    list.push(DrawCmd::Fill {
-        rect: Rect {
-            x: rail.x + rail.w - divider,
-            w: divider,
-            ..rail
-        },
-        color: SPLITTER_COLOR,
-    });
+    if view.beside_pane {
+        let divider = scale.px(1).max(1);
+        list.push(DrawCmd::Fill {
+            rect: Rect {
+                x: rail.x + rail.w - divider,
+                w: divider,
+                ..rail
+            },
+            color: SPLITTER_COLOR,
+        });
+    }
     let dragged = view.drag.map(|d| d.vault);
     let mut lifted = None;
     for (i, chip) in rail_buttons(chips, vaults.len(), scale) {
@@ -5683,6 +5688,7 @@ mod tests {
                 active: Some(0),
                 hovered: None,
                 drag: Some(RailDragView { vault: 0, top: 400 }),
+                beside_pane: false,
             },
         );
         // The chip bodies drawn, in the order they were pushed.
@@ -5726,6 +5732,7 @@ mod tests {
                     active: None,
                     hovered: None,
                     drag: Some(RailDragView { vault: 0, top }),
+                    beside_pane: false,
                 },
             );
             let drawn = list
@@ -5740,6 +5747,46 @@ mod tests {
                 expect_within,
                 "a chip dragged to {top} stays in the rail"
             );
+        }
+    }
+
+    #[test]
+    fn the_rail_has_a_line_only_beside_a_pane() {
+        // The first tab's left side and the pane's own edge are this line while the
+        // sidebar is hidden. The sidebar needs none.
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        let vaults = rail_test_vaults();
+        let column = rail(700);
+        for beside_pane in [false, true] {
+            let mut list = Vec::new();
+            push_rail(
+                &mut list,
+                &ctx,
+                column,
+                column,
+                &RailView {
+                    vaults: &vaults,
+                    active: Some(0),
+                    hovered: None,
+                    drag: None,
+                    beside_pane,
+                },
+            );
+            let lines: Vec<Rect> = list
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCmd::Fill { rect, color } if *color == SPLITTER_COLOR => Some(*rect),
+                    _ => None,
+                })
+                .collect();
+            let edge = Rect {
+                x: column.x + column.w - 1,
+                w: 1,
+                ..column
+            };
+            let expected = if beside_pane { vec![edge] } else { Vec::new() };
+            assert_eq!(lines, expected, "beside a pane: {beside_pane}");
         }
     }
 
@@ -5777,6 +5824,7 @@ mod tests {
                     active: None,
                     hovered,
                     drag: None,
+                    beside_pane: false,
                 },
             );
             let within = |r: Rect, slot: Rect| {

@@ -3118,6 +3118,7 @@ impl State {
                     vault: d.vault,
                     top: (self.pointer_y - d.grab_dy as f32).round() as i32,
                 }),
+                beside_pane: cols.tree.is_none(),
             },
         );
         let mut tree_field_drawn = false;

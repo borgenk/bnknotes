@@ -223,10 +223,10 @@ pub(crate) const DRAG_THRESHOLD: i32 = 5;
 pub(crate) const VAULT_PAD_X: i32 = 14;
 
 /// The vault rail: the narrow fixed column outside the sidebar, holding one chip
-/// per configured vault. It sits a shade below the sidebar's tone, so the chrome
-/// reads as deepening toward the window edge, and runs the window's full height
-/// (the top bar starts at its right edge rather than crossing it).
-pub(crate) const RAIL_BG: u32 = 0x0010_1317;
+/// per configured vault. It sits below the sidebar's tone by half the sidebar's own
+/// step below the editor, so the two part softly with no line between them, and runs
+/// the window's full height (the top bar starts at its right edge).
+pub(crate) const RAIL_BG: u32 = 0x0013_171b;
 /// The rail's width, and the padding from its edges to a chip. The chip is the
 /// square that is left between them, so these two set its size.
 pub(crate) const RAIL_W: i32 = 50;

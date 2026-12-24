@@ -4,6 +4,7 @@ use crate::ai::{self, DiffKind, Preview};
 use crate::config::{Vault, VaultKind};
 use crate::confirm::Confirm;
 use crate::find::{self, FindState};
+use crate::icon::ChipPx;
 use crate::layout::{
     CellLine, Gutter, Layout, TABLE_BORDER, TABLE_CELL_PAD_Y, TableRow, VisualLine, aligned_x,
     cell_line_top, face_key, image_button_rect, is_code_marker, row_max_lines,
@@ -39,20 +40,19 @@ use crate::theme::{
     MENU_BORDER_W, MENU_HOVER_BG, MENU_ITEM_PAD_X, MENU_ITEM_RADIUS, MENU_RADIUS, MENU_TEXT,
     PALETTE_BG, PALETTE_BORDER, PALETTE_BORDER_W, PALETTE_HINT, PALETTE_MATCH, PALETTE_RADIUS,
     PALETTE_ROW_PAD_X, PALETTE_ROW_RADIUS, PALETTE_SELECTED_BG, PALETTE_TEXT, PANE_STATUS_TEXT,
-    PANEL_SELECTION_COLOR, QUOTE_BAR_COLOR, QUOTE_BAR_WIDTH, RAIL_ACTIVE_COLOR, RAIL_ACTIVE_SPAN,
-    RAIL_ACTIVE_W, RAIL_BG, RAIL_GAP, RAIL_HOVER_INK, RAIL_HOVER_LIFT, RAIL_INK_DARK,
-    RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_TEMP_RING, RULE_COLOR, RULE_THICKNESS, SCROLL_INK,
-    SCROLL_INSET, SCROLL_MIN_THUMB, SCROLL_NEAR, SCROLL_THIN, SCROLL_THUMB_COVER,
-    SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER, SCROLL_WIDE, SELECTION_COLOR, SELECTION_RADIUS,
-    SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT, TAB_BUTTON_HOVER_COVER, TAB_BUTTON_HOVER_INK,
-    TAB_BUTTON_RADIUS, TAB_CLOSE_EDGE, TAB_CLOSE_GAP, TAB_CLOSE_W, TAB_HOVER_BG, TAB_HOVER_INSET,
-    TAB_HOVER_RADIUS, TAB_INACTIVE_TEXT, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W,
-    TAB_RADIUS, TAB_TOP_GAP, TAB_UNSAVED_COLOR, TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR,
-    TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET,
-    TREE_FIELD_BORDER, TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP,
-    TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT,
-    TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS,
-    TREE_TEXT_COLOR, VAULT_PAD_X,
+    PANEL_SELECTION_COLOR, QUOTE_BAR_COLOR, QUOTE_BAR_WIDTH, RAIL_BG, RAIL_GAP, RAIL_HOVER_INK,
+    RAIL_HOVER_LIFT, RAIL_INK_DARK, RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_SWELL,
+    RAIL_TEMP_RING, RULE_COLOR, RULE_THICKNESS, SCROLL_INK, SCROLL_INSET, SCROLL_MIN_THUMB,
+    SCROLL_NEAR, SCROLL_THIN, SCROLL_THUMB_COVER, SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER,
+    SCROLL_WIDE, SELECTION_COLOR, SELECTION_RADIUS, SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT,
+    TAB_BUTTON_HOVER_COVER, TAB_BUTTON_HOVER_INK, TAB_BUTTON_RADIUS, TAB_CLOSE_EDGE, TAB_CLOSE_GAP,
+    TAB_CLOSE_W, TAB_HOVER_BG, TAB_HOVER_INSET, TAB_HOVER_RADIUS, TAB_INACTIVE_TEXT, TAB_MAX_W,
+    TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W, TAB_RADIUS, TAB_TOP_GAP, TAB_UNSAVED_COLOR,
+    TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR, TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH,
+    TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET, TREE_FIELD_BORDER, TREE_FIELD_BORDER_W,
+    TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y,
+    TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT, TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD,
+    TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS, TREE_TEXT_COLOR, VAULT_PAD_X,
 };
 
 /// The per-frame inputs [`build_display_list`] needs beyond the layout itself:
@@ -408,17 +408,53 @@ pub(crate) fn push_splitter(list: &mut DisplayList, rect: Rect, left: u32, scale
     });
 }
 
-/// A chip's side in device pixels: the square left between the rail's edges and its
-/// padding. What the chips are laid out on, and what an icon is baked at.
-pub(crate) fn rail_chip_side(chips: Rect, scale: Scale) -> i32 {
+/// A chip slot's side in device pixels: the square left between the rail's edges and
+/// its padding.
+fn rail_chip_side(chips: Rect, scale: Scale) -> i32 {
     (chips.w - 2 * scale.px(RAIL_PAD)).max(0)
 }
 
-/// The vault chips that fit in the rail's `chips` region, top to bottom, each paired
-/// with its index in the configured vaults. A chip is the square left between the
-/// region's edges and its padding; one that would fall past its bottom is dropped, so
-/// the painter and the pointer hit-testing offer exactly the same vaults. Shared by
-/// both, so a click lands on the chip it looks like.
+/// Where a chip is drawn in its slot, and the radius of its corners. `grown` runs from
+/// 0 at rest to 1 for the active vault, eased at both ends. The chip keeps the slot's
+/// middle at every size, so no chip moves another.
+fn chip_in_slot(slot: Rect, grown: f32, scale: Scale) -> (Rect, i32) {
+    let eased = grown * grown * (3.0 - 2.0 * grown);
+    let reach = (scale.px(RAIL_SWELL) as f32 * (2.0 * eased - 1.0)).round() as i32;
+    let chip = Rect {
+        x: slot.x - reach,
+        y: slot.y - reach,
+        w: (slot.w + 2 * reach).max(0),
+        h: (slot.h + 2 * reach).max(0),
+    };
+    let share = chip.w as f32 / slot.w.max(1) as f32;
+    let radius = (scale.px(RAIL_RADIUS) as f32 * share).round() as i32;
+    (chip, radius)
+}
+
+/// The size a chip's picture is baked at, the active vault's, so it is only ever
+/// drawn smaller. Zero when the rail has no room for chips.
+pub(crate) fn rail_icon_px(chips: Rect, scale: Scale) -> ChipPx {
+    let side = rail_chip_side(chips, scale);
+    if side == 0 {
+        return ChipPx::default();
+    }
+    let slot = Rect {
+        x: 0,
+        y: 0,
+        w: side,
+        h: side,
+    };
+    let (chip, radius) = chip_in_slot(slot, 1.0, scale);
+    ChipPx {
+        side: chip.w.unsigned_abs(),
+        radius: radius.unsigned_abs(),
+    }
+}
+
+/// The slots of the vault chips that fit in the rail's `chips` region, top to bottom,
+/// each paired with its index in the configured vaults. A slot is the square left
+/// between the region's edges and its padding; one that would fall past its bottom is
+/// dropped, so the painter and the pointer hit-testing offer exactly the same vaults.
 pub(crate) fn rail_buttons(
     chips: Rect,
     count: usize,
@@ -485,12 +521,10 @@ pub(crate) struct RailDragView {
     pub top: i32,
 }
 
-/// What the rail draws this frame: its vaults, which is active, which the pointer is
-/// over, and any chip in flight. Bundled because the rail's painter had run out of
-/// room for another positional argument, the way the tab strip's did.
+/// What the rail draws this frame: its vaults, which the pointer is over, and any
+/// chip in flight.
 pub(crate) struct RailView<'a> {
     pub vaults: &'a [Vault],
-    pub active: Option<usize>,
     pub hovered: Option<usize>,
     pub drag: Option<RailDragView>,
     /// Whether the rail stands right beside a pane, the sidebar being hidden.
@@ -526,9 +560,8 @@ pub(crate) fn rail_drop_index(
 /// first chip starts on the line the tree and the pane text do. A line runs down its
 /// right edge only beside a pane, whose outline it is. The chip carries the vault's
 /// color and initials, solid for a saved vault and an outline for a temporary one.
-/// The pointer lifts a chip's fill; the active vault is marked by a bar at the rail's
-/// left edge, so a chip's color stays the vault's identity rather than doubling as
-/// its state.
+/// The pointer lifts a chip's fill; the active vault's chip is larger than the rest,
+/// so a chip's color says which vault it is and nothing about its state.
 ///
 /// A chip being dragged is left out of the stack and drawn last, under the pointer:
 /// the gap it leaves is its own slot, which the reorder has already moved, so the
@@ -540,7 +573,7 @@ pub(crate) fn push_rail(
     chips: Rect,
     view: &RailView,
 ) {
-    let (vaults, active, hovered) = (view.vaults, view.active, view.hovered);
+    let (vaults, hovered) = (view.vaults, view.hovered);
     let scale = ctx.scale;
     list.push(DrawCmd::Fill {
         rect: rail,
@@ -566,15 +599,7 @@ pub(crate) fn push_rail(
             lifted = Some(chip);
             continue;
         }
-        push_chip(
-            list,
-            ctx,
-            rail,
-            chip,
-            &vaults[i],
-            active == Some(i),
-            hovered == Some(i),
-        );
+        push_chip(list, ctx, chip, &vaults[i], hovered == Some(i));
     }
     if let (Some(drag), Some(resting)) = (view.drag, lifted) {
         // Clamped to the chips' own region: a chip dragged past the ends of the rail
@@ -584,25 +609,16 @@ pub(crate) fn push_rail(
             .clamp(chips.y, (chips.y + chips.h - resting.h).max(chips.y));
         let chip = Rect { y: top, ..resting };
         if let Some(vault) = vaults.get(drag.vault) {
-            // Drawn active-styled the way a lifted tab is: the chip under the pointer
-            // is the one being acted on, whichever vault the window is showing.
-            push_chip(list, ctx, rail, chip, vault, false, true);
+            // Drawn as under the pointer, where it is.
+            push_chip(list, ctx, chip, vault, true);
         }
     }
 }
 
-/// Draw one vault chip at `chip`: its picture, or its color and initials, and, for
-/// the active vault, the marker at the rail's left edge. Shared by the chips at rest
-/// and the one in flight, so a dragged chip is the same chip, moved.
-fn push_chip(
-    list: &mut DisplayList,
-    ctx: &BarCtx,
-    rail: Rect,
-    chip: Rect,
-    vault: &Vault,
-    active: bool,
-    hovered: bool,
-) {
+/// Draw one vault's chip in `slot`: its picture, or its color and initials, at the
+/// size it has grown to. Shared by the chips at rest and the one in flight, so a
+/// dragged chip is the same chip, moved.
+fn push_chip(list: &mut DisplayList, ctx: &BarCtx, slot: Rect, vault: &Vault, hovered: bool) {
     let scale = ctx.scale;
     let m = ctx.metrics();
     let face = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
@@ -611,7 +627,7 @@ fn push_chip(
     } else {
         vault.color
     };
-    let radius = scale.px(RAIL_RADIUS);
+    let (chip, radius) = chip_in_slot(slot, vault.grown, scale);
     let temporary = vault.kind == VaultKind::Temporary;
     // The ring the chip's color shows around its middle says one thing only: this
     // vault is not written down. A saved chip is filled (or pictured) edge to edge.
@@ -684,20 +700,6 @@ fn push_chip(
             vault.initials.clone(),
             m,
         ));
-    }
-    if active {
-        let h = (chip.h as f32 * RAIL_ACTIVE_SPAN) as i32;
-        list.push(DrawCmd::RoundRect {
-            rect: Rect {
-                x: rail.x,
-                y: chip.y + (chip.h - h) / 2,
-                w: scale.px(RAIL_ACTIVE_W),
-                h,
-            },
-            color: RAIL_ACTIVE_COLOR,
-            radius: scale.px(RAIL_ACTIVE_W) / 2,
-            corners: display::RoundedCorners::ALL,
-        });
     }
 }
 
@@ -5599,13 +5601,24 @@ mod tests {
         )
     }
 
+    /// The chips drawn, in the order pushed, for saved vaults with no picture.
+    fn chip_bodies(list: &DisplayList) -> Vec<Rect> {
+        list.iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::RoundRect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_dragged_chip_leaves_a_gap_and_is_drawn_over_the_rest() {
         // The chip in flight is not in the stack (its slot is the gap the drop will
         // fill) and is drawn last, so it passes over its neighbors.
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        let vaults = rail_test_vaults();
+        let mut vaults = rail_test_vaults();
+        vaults[0].grown = 1.0;
         let chips = rail(700);
         let resting: Vec<Rect> = rail_buttons(chips, 3, Scale::ONE).map(|(_, r)| r).collect();
 
@@ -5617,31 +5630,78 @@ mod tests {
             chips,
             &RailView {
                 vaults: &vaults,
-                active: Some(0),
                 hovered: None,
                 drag: Some(RailDragView { vault: 0, top: 400 }),
                 beside_pane: false,
             },
         );
-        // The chip bodies drawn, in the order they were pushed.
-        let bodies: Vec<Rect> = list
-            .iter()
-            .filter_map(|cmd| match cmd {
-                DrawCmd::RoundRect { rect, radius, .. }
-                    if *radius == Scale::ONE.px(RAIL_RADIUS) && rect.w == resting[0].w =>
-                {
-                    Some(*rect)
+        // Two chips at rest (1 and 2), then the dragged one last, at the pointer and
+        // still the size of the active vault's.
+        let in_flight = Rect {
+            y: 400,
+            ..resting[0]
+        };
+        let expected = [(resting[1], 0.0), (resting[2], 0.0), (in_flight, 1.0)]
+            .map(|(slot, grown)| chip_in_slot(slot, grown, Scale::ONE).0);
+        assert_eq!(chip_bodies(&list), expected);
+    }
+
+    #[test]
+    fn the_active_chip_is_larger_and_moves_no_other() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        for scale in [Scale::ONE, Scale::from_120(180), Scale::from_120(240)] {
+            let ctx = BarCtx::new(&fonts, scale, FONT_SIZE);
+            let column = Rect {
+                x: 0,
+                y: 0,
+                w: scale.px(RAIL_W),
+                h: scale.px(700),
+            };
+            let slots: Vec<Rect> = rail_buttons(column, 3, scale).map(|(_, r)| r).collect();
+            let drawn = |grown: [f32; 3]| {
+                let mut vaults = rail_test_vaults();
+                for (vault, grown) in vaults.iter_mut().zip(grown) {
+                    vault.grown = grown;
                 }
-                _ => None,
-            })
-            .collect();
-        // Two chips at rest (1 and 2), then the dragged one last, at the pointer.
-        assert_eq!(bodies.len(), 3);
-        assert_eq!(bodies[0].y, resting[1].y);
-        assert_eq!(bodies[1].y, resting[2].y);
-        assert_eq!(bodies[2].y, 400, "the chip in flight follows the pointer");
-        // Nothing was drawn in the dragged chip's own slot: that gap is where it lands.
-        assert!(!bodies[..2].iter().any(|r| r.y == resting[0].y));
+                let mut list = Vec::new();
+                push_rail(
+                    &mut list,
+                    &ctx,
+                    column,
+                    column,
+                    &RailView {
+                        vaults: &vaults,
+                        hovered: None,
+                        drag: None,
+                        beside_pane: false,
+                    },
+                );
+                chip_bodies(&list)
+            };
+            let first = drawn([1.0, 0.0, 0.0]);
+            let between = drawn([0.5, 0.5, 0.0]);
+            let second = drawn([0.0, 1.0, 0.0]);
+            assert_eq!(first[2], second[2], "the third chip has no part in it");
+            assert!(first[0].w > between[0].w && between[0].w > second[0].w);
+            assert!(first[1].w < between[1].w && between[1].w < second[1].w);
+            for chips in [&first, &between, &second] {
+                for (chip, slot) in chips.iter().zip(&slots) {
+                    // Every chip is a square about the middle of its slot.
+                    assert_eq!(chip.w, chip.h);
+                    assert_eq!(chip.x - slot.x, slot.x + slot.w - (chip.x + chip.w));
+                    assert_eq!(chip.y - slot.y, slot.y + slot.h - (chip.y + chip.h));
+                    assert!(chip.x > column.x && chip.x + chip.w < column.x + column.w);
+                }
+            }
+            // The active chip is as far from its neighbors as the slots are apart.
+            assert_eq!(first[1].y - (first[0].y + first[0].h), scale.px(RAIL_GAP));
+            assert_eq!(
+                second[2].y - (second[1].y + second[1].h),
+                scale.px(RAIL_GAP)
+            );
+            // A picture is baked at the largest size it is drawn at.
+            assert_eq!(rail_icon_px(column, scale).side as i32, first[0].w);
+        }
     }
 
     #[test]
@@ -5661,7 +5721,6 @@ mod tests {
                 chips,
                 &RailView {
                     vaults: &vaults,
-                    active: None,
                     hovered: None,
                     drag: Some(RailDragView { vault: 0, top }),
                     beside_pane: false,
@@ -5699,7 +5758,6 @@ mod tests {
                 column,
                 &RailView {
                     vaults: &vaults,
-                    active: Some(0),
                     hovered: None,
                     drag: None,
                     beside_pane,
@@ -5753,7 +5811,6 @@ mod tests {
                 chips,
                 &RailView {
                     vaults: &vaults,
-                    active: None,
                     hovered,
                     drag: None,
                     beside_pane: false,

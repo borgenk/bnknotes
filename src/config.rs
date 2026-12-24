@@ -59,7 +59,7 @@ pub(crate) const MAX_VAULTS: usize = 64;
 /// The chip the vault rail shows for it is the rest: a color and the initials
 /// drawn on it. [`Vault::new`] derives both, so a vault is a path plus where it
 /// came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Vault {
     pub path: PathBuf,
     /// The rail chip's fill (0x00RRGGBB).
@@ -84,6 +84,8 @@ pub struct Vault {
     /// The last paste or clear asked for this chip. An answer to an earlier one is
     /// dropped, since the later one decides the picture.
     pub icon_op: u64,
+    /// How far the chip has grown from its resting size (0) to the active vault's (1).
+    pub grown: f32,
 }
 
 /// What a chip's picture is drawn from: the bitmap it wears, and the one it wears
@@ -125,6 +127,7 @@ impl Vault {
             icon_epoch: 0,
             baking: None,
             icon_op: 0,
+            grown: 0.0,
         }
     }
 

@@ -227,13 +227,14 @@ pub(crate) const VAULT_PAD_X: i32 = 14;
 /// step below the editor, so the two part softly with no line between them, and runs
 /// the window's full height (the top bar starts at its right edge).
 pub(crate) const RAIL_BG: u32 = 0x0013_171b;
-/// The rail's width, and the padding from its edges to a chip. The chip is the
-/// square that is left between them, so these two set its size.
+/// The rail's width, and the padding from its edges to a chip's slot. The slot is the
+/// square that is left between them, and a chip is drawn [`RAIL_SWELL`] around it.
 pub(crate) const RAIL_W: i32 = 50;
 pub(crate) const RAIL_PAD: i32 = 8;
-/// Vertical gap between two chips.
+/// Vertical gap between two slots.
 pub(crate) const RAIL_GAP: i32 = 8;
-/// Corner radius of a chip: rounded enough to read as a badge rather than a tile.
+/// Corner radius of a chip the size of its slot, enough to read as a badge. A larger
+/// or smaller chip has it in proportion.
 pub(crate) const RAIL_RADIUS: i32 = 9;
 /// A hovered chip lifts toward this ink by this much. The lift is small on purpose:
 /// a chip's color is the vault's identity, so the pointer brightens it rather than
@@ -246,14 +247,10 @@ pub(crate) const RAIL_HOVER_LIFT: f32 = 0.12;
 /// toward white the way a flat fill does, so this is what a chip wearing one says
 /// back. Small: enough to notice, not enough to lose what the picture was of.
 pub(crate) const ICON_HOVER_ZOOM: f32 = 1.09;
-/// The active vault's marker: a short bar pinned to the rail's left edge, centered
-/// on its chip. Color and identity stay with the chip; this only says "you are
-/// here", the way a tab's fill does for its pane.
-pub(crate) const RAIL_ACTIVE_COLOR: u32 = FOREGROUND;
-pub(crate) const RAIL_ACTIVE_W: i32 = 3;
-/// The active marker's height as a fraction of the chip's, so it reads as an edge
-/// tick against the chip rather than a second block beside it.
-pub(crate) const RAIL_ACTIVE_SPAN: f32 = 0.55;
+/// How far the active vault's chip reaches past its slot on every side, and how far
+/// the other chips stay inside theirs. One amount for both, so the space between the
+/// active chip and the ones beside it is [`RAIL_GAP`].
+pub(crate) const RAIL_SWELL: i32 = 2;
 /// A chip's initials, inked with whichever of the two contrasts better against its
 /// fill (chip_ink in the paint module), so a vault color of any tone stays
 /// legible. Every color in [`VAULT_COLORS`] takes the dark one.

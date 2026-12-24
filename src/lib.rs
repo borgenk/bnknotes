@@ -51,6 +51,7 @@ mod pane;
 mod paste;
 mod platform;
 mod quit;
+mod rail;
 mod recent;
 mod regex;
 mod render;

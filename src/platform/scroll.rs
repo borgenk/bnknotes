@@ -72,17 +72,17 @@ const LIT: Duration = Duration::from_millis(900);
 const FADE_IN: Duration = Duration::from_millis(90);
 const FADE_OUT: Duration = Duration::from_millis(280);
 const EXPAND: Duration = Duration::from_millis(120);
-/// A stall longer than this counts as one bounded step, so a long idle cannot make the
-/// bar jump most of the way in a single frame.
-const STEP_CAP: Duration = Duration::from_millis(50);
-/// While the bar animates, the loop retries at least this often, so a frame whose
-/// quantized colors did not change (and so presented nothing and armed no compositor
-/// callback) still gets a follow-up tick.
-const RETRY: Duration = Duration::from_millis(16);
+/// A stall longer than this counts as one bounded step, so a long idle cannot make a
+/// transition jump most of the way in a single frame.
+pub const STEP_CAP: Duration = Duration::from_millis(50);
+/// During a transition the loop retries at least this often, so a frame whose
+/// quantized colors or sizes did not change (and so presented nothing and armed no
+/// compositor callback) still gets a follow-up tick.
+pub const RETRY: Duration = Duration::from_millis(16);
 
 /// Move `cur` toward `target` by one `dt` step of a `dur`-long transition, landing
 /// exactly on the target rather than crawling asymptotically toward it.
-fn approach(cur: f32, target: f32, dt: Duration, dur: Duration) -> f32 {
+pub fn approach(cur: f32, target: f32, dt: Duration, dur: Duration) -> f32 {
     let step = dt.as_secs_f32() / dur.as_secs_f32();
     let gap = target - cur;
     if gap.abs() <= step {

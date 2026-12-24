@@ -63,6 +63,7 @@ use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{self, Arg, Message, Reader};
 use crate::platform::xkb::Xkb;
 use crate::quit::{self, Quit};
+use crate::rail::ChipMotion;
 use crate::recent::{Command, RecentCommands};
 use crate::render::display::{DisplayList, DrawCmd};
 use crate::render::image::ImageStore;
@@ -71,7 +72,7 @@ use crate::search;
 use crate::store;
 use crate::text::TextBuffer;
 use crate::theme::{
-    BACKGROUND, CARET_WIDTH, FONT_SIZE, PANE_STATUS_ERROR, PANE_STATUS_TEXT, RAIL_RADIUS, TREE_BG,
+    BACKGROUND, CARET_WIDTH, FONT_SIZE, PANE_STATUS_ERROR, PANE_STATUS_TEXT, TREE_BG,
 };
 use crate::tree;
 
@@ -626,8 +627,10 @@ struct State {
     /// picture, resampled to the chip, tinted and rounded, ready for the renderer to
     /// blit like any other image. Baked by [`Self::sync_icons`].
     icons: ImageStore,
-    /// The chip size the icons in `icons` were baked for, so a display-scale change
-    /// bakes them again rather than letting the GPU stretch a small one.
+    /// The chip's motion between its resting size and the active vault's.
+    chip_motion: ChipMotion,
+    /// The chip size the icons in `icons` were baked for, the active vault's. A
+    /// display-scale change bakes them again.
     icon_px: ChipPx,
     /// The next baked icon's key. A counter, so a newly pasted icon is a key nothing
     /// has drawn: the damage diff sees a command that changed, and the renderer
@@ -1094,6 +1097,7 @@ impl State {
             vaults,
             hovered_vault: None,
             icons: ImageStore::new(None),
+            chip_motion: ChipMotion::default(),
             icon_px: ChipPx::default(),
             icon_seq: 0,
             menu: None,
@@ -2572,15 +2576,10 @@ impl State {
     /// Ask for whatever chip icons are missing, and for all of them again when the
     /// chip size changed. Runs once per frame build and allocates nothing in the
     /// steady state.
-    fn sync_icons(&mut self, side: i32) {
-        let Ok(side) = u32::try_from(side) else {
-            return;
-        };
-        if side == 0 {
+    fn sync_icons(&mut self, px: ChipPx) {
+        if px.side == 0 {
             return;
         }
-        let radius = u32::try_from(self.scale().px(RAIL_RADIUS)).unwrap_or(0);
-        let px = ChipPx { side, radius };
         if self.icon_px != px {
             // The chips changed size, so every baked picture is the wrong one: drop
             // the keys and let the loop below ask for them again at the new size.
@@ -2973,7 +2972,7 @@ impl State {
             self.fire_autoscroll();
             self.fire_caret_blink();
             self.fire_caret_anim();
-            self.fire_scrollbar_anim();
+            self.fire_chrome_anim();
             // After the events this pass carried are in the buffers: an edit among
             // them pushes the idle window back, and the pass the window runs out on
             // writes. Both cost a version compare per open tab when nothing is
@@ -3089,11 +3088,11 @@ impl State {
     fn build_frame_list(&mut self) -> Rc<DisplayList> {
         let cols = self.columns();
         self.sync_tab_scroll(&cols);
-        // Bake any chip picture the rail is about to ask for, at the size the chips
-        // are this frame.
-        let chip_side = crate::paint::rail_chip_side(cols.rail_chips, self.scale());
-        self.sync_icons(chip_side);
+        // Bake any chip picture the rail is about to ask for.
+        self.sync_icons(crate::paint::rail_icon_px(cols.rail_chips, self.scale()));
         let now = Instant::now();
+        let active_vault = self.active_vault();
+        self.chip_motion.tick(&mut self.vaults, active_vault, now);
         // Whatever took or gave back the keyboard since the last frame gets its caret
         // before anything draws one.
         self.caret.follow(self.caret_owner(), now);
@@ -3108,7 +3107,6 @@ impl State {
             cols.rail_chips,
             &RailView {
                 vaults: &self.vaults,
-                active: self.active_vault(),
                 hovered: self.hovered_vault,
                 // A press that never crossed the threshold is a click, not a drag, so
                 // it lifts nothing.
@@ -3609,28 +3607,31 @@ impl State {
             .chain([&self.editors[1].scrollbar])
     }
 
-    /// Whether any scrollbar is still fading or growing, so the next compositor frame
-    /// should carry it on.
-    fn scrollbars_animating(&self) -> bool {
-        self.scrollbars().any(Scrollbar::animating)
+    /// Whether a scrollbar is still fading or growing or a vault chip is between
+    /// sizes, so the next compositor frame should carry it on.
+    fn chrome_animating(&self) -> bool {
+        self.chip_motion.animating() || self.scrollbars().any(Scrollbar::animating)
     }
 
-    /// When the loop should next tick the scrollbars: the soonest deadline any of them
-    /// wants, whether that is the next step of a fade or the moment a lit bar's hold
-    /// lapses and it starts fading.
-    fn scrollbar_retry_at(&self) -> Option<Instant> {
-        self.scrollbars().filter_map(Scrollbar::retry_at).min()
+    /// When the loop should next tick the scrollbars and the vault chips: the soonest
+    /// deadline any of them wants, whether that is the next step of a transition or
+    /// the moment a lit bar's hold lapses and it starts fading.
+    fn chrome_retry_at(&self) -> Option<Instant> {
+        self.scrollbars()
+            .filter_map(Scrollbar::retry_at)
+            .chain(self.chip_motion.retry_at())
+            .min()
     }
 
-    /// The scrollbars' counterpart to [`Self::fire_caret_anim`]: a fade step whose
-    /// quantized color did not change presents nothing and arms no frame callback, so
-    /// past a bar's deadline mark a repaint and let the next frame tick it on.
-    fn fire_scrollbar_anim(&mut self) {
+    /// The chrome's counterpart to [`Self::fire_caret_anim`]: a step whose quantized
+    /// color or size did not change presents nothing and arms no frame callback, so
+    /// past the deadline mark a repaint and let the next frame tick it on.
+    fn fire_chrome_anim(&mut self) {
         if self.pacing.in_flight() {
             return;
         }
         if self
-            .scrollbar_retry_at()
+            .chrome_retry_at()
             .is_some_and(|at| at <= Instant::now())
         {
             self.dirty = true;
@@ -3681,10 +3682,10 @@ impl State {
         // The frame callback fired: the compositor is ready for the next frame. The
         // callback is one-shot, and the next frame presented asks for a fresh one.
         if msg.opcode == wl_callback::EV_DONE && self.pacing.done(msg.object) {
-            // Keep the animations going: if the caret is still easing or a scrollbar
-            // still fading, request the next frame now that the compositor is ready.
+            // Keep the animations going: if the caret, a scrollbar or a vault chip is
+            // still easing, request the next frame now that the compositor is ready.
             if self.drawable_caret_anim().is_some_and(CaretAnim::in_flight)
-                || self.scrollbars_animating()
+                || self.chrome_animating()
             {
                 self.dirty = true;
             }
@@ -4296,10 +4297,10 @@ impl State {
             .flatten()
             .map(until);
         // A scrollbar wants the loop back either to step a fade or, once its hold
-        // lapses, to start one. Same pacing rule as the caret: while a frame callback
-        // is outstanding the compositor drives the animation.
-        let scrollbar = (!self.pacing.in_flight())
-            .then(|| self.scrollbar_retry_at())
+        // lapses, to start one, and a vault chip to step its size. Same pacing rule as
+        // the caret: while a frame callback is outstanding the compositor drives them.
+        let chrome = (!self.pacing.in_flight())
+            .then(|| self.chrome_retry_at())
             .flatten()
             .map(until);
         // The idle autosave wakes the loop even on an unfocused window: focus leaving
@@ -4317,7 +4318,7 @@ impl State {
             autoscroll,
             caret,
             caret_anim,
-            scrollbar,
+            chrome,
             autosave,
             slot,
             self.pacing.wake_at(turn).map(until),

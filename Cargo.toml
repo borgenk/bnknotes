@@ -3,7 +3,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [package]
 name = "bnknotes"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "MIT"
 

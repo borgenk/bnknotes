@@ -1887,7 +1887,7 @@ impl State {
         };
         let scale = self.scale();
         let view = match region {
-            Focus::Tree => self.tree_column(self.tree_rect()).rows,
+            Focus::Tree => self.tree_rect(),
             Focus::Editor(i) => self.editor_rect(i),
         };
         let lane = crate::paint::scroll_lane(view, scale);

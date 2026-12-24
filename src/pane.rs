@@ -974,14 +974,11 @@ pub(crate) enum Hit {
     Rail,
     Splitter(usize),
     /// A row of the sidebar's file tree, carrying the rows' viewport (the column
-    /// above the footer), which is what a row index and the scroll clamp measure
+    /// above any footer), which is what a row index and the scroll clamp measure
     /// against.
     Tree(Rect),
-    /// The sidebar footer's folder-filter toggle: list, or hide, the folders with no
-    /// notes in them.
-    TreeFilter,
-    /// The rest of the sidebar footer; consumes the click so it cannot fall through
-    /// to a tree row scrolled beneath the strip.
+    /// The sidebar footer; consumes the click so it cannot fall through to a tree row
+    /// scrolled beneath the strip.
     TreeFooter,
     Editor(usize, Rect),
     /// A tab in pane `group`'s strip: switch to it.
@@ -5179,9 +5176,6 @@ pub(crate) struct TreePane {
     /// The active row: the last one clicked or opened, and the target of Up/Down
     /// and Enter. `None` until the user picks one, so nothing is marked at launch.
     pub(crate) selected: Option<usize>,
-    /// Whether the pointer is over the footer's folder-filter toggle, which lights
-    /// up under it.
-    pub(crate) filter_hovered: bool,
     /// The name being typed into a row, while a new entry or a rename waits on it.
     pub(crate) naming: Option<Naming>,
     /// Click chaining for the name field, where a double-click selects a word.
@@ -5200,8 +5194,8 @@ impl TreePane {
         self.tree.as_ref().map(tree::Tree::root)
     }
 
-    /// What the footer says about the index above its toggle: that the vault is
-    /// still being read, or which cap stopped it.
+    /// What the footer says about the index: that the vault is still being read, or
+    /// which cap stopped it. With nothing to say there is no footer.
     pub(crate) fn status(&self) -> Option<&'static str> {
         let index = self.tree.as_ref()?.index();
         match index.cut() {
@@ -9920,7 +9914,6 @@ ran the numbers
             scrollbar: Scrollbar::hidden(),
             hovered: Some(0),
             selected: None,
-            filter_hovered: false,
             naming: None,
             clicks: ClickChain::new(),
             notice: None,

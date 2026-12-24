@@ -37,10 +37,11 @@ const MAGIC: &[u8; 4] = b"BNKN";
 /// The version written. Older versions still readable are listed in
 /// [`MIN_VERSION`]; a decode fills anything they predate with its default, so a
 /// schema addition costs the user nothing.
-const VERSION: u8 = 10;
+const VERSION: u8 = 11;
 /// The oldest version [`decode`] understands. v6 is v7 without the per-tab fold
 /// list; v7 is v8 without the per-tab hold byte, which v8 limits to pinned or not;
-/// v9 is v10 without the recent commands.
+/// v9 is v10 without the recent commands; v10 is v11 with a folder filter byte per
+/// vault, which is read past.
 /// Anything older is refused and the session falls back to defaults.
 const MIN_VERSION: u8 = 6;
 /// Cap on folded headings persisted per tab, matching the in-memory cap so a
@@ -54,8 +55,6 @@ const MAX_FOLDS: usize = crate::fold::MAX_FOLDS;
 #[derive(Debug, Clone, PartialEq)]
 pub struct VaultSession {
     pub root: PathBuf,
-    /// Whether the file tree lists folders holding no note anywhere beneath them.
-    pub show_empty_dirs: bool,
     /// The folders the file tree had expanded, as absolute paths under `root`.
     pub expanded: Vec<PathBuf>,
     /// Each content pane's open tabs and active index while this vault was shown.
@@ -63,12 +62,10 @@ pub struct VaultSession {
 }
 
 impl VaultSession {
-    /// A vault seen for the first time: its tree lists every folder (nothing
-    /// hidden until asked), nothing expanded, and no tabs open.
+    /// A vault seen for the first time: nothing expanded, and no tabs open.
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
-            show_empty_dirs: true,
             expanded: Vec::new(),
             panes: [PaneGroupSession::default(), PaneGroupSession::default()],
         }
@@ -112,17 +109,6 @@ impl VaultPrefs {
     /// Forget root's entry.
     pub fn remove(&mut self, root: &Path) {
         self.vaults.retain(|v| v.root != root);
-    }
-
-    /// Whether `root`'s file tree lists folders with no notes. A vault seen for the
-    /// first time lists them: nothing is hidden until the user asks for it.
-    pub fn show_empty_dirs(&self, root: &Path) -> bool {
-        self.get(root).is_none_or(|v| v.show_empty_dirs)
-    }
-
-    /// Remember `show` for `root`, replacing that vault's entry or adding one.
-    pub fn set_show_empty_dirs(&mut self, root: &Path, show: bool) {
-        self.entry_mut(root).show_empty_dirs = show;
     }
 
     /// Fold the active vault's live layout back into its entry, adding one if this
@@ -412,11 +398,10 @@ fn read_icon(r: &mut Reader) -> Result<Option<VaultIcon>> {
     }))
 }
 
-/// One vault's block: its root and filter, then the folders it had expanded and
-/// each content pane's tabs. Mirror of [`read_vault`].
+/// One vault's block: its root, then the folders it had expanded and each content
+/// pane's tabs. Mirror of [`read_vault`].
 fn write_vault(out: &mut Vec<u8>, vault: &VaultSession) -> Result<()> {
     write_path(out, &vault.root)?;
-    out.push(u8::from(vault.show_empty_dirs));
 
     let expanded = u32::try_from(vault.expanded.len())
         .map_err(|_| Error::msg("too many expanded folders to persist"))?;
@@ -513,7 +498,10 @@ pub(crate) fn decode(data: &[u8]) -> Result<Session> {
 
 fn read_vault(r: &mut Reader) -> Result<VaultSession> {
     let root = r.path()?;
-    let show_empty_dirs = r.u8()? != 0;
+    if r.version < 11 {
+        // The vault's own folder filter, which v11 leaves to the config.
+        r.u8()?;
+    }
     let expanded_count = r.u32()? as usize;
     let mut expanded = Vec::with_capacity(expanded_count.min(4096));
     for _ in 0..expanded_count {
@@ -522,7 +510,6 @@ fn read_vault(r: &mut Reader) -> Result<VaultSession> {
     let panes = [read_pane_group(r)?, read_pane_group(r)?];
     Ok(VaultSession {
         root,
-        show_empty_dirs,
         expanded,
         panes,
     })
@@ -721,7 +708,6 @@ pub(crate) mod tests {
                 vaults: vec![
                     VaultSession {
                         root: PathBuf::from("/home/user/notes"),
-                        show_empty_dirs: false,
                         expanded: vec![
                             PathBuf::from("/home/user/notes"),
                             PathBuf::from("/home/user/notes/journal"),
@@ -762,7 +748,6 @@ pub(crate) mod tests {
                     },
                     VaultSession {
                         root: PathBuf::from("/home/user/work"),
-                        show_empty_dirs: true,
                         expanded: vec![PathBuf::from("/home/user/work")],
                         panes: [
                             PaneGroupSession {
@@ -909,7 +894,6 @@ pub(crate) mod tests {
             vaults: VaultPrefs {
                 vaults: vec![VaultSession {
                     root: root.clone(),
-                    show_empty_dirs: true,
                     expanded: vec![PathBuf::from("/home/user/notità/日本語/café")],
                     panes: [
                         PaneGroupSession {
@@ -957,10 +941,8 @@ pub(crate) mod tests {
     #[test]
     fn vault_prefs_round_trip_per_vault() {
         let loaded = decode(&encode(&sample()).expect("encode")).expect("decode");
-        // Each vault keeps its own state, the inactive one included: the filter,
-        // the expanded folders, and the open tabs all travel with the root.
-        assert!(!loaded.vaults.show_empty_dirs(Path::new("/home/user/notes")));
-        assert!(loaded.vaults.show_empty_dirs(Path::new("/home/user/work")));
+        // Each vault keeps its own state, the inactive one included: the expanded
+        // folders and the open tabs both travel with the root.
         let work = loaded
             .vaults
             .get(Path::new("/home/user/work"))
@@ -969,17 +951,17 @@ pub(crate) mod tests {
             work.panes[0].tabs[0].path,
             Some(PathBuf::from("/home/user/work/spec.md"))
         );
+        assert_eq!(work.expanded, [PathBuf::from("/home/user/work")]);
     }
 
-    /// Encode a session the way v6 did: identical to [`encode`] except that a tab
-    /// carries no fold list. Kept as a literal transcription of the old writer so
-    /// the migration is tested against the real historical bytes, not against a
-    /// guess at them, and so a later change to `encode` cannot quietly redefine
-    /// what "a v6 file" means.
-    fn encode_v6(s: &Session) -> Vec<u8> {
+    /// Encode a session the way v6 to v10 did. Kept as a literal transcription of the
+    /// old writers so the migrations are tested against the real historical bytes, and
+    /// so a later change to [`encode`] cannot quietly redefine what an old file means.
+    /// Every vault's folder filter is written as hiding.
+    fn encode_old(s: &Session, version: u8) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.push(6);
+        out.push(version);
         out.extend_from_slice(&s.window.0.to_le_bytes());
         out.extend_from_slice(&s.window.1.to_le_bytes());
         out.extend_from_slice(&s.tree_width.to_le_bytes());
@@ -991,7 +973,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&(s.vaults.vaults.len() as u32).to_le_bytes());
         for vault in &s.vaults.vaults {
             write_path(&mut out, &vault.root).expect("path");
-            out.push(u8::from(vault.show_empty_dirs));
+            out.push(0);
             out.extend_from_slice(&(vault.expanded.len() as u32).to_le_bytes());
             for dir in &vault.expanded {
                 write_path(&mut out, dir).expect("path");
@@ -1002,6 +984,15 @@ pub(crate) mod tests {
                     write_opt_path(&mut out, tab.path.as_deref()).expect("path");
                     out.extend_from_slice(&tab.cursor.to_le_bytes());
                     out.extend_from_slice(&tab.scroll_y.to_le_bytes());
+                    if version >= 7 {
+                        out.extend_from_slice(&(tab.folds.len() as u32).to_le_bytes());
+                        for line in &tab.folds {
+                            out.extend_from_slice(&line.to_le_bytes());
+                        }
+                    }
+                    if version >= 8 {
+                        out.push(hold_byte(tab.hold));
+                    }
                 }
                 out.extend_from_slice(&pane.active.to_le_bytes());
             }
@@ -1011,6 +1002,12 @@ pub(crate) mod tests {
             write_path(&mut out, &chip.root).expect("path");
             out.extend_from_slice(&chip.color.to_le_bytes());
             write_icon(&mut out, chip.icon.as_ref()).expect("icon");
+        }
+        if version >= 10 {
+            out.extend_from_slice(&(s.recent.iter().len() as u32).to_le_bytes());
+            for command in s.recent.iter() {
+                write_command(&mut out, command).expect("command");
+            }
         }
         out
     }
@@ -1029,14 +1026,14 @@ pub(crate) mod tests {
             }
         }
         want.recent = RecentCommands::default();
-        let loaded = decode(&encode_v6(&sample())).expect("a v6 file must still decode");
+        let loaded = decode(&encode_old(&sample(), 6)).expect("a v6 file must still decode");
         assert_eq!(loaded, want);
     }
 
     #[test]
     fn a_v6_file_rewrites_as_v7() {
         // Reading old and writing new: what a v6 file becomes after one save.
-        let loaded = decode(&encode_v6(&sample())).expect("decode v6");
+        let loaded = decode(&encode_old(&sample(), 6)).expect("decode v6");
         let rewritten = encode(&loaded).expect("encode");
         assert_eq!(rewritten[4], VERSION, "saves write the current version");
         assert_eq!(decode(&rewritten).expect("decode v7"), loaded);
@@ -1056,15 +1053,18 @@ pub(crate) mod tests {
     #[test]
     fn a_v9_state_file_still_loads_with_no_recent_commands() {
         // v9 ended at the rail.
-        let s = sample();
-        let mut bytes = encode(&s).expect("encode");
-        bytes.truncate(recent_at(&s, &bytes));
-        bytes[4] = 9;
         let want = Session {
             recent: RecentCommands::default(),
-            ..s
+            ..sample()
         };
-        assert_eq!(decode(&bytes).expect("a v9 file must still decode"), want);
+        let loaded = decode(&encode_old(&sample(), 9)).expect("a v9 file must still decode");
+        assert_eq!(loaded, want);
+    }
+
+    #[test]
+    fn a_v10_state_file_still_loads_past_its_folder_filters() {
+        let loaded = decode(&encode_old(&sample(), 10)).expect("a v10 file must still decode");
+        assert_eq!(loaded, sample());
     }
 
     #[test]
@@ -1137,23 +1137,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_unknown_vault_lists_its_empty_folders() {
-        // The first-run answer for a vault with no entry: hide nothing.
-        let prefs = VaultPrefs::default();
-        assert!(prefs.show_empty_dirs(Path::new("/home/user/fresh")));
-    }
-
-    #[test]
-    fn setting_a_vault_pref_replaces_that_vaults_entry_only() {
+    fn setting_a_vaults_layout_replaces_that_vaults_entry_only() {
         let mut prefs = sample().vaults;
-        prefs.set_show_empty_dirs(Path::new("/home/user/notes"), true);
-        prefs.set_show_empty_dirs(Path::new("/home/user/other"), false);
+        let [notes, work, other] =
+            ["/home/user/notes", "/home/user/work", "/home/user/other"].map(Path::new);
+        prefs.set_layout(notes, vec![notes.join("new")], Default::default());
+        prefs.set_layout(other, vec![other.join("a")], Default::default());
         // The existing entry is updated in place, the new vault appended, and the
         // untouched vault left alone.
         assert_eq!(prefs.vaults.len(), 3);
-        assert!(prefs.show_empty_dirs(Path::new("/home/user/notes")));
-        assert!(prefs.show_empty_dirs(Path::new("/home/user/work")));
-        assert!(!prefs.show_empty_dirs(Path::new("/home/user/other")));
+        let expanded = |root| prefs.get(root).map(|v| v.expanded.clone());
+        assert_eq!(expanded(notes), Some(vec![notes.join("new")]));
+        assert_eq!(expanded(other), Some(vec![other.join("a")]));
+        assert_eq!(prefs.get(work), sample().vaults.get(work));
     }
 
     #[test]
@@ -1184,7 +1180,6 @@ pub(crate) mod tests {
     pub(crate) fn vault_with(root: &str, tab: &str) -> VaultSession {
         VaultSession {
             root: PathBuf::from(root),
-            show_empty_dirs: true,
             expanded: Vec::new(),
             panes: [
                 PaneGroupSession {

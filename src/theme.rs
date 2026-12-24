@@ -487,10 +487,6 @@ pub(crate) const TREE_FIELD_NOTE_GAP: i32 = 2;
 /// How far right of and below the pointer a dragged tree entry's name rides.
 pub(crate) const TREE_DRAG_LABEL_OFFSET: i32 = 14;
 
-/// The sidebar footer: the strip pinned below the file tree, holding the toggle for
-/// whether folders with no notes in them are listed. Its button is a tree-sized row
-/// with this padding above and below, and the gap sits between its checkbox and its
-/// label. The label reads in the muted chrome tone ([`TREE_MARKER_COLOR`]) and
-/// brightens to [`FOREGROUND`] under the pointer, the way a tab's buttons do.
+/// The padding above and below the line of text in the sidebar footer, the strip
+/// pinned below the file tree while the vault is being read or a cap cut it short.
 pub(crate) const TREE_FOOTER_VPAD: i32 = 6;
-pub(crate) const TREE_FOOTER_GAP: i32 = 8;

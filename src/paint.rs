@@ -50,9 +50,9 @@ use crate::theme::{
     TAB_RADIUS, TAB_TOP_GAP, TAB_UNSAVED_COLOR, TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR,
     TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET,
     TREE_FIELD_BORDER, TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP,
-    TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_GAP, TREE_FOOTER_VPAD, TREE_HOVER_BG,
-    TREE_INDENT, TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD,
-    TREE_ROW_RADIUS, TREE_TEXT_COLOR, VAULT_PAD_X,
+    TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT,
+    TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS,
+    TREE_TEXT_COLOR, VAULT_PAD_X,
 };
 
 /// The per-frame inputs [`build_display_list`] needs beyond the layout itself:
@@ -1630,57 +1630,34 @@ pub(crate) fn tree_row_height(m: Metrics, scale: Scale) -> i32 {
 }
 
 /// The sidebar column split into the rows that scroll and the footer pinned to its
-/// bottom, with the folder-filter toggle's hit box inside the footer. Shared by the
-/// painter and the pointer hit-testing so a click lands where it looks.
+/// bottom. Shared by the painter and the pointer hit-testing so a click lands where it
+/// looks.
 pub(crate) struct TreeColumn {
-    /// The rows' viewport: the column above the footer. Scroll is clamped to it.
+    /// The rows' viewport: the column above any footer. Scroll is clamped to it.
     pub rows: Rect,
-    pub footer: Rect,
-    /// The line saying the vault is still being read, or where a cap stopped it,
-    /// above the toggle. Empty when there is nothing to say.
-    pub status: Rect,
-    /// The filter toggle (its checkbox and label) within the footer.
-    pub button: Rect,
+    /// The strip saying the vault is still being read, or where a cap stopped it. None
+    /// when there is nothing to say.
+    pub footer: Option<Rect>,
 }
 
-/// Split the sidebar `column` into its rows viewport and its footer. The footer is
-/// one row tall plus its padding, a row more with a status line, and never taller
-/// than the column itself.
+/// Split the sidebar `column` into its rows viewport and, with a `status` to show, its
+/// footer: one row tall plus its padding, and never taller than the column itself.
 pub(crate) fn tree_column(column: Rect, m: Metrics, scale: Scale, status: bool) -> TreeColumn {
-    let vpad = scale.px(TREE_FOOTER_VPAD);
-    let row_h = tree_row_height(m, scale);
-    let status_h = if status { row_h } else { 0 };
-    let h = (row_h + status_h + 2 * vpad).min(column.h);
-    let pad = scale.px(TREE_PAD);
-    let footer = Rect {
-        x: column.x,
-        y: column.y + column.h - h,
-        w: column.w,
-        h,
+    let footer_h = if status {
+        (tree_row_height(m, scale) + 2 * scale.px(TREE_FOOTER_VPAD)).min(column.h)
+    } else {
+        0
     };
-    let inner = Rect {
-        x: footer.x + pad,
-        y: footer.y + vpad,
-        w: (footer.w - 2 * pad).max(0),
-        h: (footer.h - 2 * vpad).max(0),
+    let rows = Rect {
+        h: column.h - footer_h,
+        ..column
     };
-    let status_h = status_h.min(inner.h);
-    TreeColumn {
-        rows: Rect {
-            h: (column.h - h).max(0),
-            ..column
-        },
-        footer,
-        status: Rect {
-            h: status_h,
-            ..inner
-        },
-        button: Rect {
-            y: inner.y + status_h,
-            h: inner.h - status_h,
-            ..inner
-        },
-    }
+    let footer = status.then_some(Rect {
+        y: rows.y + rows.h,
+        h: footer_h,
+        ..column
+    });
+    TreeColumn { rows, footer }
 }
 
 /// The sidebar's scrollable height: every row, plus the padding above the first and
@@ -1690,8 +1667,8 @@ fn tree_content_height(rows: usize, m: Metrics, scale: Scale) -> i32 {
 }
 
 /// Measure the sidebar into its column `rect`: how tall its rows stand, and its scroll
-/// clamped to them. The clamp is against the rows' viewport (the column above the
-/// pinned footer), not the whole column, so the last row cannot come to rest under the
+/// clamped to them. The clamp is against the rows' viewport (the column above any
+/// footer), not the whole column, so the last row cannot come to rest under the
 /// footer. The app runs this before it paints, so the tree's scroll, its scrollbar, and
 /// what [`push_tree`] draws all agree on how tall the tree is.
 pub(crate) fn measure_tree(tree: &mut TreePane, rect: Rect, m: Metrics, scale: Scale) {
@@ -1730,7 +1707,7 @@ pub(crate) fn reveal_tree_row(tree: &mut TreePane, column: Rect, m: Metrics, sca
 /// row. Shared by the painter and the name field's hit-testing, so a click in the
 /// field lands where its text is drawn.
 pub(crate) struct TreeGrid {
-    /// The rows' viewport, above the footer.
+    /// The rows' viewport, above any footer.
     view: Rect,
     /// Where the pill and the names end on the right.
     pill_x: i32,
@@ -1828,7 +1805,7 @@ pub(crate) enum TreeDrop {
 
 /// Draw the file-tree sidebar into its column `rect`: a darker background, then
 /// each visible row (a folder chevron plus the name), indented by depth and
-/// offset by the tree's own scroll, then its scrollbar, and finally the footer over
+/// offset by the tree's own scroll, then its scrollbar, and finally any footer over
 /// the column's bottom. Rows do not wrap; a long name is scissored at the column's
 /// edge, so nothing the sidebar draws lands outside it. The row a name is being
 /// typed into is drawn as a field, and the folder a dragged entry would land in is
@@ -1977,7 +1954,7 @@ pub(crate) fn push_tree(
             TREE_FIELD_BORDER,
         );
     }
-    // The sidebar's own scrollbar, over the rows it scrolls (never over the footer,
+    // The sidebar's own scrollbar, over the rows it scrolls (never over a footer,
     // which is pinned below them).
     push_scrollbar(
         list,
@@ -1988,8 +1965,9 @@ pub(crate) fn push_tree(
         TREE_BG,
         scale,
     );
-    let filter = (model.show_empty_dirs(), tree.filter_hovered);
-    push_tree_footer(list, fonts, &col, filter, status, scale, size);
+    if let Some((footer, status)) = col.footer.zip(status) {
+        push_tree_footer(list, fonts, footer, status, scale, size);
+    }
     field_drawn
 }
 
@@ -2360,59 +2338,31 @@ pub(crate) fn push_tree_drag_label(
     ));
 }
 
-/// The sidebar footer's toggle: whether the tree lists folders that hold no note
-/// anywhere beneath them. The label doubles as the button's only affordance, so it
-/// says what the checkbox means rather than naming the filter.
-const TREE_FILTER_LABEL: &str = "Show folders without notes";
-
-/// Draw the sidebar footer: a divider across its top, then the folder-filter
-/// toggle, a checkbox and label that brighten under the pointer. filter is whether
-/// the box is checked and whether the pointer is over it. The strip is filled first,
-/// so it hides a row scrolled beneath it.
+/// Draw the sidebar footer: a divider across its top and the muted `status` line. The
+/// strip is filled first, so it hides a row scrolled beneath it.
 fn push_tree_footer(
     list: &mut DisplayList,
     fonts: &Fonts,
-    col: &TreeColumn,
-    filter: (bool, bool),
-    status: Option<&str>,
+    footer: Rect,
+    status: &str,
     scale: Scale,
     size: u32,
 ) {
     let m = fonts.metrics(size);
-    let (checked, hovered) = filter;
     list.push(DrawCmd::Fill {
-        rect: col.footer,
+        rect: footer,
         color: TREE_BG,
     });
-    let divider = scale.px(1).max(1);
     list.push(DrawCmd::Fill {
         rect: Rect {
-            h: divider,
-            ..col.footer
+            h: scale.px(1).max(1),
+            ..footer
         },
         color: SPLITTER_COLOR,
     });
-    // The pill under the pointer, the same soft gray a hovered row gets; the
-    // checkbox is hollowed against whichever of the two it sits on.
-    let behind = if hovered { TREE_HOVER_BG } else { TREE_BG };
-    if hovered {
-        list.push(DrawCmd::RoundRect {
-            rect: col.button,
-            color: TREE_HOVER_BG,
-            radius: scale.px(TREE_ROW_RADIUS),
-            corners: display::RoundedCorners::ALL,
-        });
-    }
-    let side = (m.ascent * 13 / 12).max(scale.px(11));
-    let box_ = Rect {
-        x: col.button.x + scale.px(TREE_ROW_PAD),
-        y: col.button.y + (col.button.h - side) / 2,
-        w: side,
-        h: side,
-    };
-    push_checkbox(list, box_, checked, behind);
-    let x = box_.x + box_.w + scale.px(TREE_FOOTER_GAP);
-    let right = col.button.x + col.button.w - scale.px(TREE_ROW_PAD);
+    let pad = scale.px(TREE_PAD) + scale.px(TREE_ROW_PAD);
+    let x = footer.x + pad;
+    let right = footer.x + footer.w - pad;
     let face = fonts.face(size, FontStyle::Regular);
     list.push(text_cmd(
         FaceKey::Prose {
@@ -2420,28 +2370,12 @@ fn push_tree_footer(
             style: FontStyle::Regular,
         },
         x,
-        col.button.y + (col.button.h - (m.ascent + m.descent)) / 2 + m.ascent,
+        footer.y + (footer.h - (m.ascent + m.descent)) / 2 + m.ascent,
         right,
-        if hovered { FOREGROUND } else { TREE_TEXT_COLOR },
-        fit_label(face, TREE_FILTER_LABEL, (right - x).max(0)).into_owned(),
+        TREE_MARKER_COLOR,
+        fit_label(face, status, (right - x).max(0)).into_owned(),
         m,
     ));
-    if let Some(status) = status {
-        let x = col.status.x + scale.px(TREE_ROW_PAD);
-        let right = col.status.x + col.status.w - scale.px(TREE_ROW_PAD);
-        list.push(text_cmd(
-            FaceKey::Prose {
-                size,
-                style: FontStyle::Regular,
-            },
-            x,
-            col.status.y + (col.status.h - (m.ascent + m.descent)) / 2 + m.ascent,
-            right,
-            TREE_MARKER_COLOR,
-            fit_label(face, status, (right - x).max(0)).into_owned(),
-            m,
-        ));
-    }
 }
 
 /// The pixel height of the top bar: the body line height plus vertical padding
@@ -3720,7 +3654,7 @@ impl<'a> Painter<'a> {
                                     y: rect.y - scroll_y,
                                     ..rect
                                 };
-                                push_checkbox(self.list, rect, checked, BACKGROUND);
+                                push_checkbox(self.list, rect, checked);
                             }
                             pen += advance;
                             continue;
@@ -4287,11 +4221,9 @@ fn push_find_bar(
 /// Append a checkbox at `rect` (screen space): unchecked is an outlined rounded
 /// square, checked fills with the accent and carries a check mark drawn from a
 /// distance field. The prose face has no checkbox glyphs to lean on, so the box is
-/// built from fills, and `behind` is the color it sits on: it inks the check mark
-/// and hollows the unchecked box's border. Drawn for a task item (over the editor,
-/// from [`Layout::checkbox_rect`]) and for the sidebar footer's filter toggle (over
-/// the tree, where the surface is darker).
-fn push_checkbox(list: &mut DisplayList, rect: Rect, checked: bool, behind: u32) {
+/// built from fills, and the editor's background inks the check mark and hollows the
+/// unchecked box's border. Drawn for a task item, from [`Layout::checkbox_rect`].
+fn push_checkbox(list: &mut DisplayList, rect: Rect, checked: bool) {
     let radius = (rect.w / 4).max(2);
     list.push(DrawCmd::RoundRect {
         rect,
@@ -4302,7 +4234,7 @@ fn push_checkbox(list: &mut DisplayList, rect: Rect, checked: bool, behind: u32)
     if checked {
         list.push(DrawCmd::CheckMark {
             rect,
-            color: behind,
+            color: BACKGROUND,
         });
     } else {
         let t = (rect.w / 8).max(1);
@@ -4313,7 +4245,7 @@ fn push_checkbox(list: &mut DisplayList, rect: Rect, checked: bool, behind: u32)
                 w: rect.w - 2 * t,
                 h: rect.h - 2 * t,
             },
-            color: behind,
+            color: BACKGROUND,
             radius: (radius - t).max(1),
             corners: display::RoundedCorners::ALL,
         });
@@ -7468,7 +7400,7 @@ mod tests {
     }
 
     /// A sidebar over `root` with nothing hovered and `selected` active, listing
-    /// every folder (the first-run filter).
+    /// every folder.
     fn tree_pane(root: &std::path::Path, selected: Option<usize>) -> TreePane {
         TreePane {
             tree: Some(crate::tree::Tree::new(
@@ -7481,11 +7413,25 @@ mod tests {
             scrollbar: scroll::Scrollbar::hidden(),
             hovered: None,
             selected,
-            filter_hovered: false,
             naming: None,
             clicks: crate::pane::ClickChain::new(),
             notice: None,
             moving: None,
+        }
+    }
+
+    /// The sidebar over a [`TreeDir`] whose walk has not ended, so its footer shows.
+    fn tree_pane_reading(root: &std::path::Path) -> TreePane {
+        let mut index = crate::index::Index::new(root.to_path_buf(), crate::index::Caps::VAULT);
+        let items = vec![("folder".to_string(), true), ("note.md".to_string(), false)];
+        index.merge(
+            std::sync::Arc::from(root),
+            std::sync::Arc::new(crate::index::Listing::new(items)),
+            1,
+        );
+        TreePane {
+            tree: Some(crate::tree::Tree::new(index, Default::default(), true)),
+            ..tree_pane(root, None)
         }
     }
 
@@ -7503,7 +7449,7 @@ mod tests {
             );
         }
 
-        // Every string the sidebar draws (its rows and its footer's label) is in that
+        // Every string the sidebar draws (its rows and its footer's line) is in that
         // size, not the body's.
         let fx = TreeDir::new("size");
         let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
@@ -7517,7 +7463,7 @@ mod tests {
         push_tree(
             &mut list,
             &fonts,
-            &tree_pane(&fx.0, None),
+            &tree_pane_reading(&fx.0),
             rect,
             Scale::ONE,
             FONT_SIZE,
@@ -7530,7 +7476,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(sizes.len() >= 3, "two rows and the footer label");
+        assert_eq!(sizes.len(), 3, "two rows and the footer's line");
         assert!(
             sizes.iter().all(|&s| s == tree_font_size(FONT_SIZE)),
             "the sidebar draws in its own size, got {sizes:?}"
@@ -7597,21 +7543,11 @@ mod tests {
         );
 
         // Both names read in the muted sidebar tone, dimmer than the body text and
-        // brighter than the chevron beside them, aligned in the column past it. The
-        // footer's label shares the tone, so only the rows' own band is scanned.
-        let rows_bottom = tree_column(rect, tree_metrics(&fonts, FONT_SIZE), Scale::ONE, false)
-            .rows
-            .h;
+        // brighter than the chevron beside them, aligned in the column past it.
         let names: Vec<(&str, i32)> = list
             .iter()
             .filter_map(|c| match c {
-                DrawCmd::Text {
-                    text,
-                    color,
-                    x,
-                    baseline,
-                    ..
-                } if *color == TREE_TEXT_COLOR && *baseline < rows_bottom => {
+                DrawCmd::Text { text, color, x, .. } if *color == TREE_TEXT_COLOR => {
                     Some((text.as_str(), *x))
                 }
                 _ => None,
@@ -7690,21 +7626,19 @@ mod tests {
             w: 200,
             h: 400,
         };
+        // With nothing to say there is no footer, and the rows have the whole column.
         let col = tree_column(column, m, Scale::ONE, false);
+        assert_eq!((col.rows, col.footer), (column, None));
         // The two parts tile the column, the footer pinned to its bottom.
+        let col = tree_column(column, m, Scale::ONE, true);
+        let footer = col.footer.expect("a footer");
         assert_eq!(col.rows.y, column.y);
-        assert_eq!(col.rows.h + col.footer.h, column.h);
-        assert_eq!(col.footer.y, col.rows.y + col.rows.h);
-        assert_eq!(col.footer.y + col.footer.h, column.y + column.h);
-        // Its button is inset from the strip on every side, like a row's pill.
-        assert!(col.button.x > col.footer.x);
-        assert!(col.button.y > col.footer.y);
-        assert!(col.button.x + col.button.w < col.footer.x + col.footer.w);
-        assert!(col.button.y + col.button.h < col.footer.y + col.footer.h);
-        // A column too short for a footer gives it what there is and no rows, rather
-        // than a footer hanging off the bottom.
-        let squat = tree_column(Rect { h: 10, ..column }, m, Scale::ONE, false);
-        assert_eq!(squat.footer.h, 10);
+        assert_eq!(footer.y, col.rows.y + col.rows.h);
+        assert_eq!(footer.y + footer.h, column.y + column.h);
+        assert!(footer.h > tree_row_height(m, Scale::ONE));
+        // A column too short for a footer gives it what there is and no rows.
+        let squat = tree_column(Rect { h: 10, ..column }, m, Scale::ONE, true);
+        assert_eq!(squat.footer.expect("a footer").h, 10);
         assert_eq!(squat.rows.h, 0);
     }
 
@@ -7731,8 +7665,7 @@ mod tests {
         // While a launch path resolves, the sidebar says what it is opening.
         assert_eq!(said(Some("Opening Home.md")), ["Opening Home.md"]);
 
-        // The tree's own painter draws no rows and no footer with no vault open, so
-        // the footer's filter toggle has nothing on screen to be hit.
+        // The tree's own painter draws no rows and no footer with no vault open.
         let fx = TreeDir::new("no_vault");
         let mut tree = tree_pane(&fx.0, None);
         tree.tree = None;
@@ -7751,92 +7684,46 @@ mod tests {
     }
 
     #[test]
-    fn the_footer_filter_draws_its_state_and_lights_up_when_hovered() {
+    fn the_sidebar_has_a_footer_only_while_it_has_something_to_say() {
         let fx = TreeDir::new("footer");
         let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
-        // Wide enough for the whole label, so the assertions below name it in full; a
-        // narrower sidebar ellipsizes it like any other row.
         let rect = Rect {
             x: 0,
             y: 0,
             w: 320,
             h: 400,
         };
-        let paint = |show_empty: bool, hovered: bool| {
-            let mut tree = tree_pane(&fx.0, None);
-            tree.tree
-                .as_mut()
-                .expect("a vault")
-                .set_show_empty_dirs(show_empty);
-            tree.filter_hovered = hovered;
+        // The dividers drawn, and the text below the rows.
+        let footer = |tree: &TreePane| {
             let mut list = DisplayList::new();
             push_tree(
                 &mut list,
                 &fonts,
-                &tree,
+                tree,
                 rect,
                 Scale::ONE,
                 FONT_SIZE,
                 TreeMarks::default(),
             );
-            list
+            let dividers = list
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::Fill { color, .. } if *color == SPLITTER_COLOR))
+                .count();
+            let said: Vec<String> = list
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCmd::Text { text, baseline, .. } if *baseline > rect.h / 2 => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            (dividers, said)
         };
-        let col = tree_column(rect, tree_metrics(&fonts, FONT_SIZE), Scale::ONE, false);
-        let in_footer = |r: &Rect| r.y >= col.footer.y && r.y + r.h <= col.footer.y + col.footer.h;
-
-        // Listing the empty folders is the checked state: the box fills with the
-        // accent and carries a check mark.
-        let on = paint(true, false);
-        assert!(
-            on.iter().any(
-                |c| matches!(c, DrawCmd::RoundRect { rect, color, .. } if *color == LINK_COLOR && in_footer(rect))
-            ),
-            "the checked box fills with the accent"
-        );
-        assert!(
-            on.iter()
-                .any(|c| matches!(c, DrawCmd::CheckMark { rect, .. } if in_footer(rect))),
-            "the checked box carries a check mark"
-        );
-        // Hiding them unchecks it: an outlined box, hollowed against the sidebar's own
-        // background rather than the editor's.
-        let off = paint(false, false);
-        assert!(
-            off.iter()
-                .all(|c| !matches!(c, DrawCmd::CheckMark { rect, .. } if in_footer(rect))),
-            "the unchecked box has no check mark"
-        );
-        assert!(
-            off.iter().any(
-                |c| matches!(c, DrawCmd::RoundRect { rect, color, .. } if *color == TREE_BG && in_footer(rect))
-            ),
-            "the unchecked box is hollowed against the sidebar background"
-        );
-        // The label names what the checkbox means, and both it and the pill under it
-        // light up only while the pointer is on the toggle.
-        let label = |list: &DisplayList| {
-            list.iter().find_map(|c| match c {
-                DrawCmd::Text { text, color, .. } if text == TREE_FILTER_LABEL => Some(*color),
-                _ => None,
-            })
-        };
-        assert_eq!(label(&on), Some(TREE_TEXT_COLOR), "muted at rest");
-        let hot = paint(true, true);
+        assert_eq!(footer(&tree_pane(&fx.0, None)), (0, Vec::new()));
         assert_eq!(
-            label(&hot),
-            Some(FOREGROUND),
-            "brightened under the pointer"
-        );
-        assert!(
-            hot.iter().any(
-                |c| matches!(c, DrawCmd::RoundRect { rect, color, .. } if *color == TREE_HOVER_BG && *rect == col.button)
-            ),
-            "the toggle's pill fills its button box"
-        );
-        assert!(
-            on.iter()
-                .all(|c| !matches!(c, DrawCmd::RoundRect { color, .. } if *color == TREE_HOVER_BG)),
-            "no pill without the pointer"
+            footer(&tree_pane_reading(&fx.0)),
+            (1, vec!["Reading the vault".to_string()])
         );
     }
 
@@ -7879,7 +7766,7 @@ mod tests {
     fn tree_rows_scroll_within_the_viewport_above_the_footer() {
         let fx = TreeDir::new("scroll");
         let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
-        let mut tree = tree_pane(&fx.0, None);
+        let mut tree = tree_pane_reading(&fx.0);
         // A column too short for both rows, so the scroll has somewhere to go.
         let m = tree_metrics(&fonts, FONT_SIZE);
         let rect = Rect {
@@ -7896,16 +7783,17 @@ mod tests {
                     },
                     m,
                     Scale::ONE,
-                    false,
+                    true,
                 )
                 .footer
+                .expect("a footer")
                 .h,
         };
         tree.scroll_y = 10_000;
         measure_tree(&mut tree, rect, m, Scale::ONE);
         // The scroll clamps against the rows' viewport, not the whole column, so the
         // last row cannot come to rest under the footer.
-        let view = tree_column(rect, m, Scale::ONE, false).rows;
+        let view = tree_column(rect, m, Scale::ONE, true).rows;
         assert_eq!(
             tree.scroll_y,
             (tree.content_height - view.h).max(0),

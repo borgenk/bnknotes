@@ -6,7 +6,7 @@
 //! in a line-based format: one `field value` per line, `#` comments and blank
 //! lines ignored, an unknown field skipped rather than refused so a config
 //! written for a later version still loads, and a repeating field accumulating.
-//! Three fields are read:
+//! Four fields are read:
 //!
 //! ```text
 //! # bnknotes config
@@ -15,6 +15,7 @@
 //! ai off
 //! ai provider codex
 //! primary_selection off
+//! folders_without_notes off
 //! ```
 //!
 //! Nothing here is fatal: a missing, oversized, or unreadable file leaves the
@@ -240,6 +241,8 @@ pub(crate) fn parse(text: &str) -> Config {
         vaults: vaults(vault_paths(text)),
         ai: ai_config(text),
         primary_selection: switch(text, "primary_selection").unwrap_or(defaults.primary_selection),
+        folders_without_notes: switch(text, "folders_without_notes")
+            .unwrap_or(defaults.folders_without_notes),
         ..defaults
     }
 }
@@ -374,6 +377,8 @@ pub struct Config {
     /// Whether text selected in a note is offered to other programs, and a middle
     /// click pastes what was last selected anywhere.
     pub primary_selection: bool,
+    /// Whether the file tree lists folders holding no note anywhere beneath them.
+    pub folders_without_notes: bool,
 }
 
 /// AI text-action settings: whether the feature is offered and which backend runs it.
@@ -462,6 +467,7 @@ impl Default for Config {
             vaults: Vec::new(),
             ai: AiConfig::default(),
             primary_selection: true,
+            folders_without_notes: true,
         }
     }
 }
@@ -843,6 +849,15 @@ mod tests {
         let c = parse("primary_selection off\nprimary_selection maybe");
         assert!(!c.primary_selection);
         assert!(c.ai.enabled);
+    }
+
+    #[test]
+    fn folders_without_notes_are_listed_unless_the_config_turns_them_off() {
+        assert!(parse("ai off").folders_without_notes);
+        assert!(!parse("folders_without_notes off").folders_without_notes);
+        assert!(parse("folders_without_notes off\nfolders_without_notes on").folders_without_notes);
+        // The other settings stand.
+        assert!(parse("folders_without_notes off").primary_selection);
     }
 
     #[test]

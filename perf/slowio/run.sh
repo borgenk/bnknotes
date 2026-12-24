@@ -140,9 +140,6 @@ up launch "$vault/Home.md"
 	mark "autosave after typing" sleep 2500 quiet \
 	mark "save with Ctrl+S" type "x" ctrl s quiet \
 	sh "grim $run/shots/03-note.png" \
-	mark "tree filter off (hide folders without notes)" click 73 700 quiet \
-	sh "grim $run/shots/04-filter.png" \
-	mark "tree filter on" click 73 700 quiet \
 	mark "vault search: Ctrl+Shift+F and type" ctrlshift f type "lantern" quiet \
 	sh "grim $run/shots/05-search.png" \
 	mark "vault search: close" tap esc quiet \

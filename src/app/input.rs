@@ -316,20 +316,17 @@ impl State {
 
     /// The pointer is gone from the surface, by leave or because the pointer
     /// itself went away, so drop the mouse hover highlights; otherwise the
-    /// last-hovered tree row, filter toggle, tab, or scrollbar stays lit with no
-    /// pointer on it.
+    /// last-hovered tree row, tab, or scrollbar stays lit with no pointer on it.
     fn pointer_left(&mut self) {
         // No button release follows for a drag the pointer was carrying; it
         // comes to whatever surface the pointer is over next, if any.
         self.end_left_drags(false);
         let lit = self.tree.hovered.is_some()
-            || self.tree.filter_hovered
             || self.hovered_tab.is_some()
             || self.hovered_create.is_some()
             || self.hovered_vault.is_some();
         self.tree.hovered = None;
         self.hovered_vault = None;
-        self.tree.filter_hovered = false;
         self.hovered_tab = None;
         self.hovered_create = None;
         let lit = lit | self.confirm.as_mut().is_some_and(|c| c.set_hover(None));
@@ -1168,13 +1165,8 @@ impl State {
             && x < r.x + r.w
         {
             let col = self.tree_column(r);
-            // With no vault open the sidebar draws no footer, so nothing there to hit.
-            if self.tree.tree.is_some() && py as i32 >= col.footer.y {
-                return if col.button.contains(px, py) {
-                    Hit::TreeFilter
-                } else {
-                    Hit::TreeFooter
-                };
+            if col.footer.is_some_and(|f| py as i32 >= f.y) {
+                return Hit::TreeFooter;
             }
             return Hit::Tree(col.rows);
         }
@@ -1498,19 +1490,15 @@ impl State {
         }
     }
 
-    /// Update what the pointer is over in the sidebar, a row or the footer's filter
-    /// toggle, repainting if it changed. Both light up under the pointer.
+    /// Update which row of the sidebar the pointer is over, repainting if it changed.
     pub(super) fn update_tree_hover(&mut self) {
         let (px, py) = (self.pointer_x, self.pointer_y);
-        let hit = self.hit_test(px, py);
-        let hovered = match hit {
+        let hovered = match self.hit_test(px, py) {
             Hit::Tree(rect) => self.tree_row_at(rect, py),
             _ => None,
         };
-        let filter = matches!(hit, Hit::TreeFilter);
-        if hovered != self.tree.hovered || filter != self.tree.filter_hovered {
+        if hovered != self.tree.hovered {
             self.tree.hovered = hovered;
-            self.tree.filter_hovered = filter;
             self.dirty = true;
         }
     }
@@ -1609,7 +1597,7 @@ impl State {
         )
     }
 
-    /// The rows' viewport in the tree column (the part above the footer), or an empty
+    /// The rows' viewport in the tree column (the part above any footer), or an empty
     /// rect when the sidebar is hidden. What a row index and the tree's scroll are
     /// measured against.
     pub(super) fn tree_rect(&self) -> Rect {
@@ -1746,7 +1734,6 @@ impl State {
                 Hit::Tab(..)
                 | Hit::TabClose(..)
                 | Hit::NewTab(_)
-                | Hit::TreeFilter
                 | Hit::MenuItem(_)
                 | Hit::PaletteRow(_)
                 | Hit::Vault(_) => SHAPE_POINTER,
@@ -1768,7 +1755,7 @@ impl State {
 
     /// The scrollable column a window position falls in, paired with the rectangle its
     /// scrollbar is measured against (the editor's whole column; the tree's rows, above
-    /// its pinned footer). `None` off every column, and for a column whose content fits,
+    /// any footer). `None` off every column, and for a column whose content fits,
     /// which has no bar to speak of.
     fn scroll_column_at(&self, px: f32, py: f32) -> Option<(Focus, Rect)> {
         let (region, view) = match self.hit_test(px, py) {
@@ -1976,9 +1963,8 @@ impl State {
             Hit::Rail => {}
             Hit::Splitter(s) => self.drags.splitter = Some(s),
             Hit::Tree(rect) => self.tree_press(rect, px, py),
-            Hit::TreeFilter => self.toggle_empty_dirs(),
-            // The footer beside the toggle: a click there acts on nothing, but it must
-            // not reach the row scrolled beneath the strip.
+            // A click in the footer acts on nothing, but it must not reach the row
+            // scrolled beneath the strip.
             Hit::TreeFooter => {}
             Hit::Editor(i, rect) => {
                 // A press in a diff review just focuses its pane (so the keyboard
@@ -2233,29 +2219,6 @@ impl State {
         self.hovered_tab = None;
         self.hovered_create = None;
         self.focus_pane(g);
-        self.save_session();
-    }
-
-    /// The footer toggle: list, or hide, the folders with no notes beneath them. The
-    /// choice is the vault's, so it is remembered per vault. Rebuilding the tree
-    /// renumbers its rows, so the active row is followed by path across the rebuild
-    /// rather than by index; a row the filter just hid stops being active.
-    pub(super) fn toggle_empty_dirs(&mut self) {
-        let selected = self
-            .tree
-            .selected
-            .and_then(|i| self.tree.rows().get(i))
-            .map(|row| row.path.clone());
-        let Some(tree) = &mut self.tree.tree else {
-            return;
-        };
-        let show = !tree.show_empty_dirs();
-        tree.set_show_empty_dirs(show);
-        self.vault_prefs.set_show_empty_dirs(tree.root(), show);
-        self.tree.selected = selected.and_then(|path| self.tree.index_of(&path));
-        self.tree.hovered = None;
-        self.reveal_tree_selection();
-        self.dirty = true;
         self.save_session();
     }
 

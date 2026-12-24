@@ -38,15 +38,14 @@ pub struct Pending {
 }
 
 /// The vault's index and which of its folders are open. The flattened rows are
-/// rebuilt whenever the index, the expansion set or the folder filter changes; the
-/// pane reads them each frame.
+/// rebuilt whenever the index or the expansion set changes; the pane reads them each
+/// frame.
 pub struct Tree {
     index: Index,
     expanded: BTreeSet<PathBuf>,
     show_empty_dirs: bool,
-    /// Folders made through the tree since it was rooted or filtered, listed even
-    /// while the filter hides empty folders, so a new folder has a row to put a
-    /// note in.
+    /// Folders made through the tree since it was rooted, listed even while the
+    /// filter hides empty folders, so a new folder has a row to put a note in.
     made: BTreeSet<PathBuf>,
     pending: Option<Pending>,
     rows: Vec<Row>,
@@ -63,8 +62,8 @@ struct View<'a> {
 }
 
 impl Tree {
-    /// A tree over the vault index with expanded folders open and the folder filter
-    /// in show_empty_dirs (both as restored from the session).
+    /// A tree over the vault index with expanded folders open. show_empty_dirs is
+    /// whether folders with no note beneath them are listed.
     pub fn new(index: Index, expanded: BTreeSet<PathBuf>, show_empty_dirs: bool) -> Self {
         let mut tree = Self {
             index,
@@ -127,21 +126,6 @@ impl Tree {
     /// Whether path is an open folder.
     pub fn is_expanded(&self, path: &Path) -> bool {
         self.expanded.contains(path)
-    }
-
-    /// Whether folders with no note beneath them are listed.
-    pub fn show_empty_dirs(&self) -> bool {
-        self.show_empty_dirs
-    }
-
-    /// List (or hide) the folders that hold no note, and re-flatten. A folder made
-    /// through the tree is held to the filter again from here on.
-    pub fn set_show_empty_dirs(&mut self, show: bool) {
-        if self.show_empty_dirs != show {
-            self.show_empty_dirs = show;
-            self.made.clear();
-            self.rebuild();
-        }
     }
 
     /// Toggle a folder open/closed and re-flatten. A no-op on files.
@@ -798,18 +782,6 @@ mod tests {
     }
 
     #[test]
-    fn toggling_the_filter_relists_the_empty_folders() {
-        let fx = Fixture::new("relist");
-        let mut tree = tree_at(&fx.0);
-        assert!(tree.show_empty_dirs());
-        tree.set_show_empty_dirs(false);
-        assert!(!tree.show_empty_dirs());
-        assert_eq!(names(&tree), ["alpha", "readme"]);
-        tree.set_show_empty_dirs(true);
-        assert_eq!(names(&tree), ["alpha", "zeta", "readme"]);
-    }
-
-    #[test]
     fn a_hidden_note_does_not_keep_its_folder() {
         let fx = Fixture::new("hidden_note");
         // The tree never lists a dotfile, so a folder holding only one is empty as
@@ -1198,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_made_under_the_filter_stays_listed_until_the_filter_changes() {
+    fn a_folder_made_under_the_filter_stays_listed_until_the_vault_is_opened_again() {
         let fx = Fixture::new("made_filtered");
         let mut tree = Tree::new(crate::index::read(&fx.0), BTreeSet::new(), false);
         let path = EntryEdit::NewFolder {
@@ -1210,9 +1182,8 @@ mod tests {
         tree.reveal(&path, true);
         // Empty, yet listed, so it has a row to put a note in.
         assert_eq!(names(&tree), ["alpha", "drafts", "readme"]);
-        // Showing every folder and hiding them again holds it to the filter.
-        tree.set_show_empty_dirs(true);
-        tree.set_show_empty_dirs(false);
+        // The next tree over the vault holds it to the filter.
+        let tree = Tree::new(crate::index::read(&fx.0), BTreeSet::new(), false);
         assert_eq!(names(&tree), ["alpha", "readme"]);
     }
 

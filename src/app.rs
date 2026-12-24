@@ -667,6 +667,9 @@ struct State {
     /// Whether the primary selection is used (config primary_selection). Off, it is
     /// never bound, so nothing is offered and a middle click has nothing to paste.
     primary_selection: bool,
+    /// Whether the file tree lists folders holding no note anywhere beneath them
+    /// (config folders_without_notes).
+    folders_without_notes: bool,
     /// Whether the context menu offers AI transforms over a selection (config `ai`).
     ai_enabled: bool,
     /// The command-line backend the AI actions run through (config `ai provider`).
@@ -1043,16 +1046,12 @@ impl State {
         let editor_a = restore_group(&panes[0].tabs, panes[0].active as usize, root.as_deref(), 0);
         let editor_b = restore_group(&panes[1].tabs, panes[1].active as usize, root.as_deref(), 1);
 
-        // The folder filter belongs to the vault, not the window: each vault reopens
-        // showing what it showed last, and a vault seen for the first time lists
-        // every folder.
         let model = layout.map(|layout| {
-            let show_empty_dirs = session.vaults.show_empty_dirs(&layout.root);
             let expanded: BTreeSet<PathBuf> = layout.expanded.into_iter().collect();
             tree::Tree::new(
                 Index::new(layout.root, Caps::VAULT),
                 expanded,
-                show_empty_dirs,
+                config.folders_without_notes,
             )
         });
         let tree = TreePane {
@@ -1062,7 +1061,6 @@ impl State {
             scrollbar: Scrollbar::default(),
             hovered: None,
             selected: None,
-            filter_hovered: false,
             naming: None,
             clicks: ClickChain::new(),
             notice: None,
@@ -1112,6 +1110,7 @@ impl State {
             bakes: 0,
             vault_pass: VaultPass::default(),
             primary_selection: config.primary_selection,
+            folders_without_notes: config.folders_without_notes,
             ai_enabled: config.ai.enabled,
             ai_provider: config.ai.provider,
             ai_jobs: lane::ai::Running::default(),
@@ -1661,7 +1660,6 @@ impl State {
                 }
             }
         }
-        let show_empty_dirs = self.vault_prefs.show_empty_dirs(&root);
         let (scale, body_size) = (self.scale(), self.body_size);
         let now = Instant::now();
         for (g, pane) in layout.panes.iter().enumerate() {
@@ -1702,7 +1700,7 @@ impl State {
         self.tree.tree = Some(tree::Tree::new(
             Index::new(root, Caps::VAULT),
             layout.expanded.iter().cloned().collect(),
-            show_empty_dirs,
+            self.folders_without_notes,
         ));
         self.tree.scroll_y = 0;
         self.tree.selected = None;

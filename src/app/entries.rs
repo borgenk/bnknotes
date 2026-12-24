@@ -720,7 +720,6 @@ mod tests {
             scrollbar: crate::platform::scroll::Scrollbar::hidden(),
             hovered: None,
             selected: None,
-            filter_hovered: false,
             naming: None,
             clicks: crate::pane::ClickChain::new(),
             notice: None,

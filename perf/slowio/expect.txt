@@ -12,8 +12,6 @@
 0	type 12 characters
 0	autosave after typing
 0	save with Ctrl+S
-0	tree filter off (hide folders without notes)
-0	tree filter on
 0	vault search: Ctrl+Shift+F and type
 0	vault search: close
 0	outside: new note in an open folder

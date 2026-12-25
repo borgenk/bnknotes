@@ -26,6 +26,7 @@ use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
 use crate::config::{self, CaretConfig, IconKeys, Vault, VaultKind, vault_name};
 use crate::confirm::{self, Choice, Confirm, Subject};
+use crate::header::{self, HeaderLayout, HeaderPart, HeaderView, NotePath, push_header};
 use crate::history::{History, Led, Way};
 use crate::icon::ChipPx;
 use crate::index::{Caps, Cut, Index, Progress};
@@ -719,6 +720,8 @@ struct State {
     /// What the pointer is over in a tab strip (a tab, its close glyph, or the
     /// new-tab button), for the hover highlights; `None` when off every strip.
     hovered_tab: Option<TabHover>,
+    /// The header's button under the pointer, if any.
+    hovered_header: Option<HeaderPart>,
     /// The pane whose Create note button the pointer is on.
     hovered_create: Option<usize>,
     /// Each pane's horizontal tab-strip scroll, in device pixels, when its tabs
@@ -914,6 +917,25 @@ fn autosave_deadline(
     current
 }
 
+/// The rail's vaults the window can go to, each with its place in the rail: all but
+/// `active`.
+fn other_vaults(vaults: &[Vault], active: Option<usize>) -> impl Iterator<Item = (usize, &Vault)> {
+    vaults
+        .iter()
+        .enumerate()
+        .filter(move |(i, _)| Some(*i) != active)
+}
+
+/// The header's list of vaults to switch to, in the rail's order.
+fn vault_choices(vaults: &[Vault], active: Option<usize>) -> Vec<MenuItem> {
+    other_vaults(vaults, active)
+        .map(|(i, vault)| MenuItem {
+            label: vault_name(&vault.path).to_string(),
+            action: MenuAction::SwitchVault(i),
+        })
+        .collect()
+}
+
 /// The rail's vaults as palette rows, `active` left out: a row that goes where the
 /// window already is would do nothing.
 ///
@@ -921,10 +943,7 @@ fn autosave_deadline(
 /// and pressing Enter is "back to where I just was". The rest hold the rail's order,
 /// which is the order the chips were dragged into.
 fn vault_rows(vaults: &[Vault], active: Option<usize>, last: Option<&Path>) -> Vec<PaletteRow> {
-    let mut rows: Vec<(bool, PaletteRow)> = vaults
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| Some(*i) != active)
+    let mut rows: Vec<(bool, PaletteRow)> = other_vaults(vaults, active)
         .map(|(i, vault)| {
             // A vault's name is the last component of its path, the same name the
             // chip takes its initials from.
@@ -1137,6 +1156,7 @@ impl State {
                 Focus::Tree => 0,
             },
             hovered_tab: None,
+            hovered_header: None,
             hovered_create: None,
             tab_scroll: [0, 0],
             tab_clicks: ClickChain::new(),
@@ -1228,13 +1248,14 @@ impl State {
         self.vaults.iter().position(|v| v.path == root)
     }
 
-    /// The current column layout for this window size, below the top bar. A diff review
-    /// solos its pane (see [`Self::diff_solo`]), hiding the sidebar and the other pane so
-    /// the two diff columns get the full width.
+    /// The current column layout for this window size, below the header and the top
+    /// bar. A diff review solos its pane (see [`Self::diff_solo`]), hiding the other
+    /// pane so the two diff columns get its width.
     fn columns(&self) -> Columns {
         self.panes.columns(
             self.width as i32,
             self.height as i32,
+            self.header_h(),
             self.top_bar_h(),
             self.scale(),
             self.diff_solo(),
@@ -1247,6 +1268,11 @@ impl State {
     /// rejected.
     fn diff_solo(&self) -> Option<usize> {
         (0..self.editors.len()).find(|&i| self.editors[i].active_is_diff())
+    }
+
+    /// The header's device-pixel height at the current body size and scale.
+    fn header_h(&self) -> i32 {
+        header::height(self.fonts.metrics(self.body_size), self.scale())
     }
 
     /// The top bar's device-pixel height at the current body size and scale.
@@ -1879,6 +1905,16 @@ impl State {
         self.dirty = true;
     }
 
+    /// Open the header's list of vaults, under the button that names this one.
+    pub(super) fn open_vault_choices(&mut self) {
+        let items = vault_choices(&self.vaults, self.active_vault());
+        let at = HeaderLayout::new(&self.columns(), self.scale()).menu_at();
+        if let Some(at) = at.filter(|_| !items.is_empty()) {
+            self.menu = Some(Menu::new(items, at));
+        }
+        self.dirty = true;
+    }
+
     /// What a right-click at (px, py) offers, by what is under it. A spot with no
     /// actions of its own offers nothing, and so opens no menu.
     fn menu_items_at(&mut self, px: f32, py: f32) -> Vec<MenuItem> {
@@ -2275,6 +2311,7 @@ impl State {
     pub(super) fn run_menu_action(&mut self, action: MenuAction) {
         self.close_menu();
         match action {
+            MenuAction::SwitchVault(i) => self.switch_vault(i),
             MenuAction::SaveVault(i) => self.save_vault(i),
             MenuAction::PasteIcon(i) => self.paste_icon(i),
             MenuAction::ClearIcon(i) => self.clear_icon(i),
@@ -3114,7 +3151,6 @@ impl State {
                     vault: d.vault,
                     top: (self.pointer_y - d.grab_dy as f32).round() as i32,
                 }),
-                beside_pane: cols.tree.is_none(),
             },
         );
         let mut tree_field_drawn = false;
@@ -3307,9 +3343,9 @@ impl State {
                 push_splitter(&mut list, s, left, scale);
             }
         }
-        // The top bar: the active vault's name above the sidebar and a tab strip
-        // above each pane. Drawn last; it occupies the reserved strip above every
-        // column, and curves the panes' top corners over what they drew.
+        // The top bar, a tab strip above each pane, and the header above it and the
+        // sidebar. Drawn last, over what scrolled past the columns' tops, and the bar
+        // curves the panes' top corners over what they drew.
         let top = self.top_bar_h();
         if top > 0 {
             let bar = cols.bar;
@@ -3337,20 +3373,25 @@ impl State {
                 })
             };
             let ctx = BarCtx::new(&self.fonts, scale, self.body_size);
-            // The vault label sits above the sidebar, sharing the tree column's
-            // x-span; when the sidebar is hidden, or no vault is open, there is no
-            // vault region.
-            let vault = cols.tree.zip(self.tree.root()).map(|(t, root)| {
-                let region = Rect {
-                    x: t.x,
-                    y: 0,
-                    w: t.w,
-                    h: top,
-                };
-                (region, vault_name(root))
-            });
             let strips = [strip(0), strip(1)];
-            push_top_bar(&mut list, &ctx, bar, vault, strips, splitter_rects);
+            push_top_bar(&mut list, &ctx, bar, strips, splitter_rects);
+            let shown = &self.editors[self.last_editor];
+            let tab = views[self.last_editor]
+                .get(shown.active_index())
+                .map(|tab| (tab.label, shown.path.as_deref()));
+            let root = self.tree.root();
+            let vault = root.map(vault_name);
+            // The path names the vault while the sidebar, and the button over it that
+            // does, is folded away.
+            let unnamed = vault.filter(|_| cols.tree.is_none());
+            let header = HeaderView {
+                layout: HeaderLayout::new(&cols, scale),
+                vault,
+                selectable: other_vaults(&self.vaults, active_vault).next().is_some(),
+                hovered: self.hovered_header,
+                note: NotePath::new(tab, root, unnamed),
+            };
+            push_header(&mut list, &ctx, &header);
         }
         // Why a name or a move was refused floats over the rows below the one it
         // concerns, and may reach past the sidebar over the splitter and into the
@@ -4801,7 +4842,26 @@ mod tests {
         rows.iter().map(|r| r.label.as_str()).collect()
     }
 
-    /// A result of `n` hits, `truncated` or not, which is all the note reads.
+    #[test]
+    fn the_header_lists_the_other_vaults_by_their_place_in_the_rail() {
+        let v = vaults(&["/home/user/notes", "/home/user/work", "/home/user/wiki"]);
+        let listed = |active: Option<usize>| -> Vec<(String, MenuAction)> {
+            vault_choices(&v, active)
+                .into_iter()
+                .map(|item| (item.label, item.action))
+                .collect()
+        };
+        assert_eq!(
+            listed(Some(1)),
+            [
+                ("notes".to_string(), MenuAction::SwitchVault(0)),
+                ("wiki".to_string(), MenuAction::SwitchVault(2)),
+            ]
+        );
+        assert_eq!(listed(None).len(), 3, "with no vault open, every one");
+        assert!(vault_choices(&v[..1], Some(0)).is_empty());
+    }
+
     #[test]
     fn vault_rows_leave_out_the_vault_the_window_is_already_at() {
         let v = vaults(&["/home/user/notes", "/home/user/work", "/home/user/wiki"]);

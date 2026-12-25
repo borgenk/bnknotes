@@ -18,13 +18,15 @@ use crate::platform::freetype::{FontStyle, Fonts};
 use crate::platform::geom::Rect;
 use crate::platform::shape;
 use crate::scale::Scale;
-use crate::theme::{MENU_ITEM_PAD_X, MENU_ITEM_VPAD, MENU_PAD};
+use crate::theme::{MENU_ITEM_PAD_X, MENU_ITEM_VPAD, MENU_MIN_WIDTH, MENU_PAD};
 use crate::tree::EntryEdit;
 
 /// What a menu item does when it is clicked. The action names its subject, so a
 /// menu holds everything needed to act on the thing it was opened over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuAction {
+    /// Switch the window to rail vault `i`.
+    SwitchVault(usize),
     /// Save rail vault `i` into the config file, so it is a vault at every launch.
     SaveVault(usize),
     /// Put the clipboard's picture on rail vault `i`'s chip.
@@ -109,8 +111,8 @@ impl Menu {
     }
 
     /// Where the menu lands in a `window`-sized window: the panel at the click
-    /// point, sized to its widest label, and pushed back inside the window when the
-    /// click was too near an edge for it to fit.
+    /// point, sized to its widest label but never narrower than the minimum, and pushed
+    /// back inside the window when the click was too near an edge for it to fit.
     pub fn layout(
         &self,
         fonts: &Fonts,
@@ -128,7 +130,7 @@ impl Menu {
             .max()
             .unwrap_or(0);
         let item_h = m.ascent + m.descent + 2 * scale.px(MENU_ITEM_VPAD);
-        let w = widest + 2 * scale.px(MENU_ITEM_PAD_X) + 2 * pad;
+        let w = (widest + 2 * scale.px(MENU_ITEM_PAD_X) + 2 * pad).max(scale.px(MENU_MIN_WIDTH));
         let h = item_h * self.items.len() as i32 + 2 * pad;
 
         // Shift, rather than flip, a menu that would hang off an edge: the panel is
@@ -303,6 +305,33 @@ mod tests {
         let text = shape::text_advance(face, "Save as vault").ceil() as i32;
         assert!(l.item_rect(0).w > text);
         assert!(l.panel.w > l.item_rect(0).w);
+    }
+
+    #[test]
+    fn a_menu_of_short_labels_keeps_the_minimum_width_and_a_long_one_outgrows_it() {
+        let fonts = test_fonts();
+        let of = |label: &str, scale: Scale| {
+            let item = MenuItem {
+                label: label.to_string(),
+                action: MenuAction::SwitchVault(0),
+            };
+            let menu = Menu::new(vec![item], (100, 100));
+            menu.layout(&fonts, crate::theme::FONT_SIZE, scale, (2000, 800))
+        };
+        for scale in [Scale::ONE, Scale::from_120(240)] {
+            let short = of("Work", scale);
+            assert_eq!(short.panel.w, scale.px(MENU_MIN_WIDTH));
+            // The whole row is the item, not only the part under its label.
+            let row = short.item_rect(0);
+            assert_eq!(
+                short.item_at((row.x + row.w - 1) as f32, row.y as f32),
+                Some(0)
+            );
+        }
+        let label = "A vault with a name longer than most of them";
+        let face = fonts.face(crate::theme::FONT_SIZE, FontStyle::Regular);
+        let text = shape::text_advance(face, label).ceil() as i32;
+        assert!(of(label, Scale::ONE).item_rect(0).w > text);
     }
 
     #[test]

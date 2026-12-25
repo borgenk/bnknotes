@@ -37,14 +37,14 @@ use crate::theme::{
     FIND_BG, FIND_ERROR_COLOR, FIND_MATCH_COLOR, FIND_TICK_COLOR, FOREGROUND, HEADING_COLORS,
     IMAGE_BORDER_COLOR, IMAGE_BORDER_THICKNESS, IMAGE_BUTTON_BG, IMAGE_BUTTON_RADIUS,
     IMAGE_VIEW_BG, IMAGE_VIEW_PAD, LINK_COLOR, MARGIN, MARKER_COLOR, MENU_BG, MENU_BORDER,
-    MENU_BORDER_W, MENU_HOVER_BG, MENU_ITEM_PAD_X, MENU_ITEM_RADIUS, MENU_RADIUS, MENU_TEXT,
-    PALETTE_BG, PALETTE_BORDER, PALETTE_BORDER_W, PALETTE_HINT, PALETTE_MATCH, PALETTE_RADIUS,
-    PALETTE_ROW_PAD_X, PALETTE_ROW_RADIUS, PALETTE_SELECTED_BG, PALETTE_TEXT, PANE_STATUS_TEXT,
-    PANEL_SELECTION_COLOR, QUOTE_BAR_COLOR, QUOTE_BAR_WIDTH, RAIL_BG, RAIL_GAP, RAIL_HOVER_INK,
-    RAIL_HOVER_LIFT, RAIL_INK_DARK, RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_SWELL,
-    RAIL_TEMP_RING, RULE_COLOR, RULE_THICKNESS, SCROLL_INK, SCROLL_INSET, SCROLL_MIN_THUMB,
-    SCROLL_NEAR, SCROLL_THIN, SCROLL_THUMB_COVER, SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER,
-    SCROLL_WIDE, SELECTION_COLOR, SELECTION_RADIUS, SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT,
+    MENU_BORDER_W, MENU_ITEM_PAD_X, MENU_RADIUS, MENU_TEXT, PALETTE_BG, PALETTE_BORDER,
+    PALETTE_BORDER_W, PALETTE_HINT, PALETTE_MATCH, PALETTE_RADIUS, PALETTE_ROW_PAD_X,
+    PALETTE_ROW_RADIUS, PALETTE_SELECTED_BG, PALETTE_TEXT, PANE_STATUS_TEXT, PANEL_SELECTION_COLOR,
+    QUOTE_BAR_COLOR, QUOTE_BAR_WIDTH, RAIL_BG, RAIL_GAP, RAIL_HOVER_INK, RAIL_HOVER_LIFT,
+    RAIL_INK_DARK, RAIL_INK_LIGHT, RAIL_PAD, RAIL_RADIUS, RAIL_SWELL, RAIL_TEMP_RING, RULE_COLOR,
+    RULE_THICKNESS, SCROLL_INK, SCROLL_INSET, SCROLL_MIN_THUMB, SCROLL_NEAR, SCROLL_THIN,
+    SCROLL_THUMB_COVER, SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER, SCROLL_WIDE,
+    SELECTION_COLOR, SELECTION_RADIUS, SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT,
     TAB_BUTTON_HOVER_COVER, TAB_BUTTON_HOVER_INK, TAB_BUTTON_RADIUS, TAB_CLOSE_EDGE, TAB_CLOSE_GAP,
     TAB_CLOSE_W, TAB_HOVER_BG, TAB_HOVER_INSET, TAB_HOVER_RADIUS, TAB_INACTIVE_TEXT,
     TAB_LABEL_FADE, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W, TAB_RADIUS,
@@ -53,7 +53,6 @@ use crate::theme::{
     TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X,
     TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT, TREE_MARKER_COLOR,
     TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS, TREE_TEXT_COLOR,
-    VAULT_PAD_X,
 };
 
 /// The per-frame inputs [`build_display_list`] needs beyond the layout itself:
@@ -147,7 +146,7 @@ impl FindPaint<'_> {
 /// where `end` is the pen x after the run (its drawn width). The damage bounds are
 /// the run's box padded for glyph ink that overhangs the advance, so a diff or a
 /// clip never shears a glyph's edge.
-fn text_cmd(
+pub(crate) fn text_cmd(
     face: FaceKey,
     x: i32,
     baseline: i32,
@@ -546,8 +545,6 @@ pub(crate) struct RailView<'a> {
     pub vaults: &'a [Vault],
     pub hovered: Option<usize>,
     pub drag: Option<RailDragView>,
-    /// Whether the rail stands right beside a pane, the sidebar being hidden.
-    pub beside_pane: bool,
 }
 
 /// The place a chip dropped at pointer `py` lands, given the chips' resting slots:
@@ -575,10 +572,10 @@ pub(crate) fn rail_drop_index(
 }
 
 /// Draw the vault rail into its full-height column: a background a shade below the
-/// sidebar's and one chip per vault in `chips`, the rail below the top bar, so the
-/// first chip starts on the line the tree and the pane text do. A line runs down its
-/// right edge only beside a pane, whose outline it is. The chip carries the vault's
-/// color and initials, solid for a saved vault and an outline for a temporary one.
+/// sidebar's and one chip per vault in `chips`, the rail below the header, so the
+/// first chip starts on the line the tree does. The darker background is what parts it
+/// from the column beside it, with no line. The chip carries the vault's color and
+/// initials, solid for a saved vault and an outline for a temporary one.
 /// The pointer lifts a chip's fill; the active vault's chip is larger than the rest,
 /// so a chip's color says which vault it is and nothing about its state.
 ///
@@ -598,17 +595,6 @@ pub(crate) fn push_rail(
         rect: rail,
         color: RAIL_BG,
     });
-    if view.beside_pane {
-        let divider = scale.px(1).max(1);
-        list.push(DrawCmd::Fill {
-            rect: Rect {
-                x: rail.x + rail.w - divider,
-                w: divider,
-                ..rail
-            },
-            color: SPLITTER_COLOR,
-        });
-    }
     let dragged = view.drag.map(|d| d.vault);
     let mut lifted = None;
     for (i, chip) in rail_buttons(chips, vaults.len(), scale) {
@@ -993,12 +979,7 @@ pub(crate) fn push_menu(list: &mut DisplayList, ctx: &BarCtx, menu: &Menu, layou
     for (i, item) in menu.items().iter().enumerate() {
         let row = layout.item_rect(i);
         if menu.hovered() == Some(i) {
-            list.push(DrawCmd::RoundRect {
-                rect: row,
-                color: MENU_HOVER_BG,
-                radius: scale.px(MENU_ITEM_RADIUS),
-                corners: display::RoundedCorners::ALL,
-            });
+            push_button_light(list, ctx, row, MENU_BG);
         }
         let x = row.x + scale.px(MENU_ITEM_PAD_X);
         let w = shape::text_advance(face, &item.label) as i32;
@@ -1625,6 +1606,12 @@ pub(crate) fn tree_font_size(body_size: u32) -> u32 {
     (body_size * 9 + 5) / 10
 }
 
+/// The header's text size, a step below the sidebar's: four fifths of the body size,
+/// rounded to the nearest pixel.
+pub(crate) fn header_font_size(body_size: u32) -> u32 {
+    (body_size * 8 + 5) / 10
+}
+
 /// The metrics the sidebar lays out in. Its rows, its footer, and the hit-testing
 /// all measure against these, so a click lands on the row it looks like.
 pub(crate) fn tree_metrics(fonts: &Fonts, body_size: u32) -> Metrics {
@@ -1632,13 +1619,14 @@ pub(crate) fn tree_metrics(fonts: &Fonts, body_size: u32) -> Metrics {
 }
 
 /// Every pixel size the editor opens a face at: the markdown styles' sizes plus the
-/// sidebar's. A size that was never opened falls back to the body face, so the
-/// sidebar's has to be in the set handed to [`Fonts`].
+/// sidebar's and the header's. A size that was never opened falls back to the body
+/// face, so theirs have to be in the set handed to [`Fonts`].
 pub(crate) fn font_sizes(body_size: u32) -> Vec<u32> {
     let mut sizes = markdown::all_sizes(body_size);
-    let tree = tree_font_size(body_size);
-    if !sizes.contains(&tree) {
-        sizes.push(tree);
+    for size in [tree_font_size(body_size), header_font_size(body_size)] {
+        if !sizes.contains(&size) {
+            sizes.push(size);
+        }
     }
     sizes
 }
@@ -2408,7 +2396,7 @@ pub(crate) fn top_bar_height(m: Metrics, scale: Scale) -> i32 {
 
 /// One tab's geometry within a strip, index-aligned with the strip's tabs and shared
 /// by the painter and the pointer hit-testing. The slot is the strip's full height,
-/// so a press at the window's top edge, above the drawn tab, still lands on it.
+/// so a press at the strip's top edge, above the drawn tab, still lands on it.
 #[derive(Clone, Copy)]
 pub(crate) struct TabHit {
     pub rect: Rect,
@@ -2442,7 +2430,7 @@ pub(crate) struct TabDragView {
 }
 
 /// The part of the bar's height a tab is drawn in: `rect` below the gap that keeps
-/// the tabs clear of the window's top edge. The labels and the buttons center in it.
+/// the tabs clear of the header. The labels and the buttons center in it.
 fn tab_band(rect: Rect, scale: Scale) -> Rect {
     let gap = scale.px(TAB_TOP_GAP).min(rect.h);
     Rect {
@@ -2543,7 +2531,7 @@ pub(crate) fn new_tab_button_rect(strip: Rect, layout: TabLayout, scale: Scale) 
 
 /// Truncate `label` with a trailing ellipsis until it fits `max_w` pixels in
 /// `face`; a label that already fits is borrowed through unchanged.
-fn fit_label<'a>(face: &Face, label: &'a str, max_w: i32) -> Cow<'a, str> {
+pub(crate) fn fit_label<'a>(face: &Face, label: &'a str, max_w: i32) -> Cow<'a, str> {
     if shape::text_advance(face, label) as i32 <= max_w {
         return Cow::Borrowed(label);
     }
@@ -2619,14 +2607,13 @@ pub(crate) fn tab_drop_index(tabs: &[TabHit], dragged: Option<usize>, px: f32) -
     target
 }
 
-/// The shared drawing context for the chrome's helpers, the top bar and the vault
-/// rail: the fonts, display scale, and body size everything in them is measured and
-/// drawn at. Bundled so the helpers thread one context instead of three parallel
-/// arguments.
+/// The shared drawing context for the chrome's helpers, the header, the top bar and
+/// the vault rail: the fonts, display scale, and body size everything in them is
+/// measured and drawn at. Bundled so the helpers thread one context.
 pub(crate) struct BarCtx<'a> {
-    fonts: &'a Fonts,
-    scale: Scale,
-    body_size: u32,
+    pub(crate) fonts: &'a Fonts,
+    pub(crate) scale: Scale,
+    pub(crate) body_size: u32,
 }
 
 impl<'a> BarCtx<'a> {
@@ -2638,7 +2625,7 @@ impl<'a> BarCtx<'a> {
         }
     }
 
-    fn metrics(&self) -> Metrics {
+    pub(crate) fn metrics(&self) -> Metrics {
         self.fonts.metrics(self.body_size)
     }
 
@@ -2657,18 +2644,16 @@ impl<'a> BarCtx<'a> {
     }
 }
 
-/// Draw the top bar: the vault label above the sidebar, a line along the panes'
-/// tops, and each pane's tab strip. The active tab shares its pane's background and
-/// outline, and no line parts the bar from the sidebar, so the panes stand out.
+/// Draw the top bar: a line along the panes' tops, and each pane's tab strip. The
+/// active tab shares its pane's background and outline, and no line parts the bar
+/// from the sidebar, so the panes stand out.
 pub(crate) fn push_top_bar(
     list: &mut DisplayList,
     ctx: &BarCtx,
     bar: Rect,
-    vault: Option<(Rect, &str)>,
     strips: [Option<TabStrip>; 2],
     splitters: [Option<Rect>; 2],
 ) {
-    let m = ctx.metrics();
     list.push(DrawCmd::Fill {
         rect: bar,
         color: TOP_BAR_BG,
@@ -2689,31 +2674,8 @@ pub(crate) fn push_top_bar(
     for splitter in splitters.into_iter().flatten() {
         push_pane_corners(list, ctx.scale, bar, &strips, splitter);
     }
-    if let Some((vrect, name)) = vault {
-        let vrect = tab_band(vrect, ctx.scale);
-        let x = vrect.x + ctx.scale.px(VAULT_PAD_X);
-        let right = vrect.x + vrect.w - ctx.scale.px(VAULT_PAD_X);
-        let baseline = vrect.y + (vrect.h - (m.ascent + m.descent)) / 2 + m.ascent;
-        let fitted = fit_label(
-            ctx.fonts.face(ctx.body_size, FontStyle::Bold),
-            name,
-            (right - x).max(0),
-        );
-        list.push(text_cmd(
-            FaceKey::Prose {
-                size: ctx.body_size,
-                style: FontStyle::Bold,
-            },
-            x,
-            baseline,
-            right,
-            FOREGROUND,
-            fitted.into_owned(),
-            m,
-        ));
-    }
     for strip in strips.into_iter().flatten() {
-        push_tab_strip(list, ctx, &strip);
+        push_tab_strip(list, ctx, &strip, bar.x);
     }
 }
 
@@ -2780,7 +2742,7 @@ fn push_pane_corners(
 }
 
 /// The light behind a button of the bar under the pointer, over the surface `behind`.
-fn push_button_light(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, behind: u32) {
+pub(crate) fn push_button_light(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, behind: u32) {
     list.push(DrawCmd::RoundRect {
         rect,
         color: pixel::tint(behind, TAB_BUTTON_HOVER_INK, TAB_BUTTON_HOVER_COVER),
@@ -2871,8 +2833,8 @@ fn joined_tab_x(strip: &TabStrip, scale: Scale) -> Option<i32> {
 /// Draw one pane's tabs and its new-tab button (see [`push_top_bar`]). The tabs
 /// are scissored to the viewport `[strip.x, viewport_right)`, so a scrolled run
 /// slides under the strip's edges and the pinned + button; a tab fully outside it
-/// is skipped.
-fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
+/// is skipped. `bar_x` is the bar's left edge.
+fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip, bar_x: i32) {
     let scale = ctx.scale;
     let layout = tab_layout(strip.rect, strip.tabs, scale);
     let tabs = tab_rects(strip.rect, strip.tabs, scale, strip.scroll_x);
@@ -2926,6 +2888,7 @@ fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
             hovered,
             strip.close_hover == Some(i),
             clip,
+            bar_x,
         );
     }
     // Tabs that go under the lane's right edge are cut there, so a line marks it.
@@ -2973,19 +2936,23 @@ fn push_tab_strip(list: &mut DisplayList, ctx: &BarCtx, strip: &TabStrip) {
             false,
             false,
             [strip.rect.x, strip.rect.x + strip.rect.w],
+            bar_x,
         );
     }
 }
 
 /// Draw the active tab over its slot `rect`, open at the bottom and curving out into
 /// the pane's top line where there is room. Its left line sits just outside the slot,
-/// on the pane's divider for the first tab. A side under `clip`'s edge is cut straight.
-fn push_joined_tab(list: &mut DisplayList, scale: Scale, rect: Rect, clip: [i32; 2]) {
+/// on the pane's divider for the first tab. A side under `clip`'s edge is cut straight,
+/// and so is the left one where the pane has no divider and starts at the bar's own
+/// edge, `bar_x`.
+fn push_joined_tab(list: &mut DisplayList, scale: Scale, rect: Rect, clip: [i32; 2], bar_x: i32) {
     let line = scale.px(1).max(1);
     let radius = scale.px(TAB_RADIUS);
     let band = tab_band(rect, scale);
     let (left, right) = (rect.x - line, rect.x + rect.w);
-    let (cut_left, cut_right) = (rect.x < clip[0], right > clip[1]);
+    let cut_left = rect.x < clip[0] || left < bar_x;
+    let cut_right = right > clip[1];
     let x0 = if cut_left { clip[0] } else { left };
     let x1 = right.min(clip[1]);
     let corners = display::RoundedCorners {
@@ -3095,12 +3062,13 @@ fn push_tab_body(
     hovered: bool,
     close_hover: bool,
     clip: [i32; 2],
+    bar_x: i32,
 ) {
     let scale = ctx.scale;
     let m = ctx.metrics();
     let pad = scale.px(TAB_PAD_X);
     if active {
-        push_joined_tab(list, scale, tab.rect, clip);
+        push_joined_tab(list, scale, tab.rect, clip, bar_x);
     } else if hovered {
         push_hovered_tab(list, scale, tab.rect, clip);
     }
@@ -5652,7 +5620,6 @@ mod tests {
                 vaults: &vaults,
                 hovered: None,
                 drag: Some(RailDragView { vault: 0, top: 400 }),
-                beside_pane: false,
             },
         );
         // Two chips at rest (1 and 2), then the dragged one last, at the pointer and
@@ -5693,7 +5660,6 @@ mod tests {
                         vaults: &vaults,
                         hovered: None,
                         drag: None,
-                        beside_pane: false,
                     },
                 );
                 chip_bodies(&list)
@@ -5743,7 +5709,6 @@ mod tests {
                     vaults: &vaults,
                     hovered: None,
                     drag: Some(RailDragView { vault: 0, top }),
-                    beside_pane: false,
                 },
             );
             let drawn = list
@@ -5758,45 +5723,6 @@ mod tests {
                 expect_within,
                 "a chip dragged to {top} stays in the rail"
             );
-        }
-    }
-
-    #[test]
-    fn the_rail_has_a_line_only_beside_a_pane() {
-        // The first tab's left side and the pane's own edge are this line while the
-        // sidebar is hidden. The sidebar needs none.
-        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
-        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        let vaults = rail_test_vaults();
-        let column = rail(700);
-        for beside_pane in [false, true] {
-            let mut list = Vec::new();
-            push_rail(
-                &mut list,
-                &ctx,
-                column,
-                column,
-                &RailView {
-                    vaults: &vaults,
-                    hovered: None,
-                    drag: None,
-                    beside_pane,
-                },
-            );
-            let lines: Vec<Rect> = list
-                .iter()
-                .filter_map(|cmd| match cmd {
-                    DrawCmd::Fill { rect, color } if *color == SPLITTER_COLOR => Some(*rect),
-                    _ => None,
-                })
-                .collect();
-            let edge = Rect {
-                x: column.x + column.w - 1,
-                w: 1,
-                ..column
-            };
-            let expected = if beside_pane { vec![edge] } else { Vec::new() };
-            assert_eq!(lines, expected, "beside a pane: {beside_pane}");
         }
     }
 
@@ -5833,7 +5759,6 @@ mod tests {
                     vaults: &vaults,
                     hovered,
                     drag: None,
-                    beside_pane: false,
                 },
             );
             let within = |r: Rect, slot: Rect| {
@@ -5874,19 +5799,13 @@ mod tests {
     }
 
     #[test]
-    fn top_bar_draws_vault_label_and_tabs_with_the_active_one_highlighted() {
+    fn top_bar_draws_tabs_with_the_active_one_highlighted() {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
         let top = top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE);
         let bar = Rect {
             x: 0,
             y: 0,
             w: 800,
-            h: top,
-        };
-        let vrect = Rect {
-            x: 0,
-            y: 0,
-            w: 200,
             h: top,
         };
         let strip_rect = Rect {
@@ -5910,7 +5829,7 @@ mod tests {
             }),
             None,
         ];
-        // A splitter divider between the vault region and pane A.
+        // The splitter left of pane A.
         let splitter = Rect {
             x: 200,
             y: top,
@@ -5919,26 +5838,18 @@ mod tests {
         };
         let mut list: DisplayList = Vec::new();
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        push_top_bar(
-            &mut list,
-            &ctx,
-            bar,
-            Some((vrect, "Notes")),
-            strips,
-            [Some(splitter), None],
-        );
+        push_top_bar(&mut list, &ctx, bar, strips, [Some(splitter), None]);
 
         let has_text = |s: &str| {
             list.iter()
                 .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == s))
         };
-        // The strip fill, the vault label, and both tab labels reach the list.
+        // The strip fill and both tab labels reach the list.
         assert!(
             list.iter()
                 .any(|c| matches!(c, DrawCmd::Fill { color, .. } if *color == TOP_BAR_BG)),
             "top bar background"
         );
-        assert!(has_text("Notes"), "vault label");
         assert!(has_text("intro"), "resting tab label");
         assert!(has_text("todo"), "active tab label");
         // The active tab (index 1) opens into the pane: its background covers the line
@@ -6008,7 +5919,7 @@ mod tests {
         ];
         let mut list = DisplayList::new();
         let ctx = BarCtx::new(&fonts, scale, FONT_SIZE);
-        push_top_bar(&mut list, &ctx, bar, None, strips, [Some(splitter), None]);
+        push_top_bar(&mut list, &ctx, bar, strips, [Some(splitter), None]);
         (strip, tab_rects(strip, &tabs, scale, scroll_x), list)
     }
 
@@ -6049,6 +5960,41 @@ mod tests {
             let feet = curves(&list, TAB_ACTIVE_BG);
             assert!(matches!(feet[..], [(BottomLeft, _)]), "{feet:?}");
         }
+    }
+
+    #[test]
+    fn a_first_tab_with_no_divider_beside_it_is_cut_straight_there() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 50,
+            y: 0,
+            w: 650,
+            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+        };
+        let tabs = plain_views(3);
+        let strip = TabStrip {
+            rect,
+            tabs: &tabs,
+            active: 0,
+            hovered: None,
+            close_hover: None,
+            new_hover: false,
+            scroll_x: 0,
+            drag: None,
+        };
+        let mut list = DisplayList::new();
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        push_top_bar(&mut list, &ctx, rect, [Some(strip), None], [None; 2]);
+        // The outline and the fill inside it both start at the bar's edge, so no line
+        // is drawn there or on the column beside it.
+        let layers: Vec<_> = list
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::RoundRect { rect, corners, .. } => Some((rect.x, corners.top_left)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(layers, [(rect.x, false), (rect.x, false)]);
     }
 
     #[test]
@@ -6154,7 +6100,7 @@ mod tests {
             };
             let mut list = DisplayList::new();
             let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-            push_top_bar(&mut list, &ctx, rect, None, [Some(strip), None], [None; 2]);
+            push_top_bar(&mut list, &ctx, rect, [Some(strip), None], [None; 2]);
             list.iter()
                 .find_map(|c| match c {
                     DrawCmd::RoundRect { rect, color, .. } if *rect == button => Some(*color),
@@ -6203,7 +6149,7 @@ mod tests {
         ];
         let mut list: DisplayList = Vec::new();
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        push_top_bar(&mut list, &ctx, strip_rect, None, strips, [None; 2]);
+        push_top_bar(&mut list, &ctx, strip_rect, strips, [None; 2]);
 
         let hits = tab_rects(strip_rect, &tabs, Scale::ONE, 0);
         let inside = |rect: &Rect, host: Rect| {
@@ -6254,7 +6200,7 @@ mod tests {
             ];
             let mut list: DisplayList = Vec::new();
             let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-            push_top_bar(&mut list, &ctx, strip, None, strips, [None; 2]);
+            push_top_bar(&mut list, &ctx, strip, strips, [None; 2]);
             let dots = list.iter().filter_map(|c| match c {
                 DrawCmd::RoundRect { rect, color, .. } if *color == TAB_UNSAVED_COLOR => {
                     Some(*rect)
@@ -6305,7 +6251,7 @@ mod tests {
         ];
         let mut list: DisplayList = Vec::new();
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        push_top_bar(&mut list, &ctx, strip_rect, None, strips, [None; 2]);
+        push_top_bar(&mut list, &ctx, strip_rect, strips, [None; 2]);
 
         let style_of = |label: &str| {
             list.iter().find_map(|c| match c {
@@ -6347,7 +6293,7 @@ mod tests {
             ];
             let mut list: DisplayList = Vec::new();
             let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-            push_top_bar(&mut list, &ctx, strip, None, strips, [None; 2]);
+            push_top_bar(&mut list, &ctx, strip, strips, [None; 2]);
             let thin = (FONT_SIZE as i32 / 14).max(1);
             list.iter()
                 .filter_map(|c| match c {
@@ -6542,7 +6488,7 @@ mod tests {
         };
         let mut list = DisplayList::new();
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
-        push_top_bar(&mut list, &ctx, rect, None, [Some(strip), None], [None; 2]);
+        push_top_bar(&mut list, &ctx, rect, [Some(strip), None], [None; 2]);
         let faded = |label: &str| {
             list.iter().find_map(|c| match c {
                 DrawCmd::Text {
@@ -6595,7 +6541,6 @@ mod tests {
                 w: 700,
                 h: top,
             },
-            None,
             strips,
             [None; 2],
         );
@@ -7579,6 +7524,9 @@ mod tests {
                 font_sizes(body).contains(&tree_font_size(body)),
                 "the sidebar's face is opened, so it never falls back to the body's"
             );
+            // The header's text is a step below that, and opened too.
+            assert!(header_font_size(body) < tree_font_size(body), "body {body}");
+            assert!(font_sizes(body).contains(&header_font_size(body)));
         }
 
         // Every string the sidebar draws (its rows and its footer's line) is in that

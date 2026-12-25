@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 
 use crate::app::clipboard::{PasteMode, PasteTarget};
 use crate::app::primary::selected;
-use crate::app::{State, TabDrag, TabHover, TreeDrag, VaultDrag};
+use crate::app::{State, TabDrag, TabHover, TreeDrag, VaultDrag, other_vaults};
 use crate::confirm::Confirm;
 use crate::find;
+use crate::header::{HeaderLayout, HeaderPart};
 use crate::history::Way;
 use crate::keymap::{self, KeyAction};
 use crate::menu::{Menu, MenuLayout};
@@ -323,11 +324,13 @@ impl State {
         self.end_left_drags(false);
         let lit = self.tree.hovered.is_some()
             || self.hovered_tab.is_some()
+            || self.hovered_header.is_some()
             || self.hovered_create.is_some()
             || self.hovered_vault.is_some();
         self.tree.hovered = None;
         self.hovered_vault = None;
         self.hovered_tab = None;
+        self.hovered_header = None;
         self.hovered_create = None;
         let lit = lit | self.confirm.as_mut().is_some_and(|c| c.set_hover(None));
         let mut bars = false;
@@ -538,12 +541,7 @@ impl State {
         // sidebar/second pane, or move focus between regions.
         match action {
             KeyAction::ToggleTree => {
-                self.panes.tree_visible = !self.panes.tree_visible;
-                if !self.panes.tree_visible && self.focus == Focus::Tree {
-                    self.focus_pane(self.last_editor);
-                }
-                self.dirty = true;
-                self.save_session();
+                self.toggle_sidebar();
                 return Ok(());
             }
             KeyAction::ToggleSecondPane => {
@@ -1017,6 +1015,7 @@ impl State {
                         self.update_rail_hover();
                         self.update_tree_hover();
                         self.update_tab_hover();
+                        self.update_header_hover();
                         self.update_create_hover();
                         self.update_scrollbar_hover();
                     }
@@ -1149,7 +1148,11 @@ impl State {
         if x < cols.rail.x + cols.rail.w {
             return self.rail_hit(cols.rail_chips, px, py);
         }
-        if (py as i32) < self.top_bar_h() {
+        if cols.header.contains(px, py) {
+            let part = self.header_part_at(&cols, px, py);
+            return part.map_or(Hit::None, Hit::Header);
+        }
+        if cols.bar.contains(px, py) {
             return self.top_bar_hit(&cols, px, py);
         }
         for (s, rect) in cols.splitters.iter().enumerate() {
@@ -1251,9 +1254,17 @@ impl State {
         Hit::Rail
     }
 
+    /// The header's button under the pointer. The vault's name is one only while there
+    /// is another vault to go to.
+    fn header_part_at(&self, cols: &Columns, px: f32, py: f32) -> Option<HeaderPart> {
+        let part = HeaderLayout::new(cols, self.scale()).part_at(px, py)?;
+        let mut others = other_vaults(&self.vaults, self.active_vault());
+        (part != HeaderPart::Vault || others.next().is_some()).then_some(part)
+    }
+
     /// What a pointer inside the top bar lands on: a tab, its close box, or the
-    /// empty strip. The vault label is inert for now, so it falls to `None`. Tabs
-    /// are measured the same way the painter draws them, so clicks land true.
+    /// empty strip. Tabs are measured the same way the painter draws them, so clicks
+    /// land true.
     fn top_bar_hit(&self, cols: &Columns, px: f32, py: f32) -> Hit {
         for g in 0..cols.tab_strips.len() {
             let Some(strip) = cols.tab_strips[g] else {
@@ -1544,6 +1555,33 @@ impl State {
         }
     }
 
+    /// Update which of the header's buttons the pointer is on, repainting if it changed.
+    fn update_header_hover(&mut self) {
+        let hovered = match self.hit_test(self.pointer_x, self.pointer_y) {
+            Hit::Header(part) => Some(part),
+            _ => None,
+        };
+        if hovered != self.hovered_header {
+            self.hovered_header = hovered;
+            self.dirty = true;
+        }
+    }
+
+    /// Fold the sidebar away or bring it back. The keyboard leaves a sidebar that goes.
+    fn toggle_sidebar(&mut self) {
+        self.panes.tree_visible = !self.panes.tree_visible;
+        if !self.panes.tree_visible && self.focus == Focus::Tree {
+            self.focus_pane(self.last_editor);
+        }
+        if self.hovered_header.is_some() {
+            // The header's buttons moved under a pointer resting on one.
+            self.update_header_hover();
+            self.update_cursor_shape();
+        }
+        self.dirty = true;
+        self.save_session();
+    }
+
     /// The tree row index at window y `py` within the tree column, if any. A row
     /// standing in for a folder not read yet is not one to hover or click.
     pub(super) fn tree_row_at(&self, rect: Rect, py: f32) -> Option<usize> {
@@ -1736,6 +1774,7 @@ impl State {
                 | Hit::NewTab(_)
                 | Hit::MenuItem(_)
                 | Hit::PaletteRow(_)
+                | Hit::Header(_)
                 | Hit::Vault(_) => SHAPE_POINTER,
                 Hit::TabStrip(_)
                 | Hit::TreeFooter
@@ -1961,6 +2000,8 @@ impl State {
             // The rail around its chips: a click there acts on nothing, but it must
             // not reach the column beside it.
             Hit::Rail => {}
+            Hit::Header(HeaderPart::Vault) => self.open_vault_choices(),
+            Hit::Header(HeaderPart::Sidebar) => self.toggle_sidebar(),
             Hit::Splitter(s) => self.drags.splitter = Some(s),
             Hit::Tree(rect) => self.tree_press(rect, px, py),
             // A click in the footer acts on nothing, but it must not reach the row

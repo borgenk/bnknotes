@@ -28,9 +28,9 @@ pub(crate) const FOREGROUND: u32 = 0x00da_dada;
 /// background and the code panel by its hue, and is dark enough that body text
 /// keeps about 8:1 contrast on it and the dim markers and done tasks about 2:1.
 pub(crate) const SELECTION_COLOR: u32 = 0x002d_3c5a;
-/// The selection fill on the floating panels (a selected query, a hovered menu
-/// item, the palette's selected row). The panels are lighter than the note, so
-/// their fill is a lighter step of the same accent.
+/// The selection fill on the floating panels (a selected query, the palette's
+/// selected row). The panels are lighter than the note, so their fill is a lighter
+/// step of the same accent.
 pub(crate) const PANEL_SELECTION_COLOR: u32 = 0x0041_5776;
 /// Corner radius of a highlight's outline (the selection and find matches).
 pub(crate) const SELECTION_RADIUS: i32 = 3;
@@ -158,8 +158,8 @@ pub(crate) const SCROLL_THUMB_COVER: f32 = 0.20;
 pub(crate) const SCROLL_THUMB_HOVER_COVER: f32 = 0.36;
 pub(crate) const SCROLL_TROUGH_COVER: f32 = 0.05;
 
-/// Top bar (the vault label plus each pane's tab strip) colors and metrics. The
-/// bar shares the sidebar's darker tone; the active tab is filled with the editor
+/// Top bar (each pane's tab strip) colors and metrics. The bar and the header above
+/// it share the sidebar's darker tone; the active tab is filled with the editor
 /// [`BACKGROUND`] and outlined with the pane, so the two read as one sheet, while
 /// inactive tabs sit muted on the bar. Its height derives from the body line height
 /// plus [`TAB_VPAD`] above and below (see [`crate::paint::top_bar_height`]).
@@ -169,7 +169,7 @@ pub(crate) const TAB_ACTIVE_TEXT: u32 = FOREGROUND;
 /// Inactive tab label and the close glyph: the muted sidebar-marker tone.
 pub(crate) const TAB_INACTIVE_TEXT: u32 = 0x008c_a0b3;
 /// The space between the bar's top edge and the tabs, taken out of the bar's height,
-/// so the active tab's rounded top stands clear of the window's edge.
+/// so the active tab's rounded top stands clear of the header.
 pub(crate) const TAB_TOP_GAP: i32 = 4;
 /// The radius of the active tab's top corners, of the curves that carry its sides
 /// out into the pane's top line, and of a pane's own top corners.
@@ -221,8 +221,22 @@ pub(crate) const TAB_PINNED_W: i32 = 96;
 /// survive a few pixels of it. Shared by the tab strip and the vault rail, each
 /// measuring along its own axis.
 pub(crate) const DRAG_THRESHOLD: i32 = 5;
-/// Left padding of the vault label inside its region.
-pub(crate) const VAULT_PAD_X: i32 = 14;
+/// Vertical padding above and below the header's line; with the body line height and
+/// [`TAB_TOP_GAP`] it sets the header's height, which is less than the tab bar's.
+pub(crate) const HEADER_VPAD: i32 = 3;
+/// The height of the header's buttons, the vault's and the one that folds the sidebar,
+/// and the padding inside the ends of the first, which puts the vault's name on the line
+/// of the sidebar's chevrons.
+pub(crate) const HEADER_BUTTON: i32 = 22;
+pub(crate) const HEADER_BUTTON_PAD: i32 = TREE_ROW_PAD;
+/// The space between the vault's name and its chevron.
+pub(crate) const HEADER_GAP: i32 = 6;
+/// The side of the chevron at the end of the vault's button.
+pub(crate) const HEADER_CHEVRON: i32 = 12;
+/// The sidebar button's icon.
+pub(crate) const HEADER_ICON_W: i32 = 16;
+pub(crate) const HEADER_ICON_H: i32 = 12;
+pub(crate) const HEADER_ICON_RADIUS: i32 = 3;
 
 /// The vault rail: the narrow fixed column outside the sidebar, holding one chip
 /// per configured vault. It sits below the sidebar's tone by half the sidebar's own
@@ -279,15 +293,14 @@ pub(crate) const VAULT_COLORS: [u32; 8] = [
     0x00f3_8ba8, // pink
 ];
 
-/// The context menu: the panel a right-click opens (today over a temporary vault's
-/// chip). It floats over the chrome in the find bar's panel tone, the editor's one
-/// other floating surface, lifted off what it covers by a hairline border a step
-/// lighter than the panel. A hovered item takes the panels' selection fill, so "this
-/// is what the click will act on" reads the same on every panel.
-pub(crate) const MENU_BG: u32 = FIND_BG;
-pub(crate) const MENU_BORDER: u32 = 0x0045_4a5e;
+/// The context menu, and the small labels that float over the sidebar: a step lighter
+/// than the note and the sidebar they cover, in the same gray, with a border a step
+/// lighter again. A hovered item is lit like a button of the header.
+pub(crate) const MENU_BG: u32 = 0x0022_272e;
+pub(crate) const MENU_BORDER: u32 = 0x0036_3c45;
 pub(crate) const MENU_TEXT: u32 = FOREGROUND;
-pub(crate) const MENU_HOVER_BG: u32 = PANEL_SELECTION_COLOR;
+/// The narrowest a menu is, whatever its labels.
+pub(crate) const MENU_MIN_WIDTH: i32 = 200;
 /// The panel's corner radius, its border thickness, and the padding between its
 /// edge and the items inside it.
 pub(crate) const MENU_RADIUS: i32 = 6;
@@ -297,16 +310,13 @@ pub(crate) const MENU_PAD: i32 = 4;
 /// sets the row height and so the hit area), and from the row's edge to its text.
 pub(crate) const MENU_ITEM_VPAD: i32 = 6;
 pub(crate) const MENU_ITEM_PAD_X: i32 = 12;
-/// Corner radius of a hovered item's fill, the tab buttons' rounding.
-pub(crate) const MENU_ITEM_RADIUS: i32 = TAB_BUTTON_RADIUS;
 
-/// The palette: the searchable panel Ctrl+K opens to jump between vaults. It is the
-/// context menu's surface at a larger size, so a panel floating over the window reads
-/// the same wherever it came from, and the selected row takes the panels' selection
-/// fill. A hairline divides the query from the matches, so the field reads as a
-/// field rather than as the first row.
-pub(crate) const PALETTE_BG: u32 = MENU_BG;
-pub(crate) const PALETTE_BORDER: u32 = MENU_BORDER;
+/// The palette: the searchable panel Ctrl+K opens to jump between vaults. It has the
+/// find bar's surface with a border a step lighter, and the selected row takes the
+/// panels' selection fill. A hairline divides the query from the matches, so the field
+/// reads as a field rather than as the first row.
+pub(crate) const PALETTE_BG: u32 = FIND_BG;
+pub(crate) const PALETTE_BORDER: u32 = 0x0045_4a5e;
 pub(crate) const PALETTE_TEXT: u32 = MENU_TEXT;
 pub(crate) const PALETTE_SELECTED_BG: u32 = PANEL_SELECTION_COLOR;
 /// The prompt shown in place of an empty query, in the muted chrome tone an inactive
@@ -330,7 +340,7 @@ pub(crate) const PALETTE_FIELD_VPAD: i32 = 9;
 pub(crate) const PALETTE_ROW_VPAD: i32 = 6;
 /// From a row's edge to its label, and the rounding of the selected row's fill.
 pub(crate) const PALETTE_ROW_PAD_X: i32 = 10;
-pub(crate) const PALETTE_ROW_RADIUS: i32 = MENU_ITEM_RADIUS;
+pub(crate) const PALETTE_ROW_RADIUS: i32 = TAB_BUTTON_RADIUS;
 
 /// The confirm asked before unsaved text is let go: the palette's panel over a shade
 /// that dims the window. The shade is black with its top byte set, which the
@@ -359,8 +369,8 @@ pub(crate) const PANE_STATUS_ERROR: u32 = FIND_ERROR_COLOR;
 /// between a selection and the tool's revision. It borrows the palette's panel look
 /// and adds the diff's colors: an insertion in green, a deletion struck through in
 /// red, over tints that separate the changed words from the unchanged text.
-pub(crate) const AI_PANEL_BG: u32 = MENU_BG;
-pub(crate) const AI_PANEL_BORDER: u32 = MENU_BORDER;
+pub(crate) const AI_PANEL_BG: u32 = PALETTE_BG;
+pub(crate) const AI_PANEL_BORDER: u32 = PALETTE_BORDER;
 pub(crate) const AI_TEXT: u32 = FOREGROUND;
 /// The subdued tone for the panel's title and the accept/reject hint.
 pub(crate) const AI_HINT: u32 = TAB_INACTIVE_TEXT;

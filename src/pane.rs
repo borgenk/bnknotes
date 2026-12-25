@@ -9,6 +9,7 @@ use crate::file::{DiskSnapshot, FileFormat};
 use crate::find::FindState;
 use crate::fold::{self, FoldMap, Folds};
 use crate::frontmatter;
+use crate::header::HeaderPart;
 use crate::index::{Caps, Cut, Progress};
 use crate::lane::file::{Answer, Loaded, Request, SaveJob, SaveOutcome, Seen, Settled};
 use crate::lane::vault::Moved;
@@ -723,17 +724,20 @@ pub(crate) struct PaneLayout {
 
 /// The pixel rectangles the columns and their splitter bars occupy, derived
 /// from the window size and the [`PaneLayout`]. A hidden column is `None`. The
-/// columns start below the top bar; the bar's own regions (`vault`, `tab_strips`)
-/// span the same x as the columns beneath them, so a pane's tabs sit above it.
+/// sidebar starts below the header and the panes below the top bar, whose
+/// `tab_strips` span the same x as the panes beneath them, so a pane's tabs sit
+/// above it.
 pub(crate) struct Columns {
-    /// The vault rail, the outermost column and the only full-height one: the top
-    /// bar runs beside it, not over it, so it is never `None` and never covered.
+    /// The vault rail, the outermost column and the only full-height one: the header
+    /// runs beside it, not over it, so it is never `None` and never covered.
     pub(crate) rail: Rect,
-    /// The rail's chip region: the rail below the bar's height, so the chips line up
-    /// with the tree rows and the pane text rather than with the tabs.
+    /// The rail's chip region: the rail below the header's height, so the chips line
+    /// up with the tree rows.
     pub(crate) rail_chips: Rect,
-    /// The top bar's strip, from the rail's right edge to the window's. Empty
-    /// (`h == 0`) when no bar is reserved.
+    /// The line along the window's top, from the rail's right edge to the window's.
+    pub(crate) header: Rect,
+    /// The top bar, which holds the tab strips: below the header, from the sidebar's
+    /// right edge to the window's. Empty (`h == 0`) when no bar is reserved.
     pub(crate) bar: Rect,
     pub(crate) tree: Option<Rect>,
     /// Editor A is always present; editor B only when `second_open`.
@@ -751,24 +755,25 @@ impl PaneLayout {
     }
 
     /// Lay the columns out across the device `width`×`height` at display `scale`,
-    /// below a top bar of height `top`. The logical sidebar width and splitter
-    /// thickness are scaled to device pixels here, so the persisted layout stays
-    /// scale-free. Editor A always takes what is left after an optional sidebar and
-    /// an optional second pane; each column is full height below the bar, so content
-    /// stays in its column by construction (no clip). The bar's vault and tab-strip
-    /// regions mirror the column x-spans, so a pane's tabs sit directly above it.
+    /// below a header `header_h` high and a top bar `bar_h` high. The logical sidebar
+    /// width and splitter thickness are scaled to device pixels here, so the persisted
+    /// layout stays scale-free. Editor A always takes what is left after an optional sidebar
+    /// and an optional second pane; each column runs to the window's bottom, so content
+    /// stays in its column by construction (no clip). The bar's tab-strip regions
+    /// mirror the panes' x-spans, so a pane's tabs sit directly above it.
     ///
-    /// The vault rail is the exception to the bar: it is fixed width, always shown,
-    /// and full height, so the bar starts at its right edge and everything else
-    /// follows from there. Its chips still keep the bar's line: they sit in
-    /// `rail_chips`, the rail below `top`, so they start where the columns do.
+    /// The vault rail is fixed width, always shown, and full height, so the header
+    /// starts at its right edge and everything else follows from there. Its chips sit
+    /// in `rail_chips`, the rail below the header, so they start where the tree does.
     ///
     /// ```text
     ///   0    rail                                        width
-    ///   ├─────┼─────────────┬───┬───────────┬───┬──────────┤
-    ///   │     │    vault    │   │  strip A  │   │ strip B  │  ← bar (h = top)
-    ///   │rail ├─────────────┤   ├───────────┤   ├──────────┤
-    ///   │chips│    tree     │ s │ editor A  │ s │ editor B │
+    ///   ├─────┼────────────────────────────────────────────┤
+    ///   │     │                  header                    │  h = header_h
+    ///   │rail ├─────────────┬───┬───────────┬───┬──────────┤
+    ///   │chips│             │   │  strip A  │   │ strip B  │  ← bar (h = bar_h)
+    ///   │     │    tree     │   ├───────────┤   ├──────────┤
+    ///   │     │             │ s │ editor A  │ s │ editor B │
     ///   └─────┴─────────────┴───┴───────────┴───┴──────────┘
     /// ```
     /// When `solo` is `Some(i)`, editor `i` takes over the whole content area: the
@@ -779,13 +784,17 @@ impl PaneLayout {
         &self,
         width: i32,
         height: i32,
-        top: i32,
+        header_h: i32,
+        bar_h: i32,
         scale: Scale,
         solo: Option<usize>,
     ) -> Columns {
         let splitter = scale.px(SPLITTER);
         let tree_width = scale.px(self.tree_width);
-        let body = (height - top).max(0);
+        // The panes start below both lines, the sidebar and the chips below the header.
+        let pane_top = header_h + bar_h;
+        let body = (height - pane_top).max(0);
+        let below_header = (height - header_h).max(0);
         // Never wider than the window, so a window squeezed narrower than the rail
         // leaves the columns beside it empty rather than negative.
         let rail = Rect {
@@ -795,15 +804,26 @@ impl PaneLayout {
             h: height,
         };
         let rail_chips = Rect {
-            y: top,
-            h: body,
+            y: header_h,
+            h: below_header,
             ..rail
         };
-        let bar = Rect {
+        let header = Rect {
             x: rail.w,
             y: 0,
             w: (width - rail.w).max(0),
-            h: top,
+            h: header_h,
+        };
+        let bar_x = if self.tree_visible {
+            rail.w + tree_width
+        } else {
+            rail.w
+        };
+        let bar = Rect {
+            x: bar_x,
+            y: header_h,
+            w: (width - bar_x).max(0),
+            h: bar_h,
         };
         if let Some(i) = solo.filter(|&i| i < 2) {
             // A soloed pane takes the whole content area beside the sidebar: the other
@@ -816,14 +836,14 @@ impl PaneLayout {
             if self.tree_visible {
                 tree = Some(Rect {
                     x,
-                    y: top,
+                    y: header_h,
                     w: tree_width,
-                    h: body,
+                    h: below_header,
                 });
                 x += tree_width;
                 splitters[0] = Some(Rect {
                     x,
-                    y: top,
+                    y: pane_top,
                     w: splitter,
                     h: body,
                 });
@@ -831,7 +851,7 @@ impl PaneLayout {
             }
             let editor = Rect {
                 x,
-                y: top,
+                y: pane_top,
                 w: (width - x).max(0),
                 h: body,
             };
@@ -843,9 +863,9 @@ impl PaneLayout {
             });
             let strip = Rect {
                 x: strip_x,
-                y: 0,
+                y: bar.y,
                 w: (width - strip_x).max(0),
-                h: top,
+                h: bar_h,
             };
             let mut editors = [None, None];
             let mut tab_strips = [None, None];
@@ -854,6 +874,7 @@ impl PaneLayout {
             return Columns {
                 rail,
                 rail_chips,
+                header,
                 bar,
                 tree,
                 editors,
@@ -867,14 +888,14 @@ impl PaneLayout {
         if self.tree_visible {
             tree = Some(Rect {
                 x,
-                y: top,
+                y: header_h,
                 w: tree_width,
-                h: body,
+                h: below_header,
             });
             x += tree_width;
             splitters[0] = Some(Rect {
                 x,
-                y: top,
+                y: pane_top,
                 w: splitter,
                 h: body,
             });
@@ -886,28 +907,28 @@ impl PaneLayout {
             let a_w = ((content as f32 * self.split_ratio) as i32).clamp(0, content);
             editors[0] = Some(Rect {
                 x,
-                y: top,
+                y: pane_top,
                 w: a_w,
                 h: body,
             });
             x += a_w;
             splitters[1] = Some(Rect {
                 x,
-                y: top,
+                y: pane_top,
                 w: splitter,
                 h: body,
             });
             x += splitter;
             editors[1] = Some(Rect {
                 x,
-                y: top,
+                y: pane_top,
                 w: (width - x).max(0),
                 h: body,
             });
         } else {
             editors[0] = Some(Rect {
                 x,
-                y: top,
+                y: pane_top,
                 w: (width - x).max(0),
                 h: body,
             });
@@ -923,9 +944,9 @@ impl PaneLayout {
                 });
                 Rect {
                     x,
-                    y: 0,
+                    y: bar.y,
                     w: c.w + (c.x - x),
-                    h: top,
+                    h: bar_h,
                 }
             })
         };
@@ -936,6 +957,7 @@ impl PaneLayout {
         Columns {
             rail,
             rail_chips,
+            header,
             bar,
             tree,
             editors,
@@ -946,9 +968,8 @@ impl PaneLayout {
 }
 
 /// What a window position lands on, for routing pointer events to the right
-/// region. The vault rail is checked first (it is full height, so it wins beside
-/// the bar as well as beside the columns), then the top bar (it sits above every
-/// remaining column), then splitters (they sit in the gaps between columns).
+/// region. The vault rail is checked first, being full height, then the header and
+/// the top bar, then splitters (they sit in the gaps between columns).
 #[derive(PartialEq)]
 pub(crate) enum Hit {
     /// A row of the open palette, by its position in the palette's matches: go there.
@@ -972,6 +993,8 @@ pub(crate) enum Hit {
     /// The rest of the vault rail; consumes the click, so a miss between chips does
     /// not fall through to the column beside it.
     Rail,
+    /// A button of the header.
+    Header(HeaderPart),
     Splitter(usize),
     /// A row of the sidebar's file tree, carrying the rows' viewport (the column
     /// above any footer), which is what a row index and the scroll clamp measure
@@ -8002,7 +8025,7 @@ ran the numbers
             tree_visible: true,
             second_open: true,
         };
-        let cols = panes.columns(1000, 700, 0, Scale::ONE, None);
+        let cols = panes.columns(1000, 700, 0, 0, Scale::ONE, None);
         // Every column is measured from the rail's right edge, not the window's.
         let tree = cols.tree.expect("tree shown");
         assert_eq!((tree.x, tree.w, tree.h), (RAIL_W, 200, 700));
@@ -8028,7 +8051,7 @@ ran the numbers
         // A diff review solos pane 1: the tree stays (the file explorer is not hidden),
         // the other editor and the pane splitter fall away, and the diff pane spans from
         // the tree's right edge to the window.
-        let cols = panes.columns(1000, 700, 30, Scale::ONE, Some(1));
+        let cols = panes.columns(1000, 700, 20, 30, Scale::ONE, Some(1));
         let tree = cols
             .tree
             .expect("the tree stays visible during a diff review");
@@ -8049,16 +8072,16 @@ ran the numbers
             tree_visible: true,
             second_open: false,
         };
-        let cols = panes.columns(1000, 700, 30, Scale::ONE, None);
-        // The rail runs the whole window height, beside the bar rather than under
-        // it, and the bar starts where the rail ends.
+        let cols = panes.columns(1000, 700, 20, 30, Scale::ONE, None);
+        // The rail runs the whole window height, beside the header, which starts where
+        // the rail ends.
         assert_eq!(
             (cols.rail.x, cols.rail.y, cols.rail.w, cols.rail.h),
             (0, 0, RAIL_W, 700)
         );
         assert_eq!(
-            (cols.bar.x, cols.bar.y, cols.bar.w, cols.bar.h),
-            (RAIL_W, 0, 1000 - RAIL_W, 30)
+            (cols.header.x, cols.header.y, cols.header.w, cols.header.h),
+            (RAIL_W, 0, 1000 - RAIL_W, 20)
         );
         // Nothing else reaches into it: the sidebar starts at its edge, every
         // column still ends at the window's, and the bar's strip stays clear of it.
@@ -8072,21 +8095,20 @@ ran the numbers
     }
 
     #[test]
-    fn the_rail_keeps_its_chips_on_the_columns_first_line() {
+    fn the_rail_keeps_its_chips_on_the_trees_first_line() {
         let panes = PaneLayout {
             tree_width: 200,
             split_ratio: 0.5,
             tree_visible: true,
             second_open: false,
         };
-        let cols = panes.columns(1000, 700, 30, Scale::ONE, None);
+        let cols = panes.columns(1000, 700, 20, 30, Scale::ONE, None);
         // The rail is drawn full height, but its chips take the column beneath the
-        // bar, so they start where the tree and the editors do.
+        // header, so they start where the tree does.
         let chips = cols.rail_chips;
         assert_eq!((chips.x, chips.w), (cols.rail.x, cols.rail.w));
-        assert_eq!((chips.y, chips.h), (30, 670));
+        assert_eq!((chips.y, chips.h), (20, 680));
         assert_eq!(chips.y, cols.tree.expect("tree shown").y);
-        assert_eq!(chips.y, cols.editors[0].expect("editor A").y);
         assert_eq!(chips.y + chips.h, cols.rail.y + cols.rail.h);
     }
 
@@ -8100,9 +8122,10 @@ ran the numbers
         };
         // A window squeezed narrower than the rail gives it what there is, and the
         // columns beside it collapse to nothing rather than to a negative width.
-        let cols = panes.columns(20, 700, 30, Scale::ONE, None);
+        let cols = panes.columns(20, 700, 20, 30, Scale::ONE, None);
         assert_eq!(cols.rail.w, 20);
-        assert_eq!((cols.bar.x, cols.bar.w), (20, 0));
+        assert_eq!((cols.header.x, cols.header.w), (20, 0));
+        assert_eq!(cols.bar.w, 0);
         let a = cols.editors[0].expect("editor A");
         assert_eq!(a.w, 0);
     }
@@ -8116,27 +8139,30 @@ ran the numbers
             second_open: false,
         };
         let scale = Scale::from_120(240);
-        let cols = panes.columns(2000, 1400, 60, scale, None);
+        let cols = panes.columns(2000, 1400, 40, 60, scale, None);
         assert_eq!(cols.rail.w, scale.px(RAIL_W));
-        assert_eq!(cols.bar.x, scale.px(RAIL_W));
+        assert_eq!(cols.header.x, scale.px(RAIL_W));
         assert_eq!(cols.tree.expect("tree shown").x, scale.px(RAIL_W));
     }
 
     #[test]
-    fn columns_reserve_the_top_bar_and_align_strips() {
+    fn columns_reserve_the_header_and_the_bar_and_align_strips() {
         let panes = PaneLayout {
             tree_width: 200,
             split_ratio: 0.5,
             tree_visible: true,
             second_open: true,
         };
-        let cols = panes.columns(1000, 700, 30, Scale::ONE, None);
-        // Every column starts below the bar and is that much shorter.
+        let cols = panes.columns(1000, 700, 20, 30, Scale::ONE, None);
+        // The sidebar starts below the header, and the panes below their tabs too.
         let tree = cols.tree.expect("tree shown");
-        assert_eq!((tree.y, tree.h), (30, 670));
+        assert_eq!((tree.y, tree.h), (20, 680));
+        assert_eq!((cols.bar.y, cols.bar.h), (20, 30));
+        assert_eq!(cols.bar.x, tree.x + tree.w, "the bar is beside the tree");
         let a = cols.editors[0].expect("editor A");
         let b = cols.editors[1].expect("editor B");
-        assert_eq!((a.y, a.h), (30, 670));
+        assert_eq!((a.y, a.h), (50, 650));
+        assert_eq!((b.y, b.h), (50, 650));
         // Each pane's tab strip sits above its column at the bar height, starting at
         // the divider line so the first tab abuts it with no gap.
         let strip_a = cols.tab_strips[0].expect("strip A");
@@ -8146,7 +8172,7 @@ ran the numbers
         let (left_a, left_b) = (line_a.x + line_a.w, line_b.x + line_b.w);
         assert_eq!(
             (strip_a.x, strip_a.y, strip_a.w, strip_a.h),
-            (left_a, 0, a.w + (a.x - left_a), 30)
+            (left_a, 20, a.w + (a.x - left_a), 30)
         );
         assert_eq!(
             (strip_b.x, strip_b.w, strip_b.h),
@@ -8166,7 +8192,7 @@ ran the numbers
             tree_visible: false,
             second_open: false,
         };
-        let cols = panes.columns(1000, 700, 30, Scale::ONE, None);
+        let cols = panes.columns(1000, 700, 20, 30, Scale::ONE, None);
         let strip_a = cols.tab_strips[0].expect("strip A");
         assert_eq!((strip_a.x, strip_a.w), (RAIL_W, 1000 - RAIL_W));
         assert!(cols.tab_strips[1].is_none());
@@ -8986,7 +9012,7 @@ ran the numbers
             tree_visible: false,
             second_open: false,
         };
-        let cols = panes.columns(1000, 700, 0, Scale::ONE, None);
+        let cols = panes.columns(1000, 700, 0, 0, Scale::ONE, None);
         assert!(cols.tree.is_none());
         assert!(cols.splitters[0].is_none() && cols.splitters[1].is_none());
         let a = cols.editors[0].expect("editor A");

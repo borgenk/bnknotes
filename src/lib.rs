@@ -37,6 +37,7 @@ mod file;
 mod find;
 mod fold;
 mod frontmatter;
+mod header;
 mod history;
 mod icon;
 mod index;

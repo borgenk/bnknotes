@@ -130,11 +130,11 @@ up launch "$vault/Home.md"
 # a click in the editor.
 "$app" --slowio-drive \
 	move 640 400 click 640 600 quiet sh "grim $run/shots/01-launch.png" \
-	mark "tree: open Notes (40 folders)" click 100 81 quiet \
-	mark "tree: open Area 01 (50 folders)" click 110 107 quiet \
-	mark "tree: open Topic 01 (50 notes)" click 120 133 quiet \
+	mark "tree: open Notes (40 folders)" click 100 77 quiet \
+	mark "tree: open Area 01 (50 folders)" click 110 103 quiet \
+	mark "tree: open Topic 01 (50 notes)" click 120 129 quiet \
 	sh "grim $run/shots/02-tree.png" \
-	mark "open a note (with a 6 MB photo) from the tree" click 150 159 quiet \
+	mark "open a note (with a 6 MB photo) from the tree" click 150 155 quiet \
 	mark "click into the note" click 600 690 quiet \
 	mark "type 12 characters" type " hello world" quiet \
 	mark "autosave after typing" sleep 2500 quiet \
@@ -155,9 +155,9 @@ up launch "$vault/Home.md"
 	sh "cp -r '$vault/Notes/Area 03' '$vault/Notes/Area 03 copy'" quiet \
 	sh "grim $run/shots/06-outside.png" \
 	mark "close the tab with Ctrl+W" ctrl w quiet \
-	mark "switch to the small vault" click 25 101 quiet \
+	mark "switch to the small vault" click 25 97 quiet \
 	sh "grim $run/shots/07-small.png" \
-	mark "switch back to the big vault" click 25 59 quiet \
+	mark "switch back to the big vault" click 25 55 quiet \
 	sh "grim $run/shots/08-back.png"
 down
 
@@ -167,7 +167,7 @@ grim "$run/shots/09-relaunch.png"
 # keystroke, so the close finds a save to wait for.
 "$app" --slowio-drive \
 	move 640 400 click 640 600 quiet \
-	mark "open two more notes from the tree" click 150 159 quiet click 150 185 quiet \
+	mark "open two more notes from the tree" click 150 155 quiet click 150 181 quiet \
 	sh "grim $run/shots/10-tabs.png" \
 	mark "quit with a save waiting" type "z" tap f2 quiet
 gone
@@ -183,7 +183,7 @@ grim "$run/shots/11-saved-tabs.png"
 topic="$vault/Notes/Area 01/Topic 01"
 "$app" --slowio-drive \
 	move 640 400 click 640 600 quiet \
-	mark "tree: new note" rclick 136 133 quiet click 160 152 quiet \
+	mark "tree: new note" rclick 136 129 quiet click 160 148 quiet \
 	type "A new note" tap enter quiet \
 	sh "test -f '$topic/A new note.md'" \
 	sh "wl-copy --type image/png < '$vault/Assets/Batch 1500/diagram.png' 2>/dev/null" \
@@ -196,17 +196,17 @@ topic="$vault/Notes/Area 01/Topic 01"
 	sh "wl-paste --primary | grep -q ' sent slowlyx'" \
 	sh "PATH='$run/slowcat:$PATH' wl-copy --primary ' by click' 2>/dev/null" \
 	mark "middle-click text from a slow sender" mclick 550 300 type "y" quiet \
-	mark "tree: rename" rclick 150 185 quiet click 180 261 quiet \
+	mark "tree: rename" rclick 150 181 quiet click 180 257 quiet \
 	type "B renamed" tap enter quiet \
 	sh "test -f '$topic/B renamed.md' && test ! -e '$topic/A new note.md'" \
-	mark "tree: drag a note onto a folder" press 150 185 move 150 175 move 130 150 \
-	move 110 134 release 110 133 quiet \
+	mark "tree: drag a note onto a folder" press 150 181 move 150 171 move 130 146 \
+	move 110 130 release 110 129 quiet \
 	sh "grim $run/shots/13-moved.png" \
 	sh "grep -q 'Pasted image' '$vault/Notes/Area 01/B renamed.md'" \
 	sh "grep -q ' sent slowlyx' '$vault/Notes/Area 01/B renamed.md'" \
 	sh "grep -q ' by clicky' '$vault/Notes/Area 01/B renamed.md'" \
-	mark "switch to the tab with the link" click 343 17 quiet \
-	mark "click a file: link" click 386 434 quiet \
+	mark "switch to the tab with the link" click 343 48 quiet \
+	mark "click a file: link" click 386 465 quiet \
 	sh "grep -qx 'file://$vault/photo.png' '$run/opened'"
 down
 

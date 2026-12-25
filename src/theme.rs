@@ -195,6 +195,8 @@ pub(crate) const TAB_BUTTON_RADIUS: i32 = 4;
 pub(crate) const TAB_VPAD: i32 = 7;
 pub(crate) const TAB_PAD_X: i32 = 12;
 pub(crate) const TAB_CLOSE_GAP: i32 = 6;
+/// How far a tab's label fades out where it is cut, about its last two letters.
+pub(crate) const TAB_LABEL_FADE: i32 = 16;
 /// The square side of a tab's close-glyph button, the space between it and the tab's
 /// right edge, and the side of the new-tab (+) button.
 pub(crate) const TAB_CLOSE_W: i32 = 16;
@@ -204,14 +206,14 @@ pub(crate) const TAB_NEW_W: i32 = 24;
 /// toward `TAB_MIN_W` as tabs pile up; past the floor the strip scrolls instead of
 /// squeezing further. The floor is the tightest a tab reads at: its first letter
 /// plus the close box (`TAB_PAD_X` + a glyph + `TAB_CLOSE_GAP` + `TAB_CLOSE_W` +
-/// `TAB_CLOSE_EDGE`, ~41 of chrome around one 14px letter). A longer label hard-cuts at
-/// the close box, scissored by the painter, with no ellipsis.
+/// `TAB_CLOSE_EDGE`, ~41 of chrome around one 14px letter). A longer label is cut at
+/// the close box and fades out over [`TAB_LABEL_FADE`], with no ellipsis.
 pub(crate) const TAB_MIN_W: i32 = 58;
 pub(crate) const TAB_MAX_W: i32 = 220;
 /// A pinned tab takes this fixed compact width instead of sharing the unpinned
 /// tabs' width, so it reads as a small anchor and hands its slack to the tabs being
 /// switched between. It is the ~41 of chrome plus room for a few letters of the
-/// name (hard-cut at the pin badge, no ellipsis), enough to tell one pin from
+/// name (cut at the pin badge), enough to tell one pin from
 /// another where an icon-only tab could not.
 pub(crate) const TAB_PINNED_W: i32 = 96;
 /// How far the pointer must travel from a press before it counts as a drag to

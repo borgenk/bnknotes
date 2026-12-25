@@ -70,6 +70,29 @@ pub enum Corner {
     BottomRight,
 }
 
+/// The window x-range `[left, right)` a text run is cut to. Its ink can run out over the
+/// last pixels before an edge, to show that the run goes on: that many, or zero for a
+/// hard cut. Where both edges fade, the wider ramp serves both.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ClipX {
+    pub left: i32,
+    pub right: i32,
+    pub fade_left: u16,
+    pub fade_right: u16,
+}
+
+impl ClipX {
+    /// A cut with no fade at either edge.
+    pub fn hard(left: i32, right: i32) -> Self {
+        Self {
+            left,
+            right,
+            fade_left: 0,
+            fade_right: 0,
+        }
+    }
+}
+
 /// One drawing primitive in screen (post-scroll) pixels. The set is deliberately
 /// small and low level so a future GPU backend can execute the same list; the
 /// painter decomposes higher-level chrome (an image's selection border, a button)
@@ -114,9 +137,9 @@ pub enum DrawCmd {
     /// A run of text drawn from `x` along `baseline`. `bounds` is the run's screen
     /// rectangle padded for glyph ink that overhangs the advance box, so the
     /// damage diff and the clip test never clip a glyph's edge. `clip_x`, when set,
-    /// is a window x-range `[left, right)` each glyph is scissored to (adjusting its
-    /// quad and atlas UVs), so a run can slide under a fixed edge, as a scrolled tab
-    /// strip does; `None` draws the whole run.
+    /// scissors each glyph to a window x-range (adjusting its quad and atlas UVs), so
+    /// a run can slide under a fixed edge, as a scrolled tab strip does; `None` draws
+    /// the whole run.
     Text {
         bounds: Rect,
         x: i32,
@@ -124,7 +147,7 @@ pub enum DrawCmd {
         face: FaceKey,
         color: u32,
         text: String,
-        clip_x: Option<[i32; 2]>,
+        clip_x: Option<ClipX>,
     },
     /// A cached, display-size image bitmap blitted into `rect`. `path` is the
     /// store key (the raw markdown destination); a not-yet-decoded image draws

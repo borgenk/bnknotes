@@ -38,6 +38,20 @@ vec3 srgb_to_linear(vec3 c) {
     return mix(lo, hs, hi);
 }
 
+// The ink left of a clipped text run at this pixel. It ramps to nothing toward the
+// window x in v_extra.y, the left edge, and v_extra.z, the right one, over v_extra.w
+// pixels; a width of zero is no fade. Scaling the alpha leaves the color and the mask
+// gamma alone, so the run ends on exactly what is behind it, at an even weight.
+float edge_ink() {
+    float width = v_extra.w;
+    if (width <= 0.0) {
+        return 1.0;
+    }
+    float x = gl_FragCoord.x;
+    return smoothstep(v_extra.y, v_extra.y + width, x)
+        * (1.0 - smoothstep(v_extra.z - width, v_extra.z, x));
+}
+
 // Full coverage everywhere except inside a rounded corner's cell, where the
 // pixel center's distance to the corner circle fades coverage across the
 // one-pixel band at the radius. v_uv already sits at the fragment (pixel)
@@ -157,10 +171,10 @@ void main() {
         // so a code run can thin less than the prose beside it.
         float gamma = v_extra.x > 0.0 ? v_extra.x : push.glyph_coverage_gamma;
         float cov = pow(texelFetch(glyph_atlas, ivec2(v_uv), 0).r, gamma);
-        out_color = vec4(srgb_to_linear(v_color.rgb), v_color.a * cov);
+        out_color = vec4(srgb_to_linear(v_color.rgb), v_color.a * cov * edge_ink());
     } else if (v_mode == 2u) {
         vec4 e = texelFetch(emoji_atlas, ivec2(v_uv), 0);
-        out_color = vec4(srgb_to_linear(e.rgb), e.a);
+        out_color = vec4(srgb_to_linear(e.rgb), e.a * edge_ink());
     } else if (v_mode == 3u) {
         // Image: the sRGB texture is decoded and scaled to the quad in linear
         // space by the sampler, so its result is already linear.

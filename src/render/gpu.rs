@@ -20,8 +20,7 @@ use crate::platform::freetype::{CodeInk, Face, FaceKey, Fonts};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
 use crate::render::atlas::{AtlasInfo, AtlasUploads};
-use crate::render::display::DrawCmd;
-use crate::render::display::{Corner, RoundedCorners};
+use crate::render::display::{ClipX, Corner, DrawCmd, RoundedCorners};
 use crate::render::glyph_cache::{GlyphCache, ImageId, PackedGlyph};
 use crate::render::image::ImageStore;
 
@@ -155,7 +154,7 @@ struct Run<'f> {
     baseline: i32,
     color: u32,
     gamma: f32,
-    clip_x: Option<[i32; 2]>,
+    clip_x: Option<ClipX>,
 }
 
 struct Batcher<'a> {
@@ -352,7 +351,7 @@ impl Batcher<'_> {
         baseline: i32,
         text: &str,
         color: u32,
-        clip_x: Option<[i32; 2]>,
+        clip_x: Option<ClipX>,
     ) {
         let face = self.fonts.face_for(face_key);
         // A block of code thins less than prose (its small stems read as faint under
@@ -518,7 +517,7 @@ impl Batcher<'_> {
         mode: u32,
         color: u32,
         gamma: f32,
-        clip_x: Option<[i32; 2]>,
+        clip_x: Option<ClipX>,
     ) {
         let Some(slot) = packed.slot else {
             return;
@@ -530,15 +529,15 @@ impl Batcher<'_> {
             h: slot.h as i32,
         };
         // extra.x carries the per-glyph mask gamma override (0 = use the push
-        // default); the shader reads it only for MODE_GLYPH.
-        let extra = [gamma, 0.0, 0.0, 0.0];
+        // default); the shader reads it only for MODE_GLYPH. The rest is the fade.
+        let mut extra = [gamma, 0.0, 0.0, 0.0];
         // A horizontal scissor keeps the glyph's atlas UVs aligned to the pixels it
         // still covers, so a run slides under a fixed edge without shearing. uv
         // advances 1:1 with pixels from the slot's top-left, so a clipped left edge
         // shifts u0 by the same amount the quad's x moved.
-        if let Some([left, right]) = clip_x {
-            let x0 = rect.x.max(left);
-            let x1 = (rect.x + rect.w).min(right);
+        if let Some(clip) = clip_x {
+            let x0 = rect.x.max(clip.left);
+            let x1 = (rect.x + rect.w).min(clip.right);
             if x1 <= x0 {
                 return;
             }
@@ -551,6 +550,7 @@ impl Batcher<'_> {
                 h: rect.h,
             };
             let v0 = slot.y as f32;
+            extra[1..].copy_from_slice(&fade_extra(clip));
             self.quad_uv(
                 clipped,
                 mode,
@@ -598,6 +598,26 @@ impl Batcher<'_> {
             Some(id),
         );
     }
+}
+
+/// A clip's fade as the shader reads it: the window x where the ink is gone at the
+/// left and at the right, and the width of both ramps. An edge that does not fade has
+/// its ramp far outside any window.
+fn fade_extra(clip: ClipX) -> [f32; 3] {
+    const OUTSIDE: f32 = 1.0e6;
+    [
+        if clip.fade_left > 0 {
+            clip.left as f32
+        } else {
+            -OUTSIDE
+        },
+        if clip.fade_right > 0 {
+            clip.right as f32
+        } else {
+            OUTSIDE
+        },
+        f32::from(clip.fade_left.max(clip.fade_right)),
+    ]
 }
 
 /// A display-list color as straight-alpha RGBA floats. The low three bytes are
@@ -1186,7 +1206,7 @@ mod tests {
         let clipped = built(
             &fonts,
             &[&images],
-            &run(Some([20, 60])),
+            &run(Some(ClipX::hard(20, 60))),
             &mut cache,
             &|_| false,
             1.0,
@@ -1210,6 +1230,57 @@ mod tests {
                 .all(|v| v.pos[0] >= 20.0 && v.pos[0] <= 60.0),
             "every clipped glyph quad stays inside [20, 60]"
         );
+    }
+
+    #[test]
+    fn a_clipped_runs_fade_reaches_every_glyph_and_only_at_the_edges_that_have_one() {
+        let fonts = Fonts::new(&[16]).expect("default font");
+        let images = ImageStore::new(None);
+        // Each vertex's fade: where the ink is gone at the left and at the right, and
+        // the width of the ramps.
+        let fades = |fade_left, fade_right| {
+            let list = vec![DrawCmd::Text {
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 300,
+                    h: 20,
+                },
+                x: 0,
+                baseline: 16,
+                face: FaceKey::Prose {
+                    size: 16,
+                    style: crate::platform::freetype::FontStyle::Regular,
+                },
+                color: 0x00ff_ffff,
+                text: "MMMMMMMMMM".to_string(),
+                clip_x: Some(ClipX {
+                    left: 20,
+                    right: 60,
+                    fade_left,
+                    fade_right,
+                }),
+            }];
+            let mut cache = GlyphCache::new();
+            let frame = built(&fonts, &[&images], &list, &mut cache, &|_| false, 1.0);
+            let glyphs = frame.vertices.into_iter().filter(|v| v.mode == MODE_GLYPH);
+            let fades: Vec<[f32; 3]> = glyphs
+                .map(|v| [v.extra[1], v.extra[2], v.extra[3]])
+                .collect();
+            assert!(!fades.is_empty());
+            fades
+        };
+        let all = |fades: Vec<[f32; 3]>, is: &dyn Fn([f32; 3]) -> bool| fades.into_iter().all(is);
+        // An edge without a fade has its ramp clear of the window.
+        let (no_left, no_right) = (|x: f32| x + 16.0 < 0.0, |x: f32| x - 16.0 > 65536.0);
+        assert!(all(fades(0, 0), &|[_, _, w]| w == 0.0));
+        assert!(all(fades(0, 16), &|[l, r, w]| {
+            no_left(l) && r == 60.0 && w == 16.0
+        }));
+        assert!(all(fades(16, 0), &|[l, r, w]| {
+            l == 20.0 && no_right(r) && w == 16.0
+        }));
+        assert!(all(fades(16, 16), &|f| f == [20.0, 60.0, 16.0]));
     }
 
     #[test]

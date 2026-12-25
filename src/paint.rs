@@ -21,7 +21,7 @@ use crate::platform::grapheme;
 use crate::platform::pixel;
 use crate::platform::scroll;
 use crate::platform::shape;
-use crate::render::display::{self, DisplayList, DrawCmd};
+use crate::render::display::{self, ClipX, DisplayList, DrawCmd};
 use crate::scale::Scale;
 use crate::theme::{
     AI_DELETE_BG, AI_ERROR_TEXT, AI_HINT, AI_INSERT_BG, AI_LINE_VPAD, AI_MAX_LINES, AI_PANEL_BG,
@@ -46,13 +46,14 @@ use crate::theme::{
     SCROLL_NEAR, SCROLL_THIN, SCROLL_THUMB_COVER, SCROLL_THUMB_HOVER_COVER, SCROLL_TROUGH_COVER,
     SCROLL_WIDE, SELECTION_COLOR, SELECTION_RADIUS, SPLITTER_COLOR, TAB_ACTIVE_BG, TAB_ACTIVE_TEXT,
     TAB_BUTTON_HOVER_COVER, TAB_BUTTON_HOVER_INK, TAB_BUTTON_RADIUS, TAB_CLOSE_EDGE, TAB_CLOSE_GAP,
-    TAB_CLOSE_W, TAB_HOVER_BG, TAB_HOVER_INSET, TAB_HOVER_RADIUS, TAB_INACTIVE_TEXT, TAB_MAX_W,
-    TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W, TAB_RADIUS, TAB_TOP_GAP, TAB_UNSAVED_COLOR,
-    TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR, TABLE_HEADER_BG, TICK_HEIGHT, TICK_WIDTH,
-    TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET, TREE_FIELD_BORDER, TREE_FIELD_BORDER_W,
-    TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X, TREE_FIELD_NOTE_PAD_Y,
-    TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT, TREE_MARKER_COLOR, TREE_MARKER_W, TREE_PAD,
-    TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS, TREE_TEXT_COLOR, VAULT_PAD_X,
+    TAB_CLOSE_W, TAB_HOVER_BG, TAB_HOVER_INSET, TAB_HOVER_RADIUS, TAB_INACTIVE_TEXT,
+    TAB_LABEL_FADE, TAB_MAX_W, TAB_MIN_W, TAB_NEW_W, TAB_PAD_X, TAB_PINNED_W, TAB_RADIUS,
+    TAB_TOP_GAP, TAB_UNSAVED_COLOR, TAB_UNSAVED_DOT, TAB_VPAD, TABLE_BORDER_COLOR, TABLE_HEADER_BG,
+    TICK_HEIGHT, TICK_WIDTH, TOP_BAR_BG, TREE_BG, TREE_DRAG_LABEL_OFFSET, TREE_FIELD_BORDER,
+    TREE_FIELD_BORDER_W, TREE_FIELD_ERROR_BORDER, TREE_FIELD_NOTE_GAP, TREE_FIELD_NOTE_PAD_X,
+    TREE_FIELD_NOTE_PAD_Y, TREE_FOOTER_VPAD, TREE_HOVER_BG, TREE_INDENT, TREE_MARKER_COLOR,
+    TREE_MARKER_W, TREE_PAD, TREE_ROW_INSET_Y, TREE_ROW_PAD, TREE_ROW_RADIUS, TREE_TEXT_COLOR,
+    VAULT_PAD_X,
 };
 
 /// The per-frame inputs [`build_display_list`] needs beyond the layout itself:
@@ -175,19 +176,37 @@ fn text_cmd(
     }
 }
 
-/// Scissor a text command to the window x-range `[left, right)`: each glyph is
-/// clipped there at draw time, and the damage bounds tighten to the same range so
-/// a repaint stays inside it. Used for the tab labels, which slide under the
-/// strip's edges when the strip scrolls. A non-text command passes through.
-fn clip_text_x(mut cmd: DrawCmd, left: i32, right: i32) -> DrawCmd {
+/// Cut a text command hard at the edges of the window x-range `[left, right)`.
+fn clip_text_x(cmd: DrawCmd, left: i32, right: i32) -> DrawCmd {
+    clip_text(cmd, ClipX::hard(left, right))
+}
+
+/// Scissor a text command to `clip`: each glyph is clipped there at draw time, and the
+/// damage bounds tighten to the same range so a repaint stays inside it. A non-text
+/// command passes through.
+fn clip_text(mut cmd: DrawCmd, clip: ClipX) -> DrawCmd {
     if let DrawCmd::Text { clip_x, bounds, .. } = &mut cmd {
-        *clip_x = Some([left, right]);
-        let x0 = bounds.x.max(left);
-        let x1 = (bounds.x + bounds.w).min(right);
+        *clip_x = Some(clip);
+        let x0 = bounds.x.max(clip.left);
+        let x1 = (bounds.x + bounds.w).min(clip.right);
         bounds.x = x0;
         bounds.w = (x1 - x0).max(0);
     }
     cmd
+}
+
+/// The clip of a label spanning `[x, end)` that shows only between `left` and `right`.
+/// It fades out over `fade` pixels at an edge it is cut at. The fade takes at most half
+/// of what shows, so the start of a short label stays readable.
+fn label_clip(x: i32, end: i32, left: i32, right: i32, fade: i32) -> ClipX {
+    let shown = (end.min(right) - x.max(left)).max(0);
+    let fade = u16::try_from(fade.min(shown / 2)).unwrap_or(0);
+    ClipX {
+        left,
+        right,
+        fade_left: if x < left { fade } else { 0 },
+        fade_right: if end > right { fade } else { 0 },
+    }
 }
 
 /// Which corners of a highlight row round: the ones on the outline of the shape
@@ -3092,31 +3111,32 @@ fn push_tab_body(
     };
     let band = tab_band(tab.rect, scale);
     let baseline = band.y + (band.h - (m.ascent + m.descent)) / 2 + m.ascent;
-    // The label hard-cuts at the gap before the close box (no ellipsis), and never
-    // past the viewport, so a long name fills the space and slides under both edges.
+    // The label is cut at the gap before the close box, and never drawn past the
+    // viewport, so a long name fills the space and slides under both edges.
     let label_right = (tab.close.x - scale.px(TAB_CLOSE_GAP)).min(clip[1]);
     let face = if view.hold == Hold::Preview {
         ctx.italic()
     } else {
         ctx.regular()
     };
-    list.push(clip_text_x(
-        text_cmd(
-            face,
-            tab.rect.x + pad,
-            baseline,
-            label_right,
-            color,
-            view.label.to_string(),
-            m,
-        ),
+    let label_x = tab.rect.x + pad;
+    let label_w = shape::text_advance(ctx.fonts.face_for(face), view.label).ceil() as i32;
+    let label_clip = label_clip(
+        label_x,
+        label_x + label_w,
         clip[0],
         label_right,
+        scale.px(TAB_LABEL_FADE),
+    );
+    let label = view.label.to_string();
+    list.push(clip_text(
+        text_cmd(face, label_x, baseline, label_right, color, label, m),
+        label_clip,
     ));
     if view.gone {
-        let label_w = shape::text_advance(ctx.fonts.face_for(face), view.label).ceil() as i32;
-        let x0 = (tab.rect.x + pad).max(clip[0]);
-        let x1 = (tab.rect.x + pad + label_w).min(label_right);
+        // The line stops halfway into a fade, where the letters it strikes are faint.
+        let x0 = label_x.max(clip[0]) + i32::from(label_clip.fade_left) / 2;
+        let x1 = (label_x + label_w).min(label_right) - i32::from(label_clip.fade_right) / 2;
         if x1 > x0 {
             list.push(DrawCmd::Fill {
                 rect: Rect {
@@ -6358,13 +6378,16 @@ mod tests {
         assert_eq!(cut.x, hits[2].rect.x + TAB_PAD_X);
         assert_eq!(
             cut.x + cut.w,
-            hits[2].close.x - TAB_CLOSE_GAP,
-            "the line stops where the label is cut"
+            hits[2].close.x - TAB_CLOSE_GAP - TAB_LABEL_FADE / 2,
+            "the line stops halfway into the fade"
         );
 
-        // Scrolled under the strip's left edge, the line slides under it too.
+        // Scrolled under the strip's left edge, the line slides under it too, and starts
+        // halfway into the fade there.
         let slid = strikes(&tabs, TAB_PAD_X + 5)[0];
-        assert_eq!((slid.x, slid.w), (strip.x, short.w - 5));
+        let shown = short.w - 5;
+        assert_eq!(slid.x, strip.x + TAB_LABEL_FADE.min(shown / 2) / 2);
+        assert_eq!(slid.x + slid.w, strip.x + shown);
     }
 
     #[test]
@@ -6483,6 +6506,58 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_label_fades_out_only_where_it_is_cut() {
+        let fades = |x: i32, end: i32| {
+            let clip = label_clip(x, end, 100, 200, 16);
+            (clip.fade_left, clip.fade_right)
+        };
+        // A label that ends right at the edge is whole.
+        assert_eq!(fades(100, 200), (0, 0));
+        assert_eq!(fades(100, 201), (0, 16));
+        assert_eq!(fades(99, 180), (16, 0));
+        assert_eq!(fades(60, 260), (16, 16));
+        // One with little left to show keeps half of that whole.
+        assert_eq!(fades(180, 260), (0, 10));
+        assert_eq!(fades(220, 260), (0, 0), "nothing shows");
+
+        // On a strip: a long name fades before the close box, a short one does not.
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 700,
+            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+        };
+        let long = "a name much longer than any tab is wide";
+        let tabs = views(&["a", long], &[], &[]);
+        let strip = TabStrip {
+            rect,
+            tabs: &tabs,
+            active: 0,
+            hovered: None,
+            close_hover: None,
+            new_hover: false,
+            scroll_x: 0,
+            drag: None,
+        };
+        let mut list = DisplayList::new();
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        push_top_bar(&mut list, &ctx, rect, None, [Some(strip), None], [None; 2]);
+        let faded = |label: &str| {
+            list.iter().find_map(|c| match c {
+                DrawCmd::Text {
+                    text,
+                    clip_x: Some(c),
+                    ..
+                } if text == label => Some((c.fade_left, c.fade_right)),
+                _ => None,
+            })
+        };
+        assert_eq!(faded("a"), Some((0, 0)));
+        assert_eq!(faded(long), Some((0, 16)));
+    }
+
+    #[test]
     fn a_scrolled_strip_scissors_its_tabs_to_the_visible_lane() {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
         let top = top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE);
@@ -6537,8 +6612,8 @@ mod tests {
             } = c
             {
                 clipped_labels += 1;
-                assert_eq!(cx[0], strip_rect.x, "scissored at the strip's left edge");
-                assert!(cx[1] <= vr, "scissor stops at or before the + lane");
+                assert_eq!(cx.left, strip_rect.x, "scissored at the strip's left edge");
+                assert!(cx.right <= vr, "scissor stops at or before the + lane");
                 assert!(
                     bounds.x >= strip_rect.x,
                     "bounds do not reach left of the strip"

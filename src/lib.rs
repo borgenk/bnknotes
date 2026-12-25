@@ -46,6 +46,7 @@ mod lane;
 mod layout;
 mod markdown;
 mod menu;
+mod nesting;
 mod paint;
 mod palette;
 mod pane;

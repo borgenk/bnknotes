@@ -74,6 +74,7 @@ use std::ops::Range;
 use crate::fold::FoldMap;
 use crate::frontmatter;
 use crate::markdown::{self, TextSizes};
+use crate::nesting::{self, OpenItems};
 use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metrics};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
@@ -93,10 +94,8 @@ const CODE_PAD_X: i32 = 10;
 /// continuations add the marker's width on top for the hanging indent.
 const LIST_INDENT: i32 = 14;
 
-/// Extra left indent per nesting level, on top of [`LIST_INDENT`]. The source's two
-/// leading spaces per level advance only a few pixels, too little to read as nesting,
-/// so each depth steps in by this fixed amount as well and the levels separate
-/// clearly. Depth 0 (a top-level item) adds nothing.
+/// Extra left indent per nesting level, on top of LIST_INDENT. The source's own
+/// indentation can advance only a few pixels a level, too little to read as nesting.
 const LIST_NEST_INDENT: i32 = 18;
 
 /// Vertical breathing room above and below a rendered block image, so it does not
@@ -777,7 +776,8 @@ struct Fence {
     ticks: u8,
     /// The language its info string selected, which every line is highlighted in.
     lang: crate::syntax::Lang,
-    /// Its leading spaces under a list item, which are the item's, not the code's.
+    /// The column it starts at under a list item. The indentation up to it is the
+    /// item's, not the code's.
     indent: u16,
 }
 
@@ -803,7 +803,7 @@ impl Fence {
     /// How many leading bytes of a line in the block are the list item's
     /// indentation. A line indented less than the fence has only what is there.
     fn item_indent(self, line: &str) -> usize {
-        markdown::leading_indent(line).min(usize::from(self.indent))
+        markdown::indent_within(line, usize::from(self.indent)).0
     }
 }
 
@@ -812,61 +812,58 @@ impl Fence {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct LineCarry {
     fence: Option<Fence>,
-    list_depth: Option<usize>,
+    items: OpenItems,
 }
 
 impl LineCarry {
-    fn new(fence: Option<Fence>, list_depth: Option<usize>) -> Self {
-        Self { fence, list_depth }
-    }
-
     /// The carry in the form [`LineIndex::entry_packed`] hands back, so a build
     /// that jumps a folded span resumes in the state its lines would have left.
-    fn from_packed((fence, depth): (u32, i16)) -> Self {
+    fn from_packed((fence, items): (u32, OpenItems)) -> Self {
         Self {
             fence: Fence::unpack(fence),
-            list_depth: (depth >= 0).then_some(depth as usize),
+            items,
         }
-    }
-
-    fn pair(self) -> (Option<Fence>, Option<usize>) {
-        (self.fence, self.list_depth)
     }
 
     /// Open the block `line` starts, if it is a fence: one at the margin, which ends
     /// any list, or one indented under an open list, which leaves the list as it is.
     fn open_fence(&mut self, line: &str) -> Option<Fence> {
-        let indent = markdown::leading_indent(line);
-        let in_item = indent >= markdown::LIST_INDENT_SPACES && self.list_depth.is_some();
+        let (indent, column) = markdown::indent_within(line, usize::MAX);
+        let in_item = !self.items.containing(column).is_empty();
         if indent > 0 && !in_item {
             return None;
         }
         let ticks = markdown::opens_code_fence(&line[indent..])?;
         if !in_item {
-            self.list_depth = None;
+            self.items.clear();
         }
         let fence = Fence {
             ticks: u8::try_from(ticks).unwrap_or(u8::MAX),
             lang: crate::syntax::Lang::from_info(&line[indent + ticks..]),
-            indent: u16::try_from(indent).unwrap_or(u16::MAX),
+            indent: u16::try_from(column).unwrap_or(u16::MAX),
         };
         self.fence = Some(fence);
         Some(fence)
     }
 
-    /// The depth of the list item `fence` is in, the deepest open one whose text it
-    /// reaches, or `None` for a fence at the margin.
-    fn fence_item(self, fence: Fence) -> Option<usize> {
-        let levels = usize::from(fence.indent) / markdown::LIST_INDENT_SPACES;
-        Some(self.list_depth?.min(levels.checked_sub(1)?))
+    /// The list items a fence is in, none for one at the margin.
+    fn fence_items(self, fence: Fence) -> OpenItems {
+        self.items.containing(usize::from(fence.indent))
+    }
+
+    /// The column a line has to reach to be in the list item whose block is open.
+    /// None with no block open, or with one at the margin.
+    fn fence_text_column(self) -> Option<usize> {
+        self.fence_items(self.fence?).text_column()
     }
 
     /// End a list item's open block at a `line` whose text starts left of the
     /// item's: it is markdown again, with the list still open. A blank line stays
     /// in the block.
     fn end_dedented_fence(&mut self, line: &str) {
-        if let Some(depth) = self.fence.and_then(|fence| self.fence_item(fence))
-            && markdown::indent_columns(line) < (depth + 1) * markdown::LIST_INDENT_SPACES
+        if self
+            .fence_text_column()
+            .is_some_and(|column| markdown::indent_columns(line) < column)
             && !line.trim().is_empty()
         {
             self.fence = None;
@@ -949,22 +946,13 @@ impl Layout {
         let n = ctx.rope.len_lines();
         let start = band_start.min(n);
         let end = band_end.min(n).max(start);
-        let (fence, list_depth) = index.entry_state(start);
-        Self::build_range(
-            ctx,
-            left,
-            box_top_seed,
-            start,
-            end,
-            LineCarry::new(fence, list_depth),
-        )
+        let carry = index.entry_state(start);
+        Self::build_range(ctx, left, box_top_seed, start, end, carry)
     }
 
-    /// Lay out logical lines `[start, end)` starting at content-space top
-    /// `box_top_seed`, seeded with the cross-line carry (`fence`, `list_depth`)
-    /// entering `start`. The one loop behind both the full build
-    /// ([`Self::build_with_images`], `0..n` from ground state) and the windowed
-    /// build ([`Self::build_window`], a band seeded from the index).
+    /// Lay out the logical lines start..end from content-space top box_top_seed, with
+    /// the carry entering start. The one loop behind the full build, seeded from ground
+    /// state, and the windowed one, seeded from the index.
     fn build_range(
         ctx: &LayoutCtx,
         left: i32,
@@ -2159,12 +2147,7 @@ impl LineClass {
 
     /// A list or task item hangs its wrapped continuations under the text.
     fn is_list(&self) -> bool {
-        matches!(
-            self.style,
-            markdown::LineStyle::Bullet
-                | markdown::LineStyle::Ordered
-                | markdown::LineStyle::Task { .. }
-        )
+        self.style.is_list_item()
     }
 
     /// The left inset shared by every segment, and how much it narrows the wrap
@@ -2185,23 +2168,20 @@ impl LineClass {
         }
     }
 
-    /// The hanging indent for wrapped continuations: the block marker's rendered
-    /// width plus its column pad, measured in the regular face at this line's size,
-    /// so it matches what the marker run itself advances. A list continuation line
-    /// has no marker and hangs past its leading spaces, under its own text, while
-    /// that leaves at least half of wrap_width for the text. Its indentation is
-    /// unbounded, so a deeper one wraps at the list indent, where its rows keep
-    /// room for whole words.
+    /// The hanging indent for wrapped rows: past the block marker, or a continuation
+    /// line's indentation. Indentation in a list is unbounded, so past half of
+    /// wrap_width the rows start at the list indent, where whole words fit.
     fn block_indent(&self, fonts: &Fonts, line: &str, wrap_width: i32) -> i32 {
-        if self.list_continuation {
-            let face = fonts.face(self.size, FontStyle::Regular);
-            let spaces = markdown::leading_indent(line);
-            let hang = shape::text_advance(face, &line[..spaces]).round() as i32;
-            if wrap_width > 0 && 2 * hang > wrap_width {
-                0
-            } else {
-                hang
-            }
+        if !self.is_list() && !self.list_continuation {
+            return self.marker_hang(fonts, line);
+        }
+        let face = fonts.face(self.size, FontStyle::Regular);
+        let spaces = markdown::leading_indent(line);
+        let indent = shape::text_advance(face, &line[..spaces]).round() as i32;
+        if wrap_width > 0 && 2 * indent > wrap_width {
+            0
+        } else if self.list_continuation {
+            indent
         } else {
             self.marker_hang(fonts, line)
         }
@@ -2254,12 +2234,9 @@ fn task_column_pad(face: &Face, line: &str, marker: usize) -> u16 {
     (column.round() - shape::text_advance(face, marker).round()).max(0.0) as u16
 }
 
-/// Classify one logical `line` for [`lay_line`]: resolve its block style (raw
-/// frontmatter, fenced code continuation, a fence opener, or ordinary markdown
-/// with list nesting),
-/// fill `pool.spans` with its inline markup, and thread the cross-line carry
-/// (`fence`, `list_depth`). `on_line` is whether the cursor/selection touches the
-/// line, which controls whether a delimiter's markers are revealed.
+/// Resolve a line's block style, fill pool.spans with its inline markup, and advance
+/// the carry through it. on_line is whether the cursor or selection touches the line,
+/// which reveals its markers.
 fn classify_line(
     ctx: &LayoutCtx,
     line: &str,
@@ -2272,8 +2249,7 @@ fn classify_line(
         // Raw metadata: no markdown at all, so the `---` delimiters are not thematic
         // breaks and a value's `*` or `[..]` is not emphasis or a link. Nothing
         // carries into the document below, which starts fresh past the block.
-        carry.fence = None;
-        carry.list_depth = None;
+        *carry = LineCarry::default();
         code_block_spans_into(line, 0, false, crate::syntax::Lang::Yaml, &mut pool.spans);
         code_line_class(ctx, 0, 0, true)
     } else if let Some(fence) = carry.fence {
@@ -2284,15 +2260,13 @@ fn classify_line(
         if delimiter {
             carry.fence = None;
         }
-        let item = carry.fence_item(fence);
+        let item = carry.fence_items(fence).depth();
         fence_line(ctx, line, on_line, delimiter, fence, item, pool)
     } else if let Some(fence) = carry.open_fence(line) {
-        let item = carry.fence_item(fence);
+        let item = carry.fence_items(fence).depth();
         fence_line(ctx, line, on_line, true, fence, item, pool)
     } else {
-        // Ordinary markdown. Resolve list nesting across lines: an item deeper than
-        // one past the previous item has no parent and renders as body.
-        let (style, marker, continuation) = resolve_list(line, &mut carry.list_depth);
+        let (style, marker, continuation) = resolve_list(line, &mut carry.items);
         line_spans_into(line, marker, &mut pool.inline, &mut pool.spans);
         let size = markdown::font_size(style, ctx.sizes);
         let column_pad = match style {
@@ -2308,7 +2282,7 @@ fn classify_line(
             block_persists: markdown::block_marker_persists(line, style, marker),
             revealed: on_line,
             code_block: false,
-            list_depth: carry.list_depth.unwrap_or(0),
+            list_depth: carry.items.depth().unwrap_or(0),
             list_continuation: continuation,
             column_pad,
             panel_inset: 0,
@@ -2414,21 +2388,9 @@ struct Laid {
     table_row: bool,
 }
 
-/// Lay out one logical line `[ls, le)` starting at content-space top `box_top`,
-/// appending its visual line(s) to `out`. `fence` and `list_depth` are
-/// the only cross-line carry, threaded by `&mut`; everything else is a pure
-/// function of this line's text plus `active`/`image_ui`, which decide which markup
-/// the line draws (and so where it wraps) and whether an image shows its source.
-/// This is the single per-line unit shared by the full
-/// [`Layout::build_with_images`] loop and the windowed build, so the two can never
-/// disagree on a line's shape.
-///
-/// `pool` supplies the per-line scratch buffers (`clusters`, `segments`), owned by
-/// the caller's build loop and reused across every line so laying out a line
-/// clears and refills them instead of allocating fresh Vecs. `tables` is the same
-/// idea for the one table being walked: per-table work reached from this per-line
-/// path (block detection, column fitting) is paid by a table's first row and read
-/// by the rest.
+/// Append the visual lines of one logical line to out, starting at content-space top
+/// box_top. Only carry crosses lines, so the full and the windowed build agree on a
+/// line's shape. Scratch comes from pool, and per-table work is kept in tables.
 #[allow(clippy::too_many_arguments)]
 fn lay_line(
     ctx: &LayoutCtx,
@@ -2476,7 +2438,7 @@ fn lay_line(
         // table state threads the carry. Every row of a table carries an unescaped
         // pipe, so the text in hand rules a line out before the rope is read again.
         if table_row && let Some((span, role)) = tables.locate(ctx.rope, line_no) {
-            carry.list_depth = None;
+            carry.items.clear();
             // A table cell wraps against its source, so a row's height is the same
             // revealed or not and there is nothing for a reveal to reflow.
             let height = match role {
@@ -2495,7 +2457,7 @@ fn lay_line(
             && let Some((width, height, pending)) =
                 picture_box(ctx, &line[link.path.0..link.path.1])
         {
-            carry.list_depth = None;
+            carry.items.clear();
             let image = ImageBox {
                 path_start: ls + link.path.0,
                 path_end: ls + link.path.1,
@@ -2701,11 +2663,9 @@ struct ChunkOut {
     end: LineCarry,
 }
 
-/// Measure logical lines `[lo, hi)` of `rope` into `LineRec`s, starting from the
-/// given entry state (`None`/`None` is ground, no fence or list), and report the
-/// entry state left at the end. The single measure loop behind the sequential
-/// [`LineIndex::build`], the parallel workers, and the stitch re-measure; a worker
-/// runs it on its own `fonts`.
+/// Measure the logical lines lo..hi from the given entry state, and report the state
+/// left at the end. The one measure loop behind the sequential build, the parallel
+/// workers, each on fonts of its own, and the stitch re-measure.
 fn measure_chunk(
     ctx: &LayoutCtx,
     lo: usize,
@@ -2747,8 +2707,8 @@ struct LineRec {
     wrap_extra: i32,
     /// The packed code fence open entering this line (0 = not in a fence).
     fence_in: u32,
-    /// List nesting depth entering this line (-1 = not in a list).
-    depth_in: i16,
+    /// The list items open entering this line.
+    items_in: OpenItems,
     /// ATX heading level 1..=6, or 0 on a line that is not a heading. Recorded
     /// with the carry state in hand, so a `#` inside a code fence reads as the
     /// code it is. [`crate::fold`] resolves heading sections from this.
@@ -2841,9 +2801,8 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    /// Measure one logical line `i`'s record, advancing the carry state
-    /// (`fence`/`list_depth`) through it. Shared by [`Self::build`] and
-    /// [`Self::update`] so the incremental path can never disagree with a rebuild.
+    /// Measure one logical line's record, advancing the carry through it. A build and an
+    /// update both measure here, so they cannot disagree.
     #[allow(clippy::too_many_arguments)]
     fn measure_line(
         ctx: &LayoutCtx,
@@ -2861,12 +2820,9 @@ impl LineIndex {
         // Read the heading level off the measured rows before the reveal pass
         // below reuses `scratch`. A wrapped heading repeats its level on every row.
         let heading_level = scratch.iter().find_map(|v| v.heading).unwrap_or(0);
-        // A decoded standalone image is the one line whose reveal adds whole rows of
-        // its own (its editable source), so it is measured revealed here. Re-running
-        // from the pre-line carry reproduces the same state mutation (an image forces
-        // list_depth=None, fence must be None), so the throwaway `revealed_carry` is
-        // discarded. Every other line's reveal only re-wraps, which `lay_line`
-        // already priced.
+        // A decoded standalone image is the one line whose reveal adds rows of its own,
+        // its editable source, so it is measured revealed here. It leaves the carry as
+        // the first pass did, and the second pass's copy is dropped.
         let image_extra = if scratch.iter().any(|v| v.image.is_some()) {
             let mut revealed_carry = carry_in;
             let revealed_ctx = ctx.with_pinned(logical.start);
@@ -2891,7 +2847,7 @@ impl LineIndex {
             image_extra,
             wrap_extra: laid.wrap_extra,
             fence_in: carry_in.fence.map_or(0, |f| f.packed()),
-            depth_in: carry_in.list_depth.map_or(-1, |d| d as i16),
+            items_in: carry_in.items,
             heading: heading_level,
             table_row: laid.table_row,
         }
@@ -3116,8 +3072,7 @@ impl LineIndex {
             front
         };
 
-        let (fence, list_depth) = self.entry_state(front);
-        let mut carry = LineCarry::new(fence, list_depth);
+        let mut carry = self.entry_state(front);
         let mut mid: Vec<LineRec> = Vec::new();
         let mut scratch: Vec<VisualLine> = Vec::new();
         let mut pool = LayoutScratch::default();
@@ -3133,7 +3088,7 @@ impl LineIndex {
                 let joins_table = was_row(old_i)
                     && (mid.last().is_some_and(|rec| rec.table_row)
                         || (old_i > 0 && was_row(old_i - 1)));
-                if !joins_table && carry.pair() == self.entry_state(old_i) {
+                if !joins_table && carry == self.entry_state(old_i) {
                     break old_i;
                 }
             }
@@ -3243,41 +3198,63 @@ impl LineIndex {
         self.recs.get(line).map_or(0, |r| r.image_extra)
     }
 
-    /// The cross-line carry state entering logical line `line`: the open fence (its
-    /// backtick count, language and indentation) and the list nesting depth. Used to
-    /// seed a
+    /// The cross-line carry state entering a logical line. Used to seed a
     /// mid-document window and to detect re-sync during an incremental update.
-    fn entry_state(&self, line: usize) -> (Option<Fence>, Option<usize>) {
-        match self.recs.get(line) {
-            Some(rec) => (
-                Fence::unpack(rec.fence_in),
-                (rec.depth_in >= 0).then_some(rec.depth_in as usize),
-            ),
-            None => (None, None),
-        }
+    fn entry_state(&self, line: usize) -> LineCarry {
+        LineCarry::from_packed(self.entry_packed(line))
     }
 
     /// [`Self::entry_state`] in its stored form, for a [`crate::fold::FoldMap`] to
     /// carry across a span it hides and hand back to the layout walk.
-    pub fn entry_packed(&self, line: usize) -> (u32, i16) {
+    pub fn entry_packed(&self, line: usize) -> (u32, OpenItems) {
         self.recs
             .get(line)
-            .map_or((0, -1), |rec| (rec.fence_in, rec.depth_in))
+            .map_or_else(Default::default, |rec| (rec.fence_in, rec.items_in))
     }
 
-    /// The deepest level the list item on `line` can nest to and still be an item:
-    /// one past the item open above it, and not into a block left open there. A list
-    /// marker in a code block or frontmatter is text, which nothing limits.
-    pub fn deepest_nesting(&self, rope: &Rope, line: usize) -> usize {
-        let (fence, list_depth) = self.entry_state(line);
-        let mut carry = LineCarry::new(fence, list_depth);
+    /// How many columns the list item on a line moves by to nest one level deeper, or with
+    /// outdent to leave the item it is in. None where it cannot, and on a line that is no
+    /// item. A marker in code is text, which moves one unit.
+    pub fn nest_by(&self, rope: &Rope, line: usize, outdent: bool) -> Option<isize> {
         let (start, end) = rope.line_content_range(line);
-        let block_item = fence.and_then(|fence| carry.fence_item(fence));
-        carry.end_dedented_fence(&rope.slice(start..end).as_cow());
-        if carry.fence.is_some() || self.frontmatter.is_some_and(|end| line < end) {
-            return usize::MAX;
+        let text = rope.slice(start..end).as_cow();
+        if !markdown::style_of(&text).is_list_item() {
+            return None;
         }
-        block_item.unwrap_or(carry.list_depth.map_or(0, |depth| depth + 1))
+        let column = markdown::indent_columns(&text);
+        let (from, to) = if self.code_column(rope, line).is_some() {
+            let unit = markdown::LIST_INDENT_SPACES;
+            let to = if outdent {
+                (column > 0).then_some(column.saturating_sub(unit))
+            } else {
+                Some(column + unit)
+            };
+            (column, to?)
+        } else {
+            let carry = self.entry_state(line);
+            // A block this line ended would take it back past the block's own column.
+            let block = carry.fence_text_column().unwrap_or(usize::MAX);
+            let to = if outdent {
+                carry.items.shallower(column)
+            } else {
+                carry.items.deeper(column).filter(|&to| to < block)
+            };
+            (nesting::item_column(column), to?)
+        };
+        Some(to as isize - from as isize)
+    }
+
+    /// The column the code on a line of a code block starts at, which is its fence's,
+    /// or None on a line that is not code. Frontmatter is code at the margin.
+    pub fn code_column(&self, rope: &Rope, line: usize) -> Option<usize> {
+        if self.frontmatter.is_some_and(|end| line < end) {
+            return Some(0);
+        }
+        let mut carry = self.entry_state(line);
+        carry.fence?;
+        let (start, end) = rope.line_content_range(line);
+        carry.end_dedented_fence(&rope.slice(start..end).as_cow());
+        Some(usize::from(carry.fence?.indent))
     }
 
     /// How many logical lines the document's frontmatter block covers, if it has
@@ -3374,50 +3351,27 @@ fn rect_contains(rect: &Rect, x: f32, y: f32) -> bool {
         && y < (rect.y + rect.h) as f32
 }
 
-/// Resolve a line's block style against the running list nesting `list_depth`
-/// (the depth of the most recent valid list item, or `None` outside a list),
-/// returning the effective style, its block-marker length, and whether the line
-/// is a list continuation. A list item nests by leading indentation
-/// ([`markdown::LIST_INDENT_SPACES`] per level); it only renders as a list item
-/// when its parent, one level shallower, is present above it, otherwise it falls
-/// back to plain body text (marker length `0`). An indented plain line under an
-/// open list continues the current item (a Shift+Enter continuation): the nesting
-/// is kept and the line is flagged so the layout insets it under the item text
-/// with no bullet. Blank lines leave the nesting untouched; any other non-list
-/// line ends it.
-fn resolve_list(line: &str, list_depth: &mut Option<usize>) -> (markdown::LineStyle, usize, bool) {
+/// Resolve a line's block style against the list items open above it: its style, its
+/// block marker's length, and whether it continues an item, as an indented plain line
+/// in a list does. An indented item with no list open is body text.
+fn resolve_list(line: &str, items: &mut OpenItems) -> (markdown::LineStyle, usize, bool) {
     let (style, marker) = markdown::classify(line);
-    match style {
-        markdown::LineStyle::Bullet
-        | markdown::LineStyle::Ordered
-        | markdown::LineStyle::Task { .. } => {
-            let depth = markdown::leading_indent(line) / markdown::LIST_INDENT_SPACES;
-            let allowed = list_depth.map_or(0, |d| d + 1);
-            if depth <= allowed {
-                *list_depth = Some(depth);
-                (style, marker, false)
-            } else {
-                // Over-nested: no parent one level up, so render as plain text.
-                *list_depth = None;
-                (markdown::LineStyle::Body, 0, false)
-            }
-        }
-        markdown::LineStyle::Body
-            if !line.trim().is_empty()
-                && list_depth.is_some()
-                && markdown::leading_indent(line) >= markdown::LIST_INDENT_SPACES =>
-        {
-            // Indented plain text under an open list: a continuation of the current
-            // item. Keep the nesting so a following sibling still nests correctly.
-            (markdown::LineStyle::Body, 0, true)
-        }
-        other => {
-            if !line.trim().is_empty() {
-                *list_depth = None;
-            }
-            (other, marker, false)
-        }
+    if style.is_list_item() {
+        return if items.open(markdown::indent_columns(line)) {
+            (style, marker, false)
+        } else {
+            (markdown::LineStyle::Body, 0, false)
+        };
     }
+    if items.is_empty() || line.trim().is_empty() {
+        return (style, marker, false);
+    }
+    let continues = style == markdown::LineStyle::Body
+        && !items.containing(markdown::indent_columns(line)).is_empty();
+    if !continues {
+        items.clear();
+    }
+    (style, marker, continues)
 }
 
 /// Fill `out` with the full inline span list of a logical `line`, line-relative:
@@ -4679,6 +4633,8 @@ mod tests {
         "plain paragraph with no markup at all here",
         "# Heading one\n\nbody text\n\n## Two\n\nmore\n",
         "- a\n- b\n  - nested\n  - deeper still and long enough to wrap somewhere\n- c\n",
+        "- a\n    - four in\n        - eight in and long enough to wrap somewhere\n  - two in\n- b\n",
+        "1. a\n\t- tab\n\t\t- two tabs\n\t\t  ```\n\t\t  code\n\t- tab and long enough to wrap somewhere\n2. b\n",
         "1. one\n2. two\n3. three\n",
         "- [ ] todo item\n- [x] done item\n",
         "> a quote long enough to wrap across a narrow column of pixels here now\n",
@@ -6936,21 +6892,87 @@ mod tests {
         }
     }
 
+    /// The gutter and nesting inset of each visual line of src, laid out with nothing
+    /// revealed.
+    fn nesting(f: &Fonts, src: &str) -> Vec<(Gutter, i32)> {
+        let l = Layout::build(f, &rope(src), LEFT, TOP, 1_000_000, BODY, NO_REVEAL);
+        l.lines()
+            .iter()
+            .map(|line| (line.gutter, line.indent))
+            .collect()
+    }
+
     #[test]
-    fn an_over_nested_item_without_a_parent_renders_as_body() {
+    fn an_indented_item_with_no_list_above_it_renders_as_body() {
         let f = fonts();
-        // Depth 2 (four spaces) right after a depth-0 item: no depth-1 parent.
-        let r = rope("- a\n    - b");
-        let l = layout(&f, &r);
-        let over = &l.lines()[1];
-        assert_eq!(over.gutter, Gutter::None, "no bullet without a parent");
-        assert_eq!(over.indent, 0, "and not given the list indent");
+        for src in ["  - b", "\t- b", "- a\n\ntext\n    - b"] {
+            let last = *nesting(&f, src).last().unwrap();
+            assert_eq!(last, (Gutter::None, 0), "{src:?}");
+        }
+        let l = layout(&f, &rope("    - b"));
         assert!(
-            l.run_slice(over)
+            l.run_slice(&l.lines()[0])
                 .iter()
                 .all(|run| matches!(run.kind, markdown::SpanKind::Text(_))),
             "the whole line is plain body text, no marker"
         );
+    }
+
+    #[test]
+    fn items_nest_by_the_ones_above_whatever_they_are_indented_with() {
+        let f = fonts();
+        // a, two items in it, one in the second of them, and one beside a. Every way
+        // to write that draws the same.
+        let expected =
+            [0, 1, 1, 2, 0].map(|depth| (Gutter::Bullet, LIST_INDENT + depth * LIST_NEST_INDENT));
+        for unit in ["  ", "   ", "    ", "\t", "      "] {
+            let src = format!("- a\n{unit}- b\n{unit}- c\n{unit}{unit}- d\n- e");
+            assert_eq!(nesting(&f, &src), expected, "{src:?}");
+        }
+        // Tabs and spaces that reach the same column are the same indentation.
+        let mixed = "- a\n\t- b\n    - c\n  \t\t- d\n- e";
+        assert_eq!(nesting(&f, mixed), expected);
+        // A continuation line keeps the list open however it is indented.
+        let continued = nesting(&f, "- a\n\t- b\n\t  text\n\t- c");
+        let level = LIST_INDENT + LIST_NEST_INDENT;
+        assert_eq!(
+            continued[2..],
+            [(Gutter::None, level), (Gutter::Bullet, level)]
+        );
+    }
+
+    #[test]
+    fn tab_and_space_indented_siblings_line_up() {
+        let f = fonts();
+        let src = "- a\n\t- bbb\n    - ccc\n\t- [ ] ddd\n    - [ ] eee";
+        let r = rope(src);
+        let l = Layout::build(&f, &r, LEFT, TOP, 1_000_000, BODY, NO_REVEAL);
+        let x = |label: &str| l.caret(&f, &r, src.find(label).unwrap()).0;
+        assert_eq!(x("bbb"), x("ccc"));
+        assert_eq!(x("ddd"), x("eee"));
+        assert!(x("bbb") > x("a"));
+    }
+
+    #[test]
+    fn a_nested_item_indented_past_half_the_column_wraps_at_the_list_indent() {
+        let f = fonts();
+        let src = format!(
+            "- a\n{}- aaaa bbbb cccc dddd eeee ffff gggg",
+            " ".repeat(30)
+        );
+        let r = rope(&src);
+        let l = Layout::build(&f, &r, LEFT, TOP, 200, BODY, (0, 0));
+        assert_eq!(l.lines()[1].gutter, Gutter::Bullet);
+        let wrapped = &l.lines()[2..];
+        assert!(!wrapped.is_empty(), "the item wraps");
+        for row in wrapped {
+            assert_eq!(row.indent, LIST_INDENT + LIST_NEST_INDENT);
+            assert_eq!(
+                src.as_bytes()[row.start - 1],
+                b' ',
+                "a row starts at a word"
+            );
+        }
     }
 
     #[test]
@@ -6963,7 +6985,7 @@ mod tests {
         let mut buf = crate::text::TextBuffer::new();
         buf.insert_str("- a\n  - b\n    - c");
         buf.set_cursor(8, false); // on the middle item "  - b"
-        buf.nest_list_item(true, 0); // Shift+Tab: outdent b
+        buf.move_list_item(-2, |_| None); // Shift+Tab: outdent b
         let l = Layout::build(&f, buf.rope(), LEFT, TOP, 1_000_000, BODY, (0, 0));
         let third = &l.lines()[2];
         assert_eq!(
@@ -7222,7 +7244,7 @@ mod tests {
     #[test]
     fn nested_tasks_follow_list_nesting() {
         let f = fonts();
-        // A task under a bullet parent renders; an over-nested one is body.
+        // A task in a list renders however far in it is; one with no list is body.
         let r = rope("- a\n  - [ ] sub\n    - [ ] fine");
         let l = Layout::build(&f, &r, LEFT, TOP, 1_000_000, BODY, (99, 99));
         assert_eq!(
@@ -7235,8 +7257,11 @@ mod tests {
             Gutter::Checkbox { checked: false },
             "each level deeper by one keeps nesting"
         );
-        let over = rope("- a\n    - [ ] orphan");
-        let l = Layout::build(&f, &over, LEFT, TOP, 1_000_000, BODY, (99, 99));
+        let far = rope("- a\n      - [ ] far");
+        let l = Layout::build(&f, &far, LEFT, TOP, 1_000_000, BODY, (99, 99));
+        assert_eq!(l.lines()[1].gutter, Gutter::Checkbox { checked: false });
+        let orphan = rope("text\n    - [ ] orphan");
+        let l = Layout::build(&f, &orphan, LEFT, TOP, 1_000_000, BODY, (99, 99));
         assert_eq!(l.lines()[1].gutter, Gutter::None, "no parent, no box");
         assert_eq!(l.lines()[1].task, None, "an orphan renders as plain body");
     }
@@ -7546,6 +7571,7 @@ mod tests {
             ("1. a", "   "),
             ("- [ ] a", "      "),
             ("10. a", "    "),
+            ("- a", "\t"),
         ] {
             let src = format!("{item}\n{pad}```rust\n{pad}- x\n{pad}# y\n{pad}```\n  - b\n- c");
             assert_eq!(

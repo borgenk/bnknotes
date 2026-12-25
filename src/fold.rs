@@ -30,6 +30,7 @@
 use std::collections::BTreeSet;
 
 use crate::layout::LineIndex;
+use crate::nesting::OpenItems;
 use crate::rope::Rope;
 
 /// Cap on remembered folds per document. Bounds the anchor set an untrusted state
@@ -225,10 +226,10 @@ struct HiddenSpan {
     /// Height hidden by every earlier span, so a query resolves in one binary
     /// search instead of a walk.
     before: i32,
-    /// The cross-line carry entering `end` (packed fence, list depth), so a
-    /// windowed layout that jumps this span resumes in the state the skipped lines
-    /// would have left it. Without it a fence opened inside a fold would leak.
-    exit: (u32, i16),
+    /// The cross-line carry entering end (packed fence, open list items), so a windowed
+    /// layout that jumps this span resumes in the state the skipped lines would have
+    /// left it.
+    exit: (u32, OpenItems),
     hide: Hide,
 }
 
@@ -339,7 +340,7 @@ impl FoldMap {
 
     /// The end of the span hiding `line`, with the carry state entering it, for a
     /// layout walk that needs to jump the whole run at once.
-    pub fn skip_from(&self, line: usize) -> Option<(usize, (u32, i16))> {
+    pub fn skip_from(&self, line: usize) -> Option<(usize, (u32, OpenItems))> {
         self.span_containing(line).map(|s| (s.end, s.exit))
     }
 
@@ -845,6 +846,6 @@ ran the numbers
         // is open and no list is nesting, whatever the metadata looked like.
         let text = "---\ncmd: ```\nlist: - one\n---\n# Monday\n";
         let map = front_map(text, &[], false);
-        assert_eq!(map.skip_from(0), Some((4, (0, -1))));
+        assert_eq!(map.skip_from(0), Some((4, (0, OpenItems::default()))));
     }
 }

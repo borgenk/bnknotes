@@ -29,7 +29,7 @@ use crate::scale::Scale;
 use crate::settings::Slider;
 use crate::store;
 use crate::target::{self, Target, names_heading};
-use crate::text::{DragGrain, TextBuffer};
+use crate::text::{DragGrain, SOFT_TAB, TextBuffer};
 use crate::theme::{CARET_COLOR, CARET_RESTING_COLOR, DIFF_MARGIN, FONT_SIZE, MARGIN, RAIL_W};
 use crate::tree;
 
@@ -3593,17 +3593,44 @@ impl EditorPane {
         self.text.enter()
     }
 
-    /// Tab on a list item: nest it one level deeper, or `outdent` it. It goes no
-    /// deeper than the layout would still draw it as an item.
+    /// Tab on a list item: nest it one level deeper, or outdent it. It goes no deeper
+    /// than the layout would still draw it as an item.
     pub(crate) fn nest_list_item(&mut self, fonts: &Fonts, rect: Rect, outdent: bool) -> bool {
         self.ensure_index(fonts, rect);
-        let rope = self.text.rope();
+        let Some(index) = self.line_index.as_ref() else {
+            return false;
+        };
+        let rope = self.text.rope().clone();
         let line = rope.byte_to_line(self.text.cursor());
-        let deepest = self
-            .line_index
-            .as_ref()
-            .map_or(0, |index| index.deepest_nesting(rope, line));
-        self.text.nest_list_item(outdent, deepest)
+        index
+            .nest_by(&rope, line, outdent)
+            .is_some_and(|by| (self.text).move_list_item(by, |line| index.code_column(&rope, line)))
+    }
+
+    /// Tab over a selection spanning lines, and Shift+Tab over one or on a line that
+    /// is no list item. A block holding items nests as the first of them does alone,
+    /// and stays where that one has nothing to nest under.
+    pub(crate) fn indent_block(&mut self, fonts: &Fonts, rect: Rect, outdent: bool) -> bool {
+        self.ensure_index(fonts, rect);
+        let Some(index) = self.line_index.as_ref() else {
+            return false;
+        };
+        let rope = self.text.rope().clone();
+        let (first, last) = self.text.block_lines();
+        let mut items = (first..=last)
+            .filter(|&line| self.text.line_is_list_item(line))
+            .map(|line| index.nest_by(&rope, line, outdent))
+            .peekable();
+        let soft_tab = SOFT_TAB.len() as isize;
+        let by = match (items.peek().is_some(), outdent) {
+            (false, false) => Some(soft_tab),
+            (false, true) => Some(-soft_tab),
+            (true, false) => items.next().flatten(),
+            // Items at the margin stay, and the first one that can move leads.
+            (true, true) => (items.flatten().find(|&by| by < 0))
+                .or(Some(-(markdown::LIST_INDENT_SPACES as isize))),
+        };
+        by.is_some_and(|by| (self.text).indent_block(by, |line| index.code_column(&rope, line)))
     }
 
     /// One of the delete keys. On a selected picture any of them removes the

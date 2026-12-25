@@ -16,12 +16,14 @@
 //!   delimiters hidden once the cursor leaves the line.
 //!
 //! Scope for now: ATX headings, bullet/ordered/quote lines (which may be indented
-//! for nesting, [`LIST_INDENT_SPACES`] per level), task-list items (`- [ ]` /
+//! for nesting, see the nesting module), task-list items (`- [ ]` /
 //! `- [x]`), thematic breaks (horizontal rules), inline code, bold/italic
 //! emphasis, strikethrough, and inline links. Indented *headings* and quotes are
 //! still not recognized; only list items nest.
 
 use std::ops::Range;
+
+use crate::platform::freetype::TAB_SPACES;
 
 /// The block style of one logical line. A closed set, extended as more markup
 /// lands.
@@ -44,6 +46,16 @@ pub enum LineStyle {
     /// A thematic break (horizontal rule): a line of `---`, `***`, `___`, or a
     /// spaced variant. Drawn as a horizontal line once the cursor leaves it.
     Rule,
+}
+
+impl LineStyle {
+    /// Whether this is a list item of any kind: bullet, ordered or task.
+    pub fn is_list_item(self) -> bool {
+        matches!(
+            self,
+            LineStyle::Bullet | LineStyle::Ordered | LineStyle::Task { .. }
+        )
+    }
 }
 
 /// An ATX heading's level and marker length (its `'#'` run plus the single
@@ -230,29 +242,39 @@ pub fn closes_code_fence(line: &str, open: usize) -> bool {
     ticks >= open && line[ticks..].trim().is_empty()
 }
 
-/// Spaces of leading indentation per list nesting level. A list item with this
-/// many leading spaces is one level deep, twice as many is two levels, and so on
-/// (see [`crate::layout`], which resolves a depth against its parent). Tab on a
-/// list item adds one unit; Shift+Tab removes one.
+/// How many columns past another list item one has to start to nest in it, and what
+/// Tab indents by where nothing is nested yet.
 pub const LIST_INDENT_SPACES: usize = 2;
 
-/// The count of leading spaces on `line` (its list indentation).
+/// The length of the spaces and tabs a line opens with, its indentation.
 pub fn leading_indent(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ').count()
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count()
 }
 
-/// The column the text of `line` starts at, a tab reaching the next multiple of
+/// The column the text of a line starts at, a tab reaching the next multiple of
 /// four.
 pub fn indent_columns(line: &str) -> usize {
-    let mut columns = 0;
+    indent_within(line, usize::MAX).1
+}
+
+/// How much of a line's indentation lies within its first columns, as its length and
+/// the column it reaches. A tab that goes past them is left out.
+pub fn indent_within(line: &str, columns: usize) -> (usize, usize) {
+    let (mut len, mut column) = (0, 0);
     for b in line.bytes() {
-        match b {
-            b' ' => columns += 1,
-            b'\t' => columns += 4 - columns % 4,
+        let next = match b {
+            b' ' => column + 1,
+            b'\t' => column + TAB_SPACES - column % TAB_SPACES,
             _ => break,
+        };
+        if next > columns {
+            break;
         }
+        (len, column) = (len + 1, next);
     }
-    columns
+    (len, column)
 }
 
 /// Marker length if `line` is a bullet item: optional leading indentation (for

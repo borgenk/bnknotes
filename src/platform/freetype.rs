@@ -390,6 +390,9 @@ pub(crate) struct FtFaceRec {
 // Owning wrapper.
 // ---------------------------------------------------------------------------
 
+/// How many spaces wide a tab is.
+pub const TAB_SPACES: usize = 4;
+
 /// A rasterized glyph, owned so no reference into FreeType memory escapes.
 /// `coverage` is tightly packed top-down, `width` bytes per row, `rows` rows.
 pub struct Glyph {
@@ -632,11 +635,13 @@ impl Face {
         Ok(())
     }
 
-    /// Rasterize a character at the current pixel size, copying the coverage
-    /// out. A load failure or glyphless character yields an empty glyph. The
-    /// renderer caches the result per face and character; this is the uncached
-    /// primitive it calls.
+    /// Rasterize a character at the current pixel size, copying the coverage out,
+    /// uncached. A load failure or a character with no glyph yields an empty glyph, and
+    /// so does a tab, which a font without one would draw as its missing-glyph box.
     pub fn rasterize(&self, ch: char) -> Glyph {
+        if ch == '\t' {
+            return Glyph::empty();
+        }
         // SAFETY: face is valid; FT_Load_Char renders into the face's shared
         // glyph slot. No reference into that slot is held across this call.
         let err = unsafe {
@@ -704,7 +709,7 @@ impl Face {
     /// glyph without touching the chain, so the common case pays one
     /// [`FT_Get_Char_Index`] and only a genuine miss walks further.
     pub fn glyph_face(&self, ch: char) -> GlyphFace<'_> {
-        if self.has_scalar(ch) {
+        if ch == '\t' || self.has_scalar(ch) {
             return GlyphFace::Held(self);
         }
         if let Some(face) = self.fallback.iter().find(|f| f.has_scalar(ch)) {
@@ -722,6 +727,9 @@ impl Face {
     /// Load `ch`'s pen advance, from whichever face draws it. The uncached primitive
     /// behind [`Self::advance`]. Zero on a load failure.
     fn measure_advance(&self, ch: char) -> f32 {
+        if ch == '\t' {
+            return TAB_SPACES as f32 * self.measure_advance(' ');
+        }
         self.glyph_face(ch).load_advance(ch)
     }
 
@@ -1333,6 +1341,15 @@ mod tests {
         assert_eq!(first, second);
         assert!(first > 0.0);
         assert_eq!(face.advances.borrow().len(), 1, "one cached character");
+    }
+
+    #[test]
+    fn a_tab_is_four_spaces_wide_and_draws_nothing() {
+        let fonts = Fonts::new(&[16]).expect("a default font");
+        for face in [fonts.face(16, FontStyle::Regular), fonts.code_face(16)] {
+            assert_eq!(face.advance('\t'), 4.0 * face.advance(' '));
+            assert!(face.rasterize('\t').coverage.is_empty());
+        }
     }
 
     #[test]

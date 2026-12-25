@@ -137,11 +137,11 @@ fn apply_editor_action(
             if ed.text.cursor_in_table() {
                 ed.text.tab_cell(!extend)
             } else if ed.text.selection_spans_lines() {
-                ed.text.indent_block(extend)
+                ed.indent_block(fonts, rect, extend)
             } else if ed.text.cursor_on_list_item() {
                 ed.nest_list_item(fonts, rect, extend)
             } else if extend {
-                ed.text.indent_block(true)
+                ed.indent_block(fonts, rect, true)
             } else {
                 ed.insert_text(fonts, rect, SOFT_TAB);
                 true
@@ -2702,6 +2702,144 @@ mod tests {
             "  ```\n  unclosed",
         ] {
             assert!(!nested(between), "{between:?} leaves nothing to nest under");
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_an_item_one_level_however_the_list_is_indented() {
+        // The cursor starts at the end, on the last item. None is a key that does
+        // nothing, since the item above has none to nest under or it is at the margin.
+        for (text, tab, shift_tab) in [
+            ("- a\n- b", Some("- a\n  - b"), None),
+            ("- a\n  - b", None, Some("- a\n- b")),
+            ("- a\n    - b", None, Some("- a\n- b")),
+            ("- a\n\t- b", None, Some("- a\n- b")),
+            ("1. a\n   - b", None, Some("1. a\n- b")),
+            // In line with the items it joins.
+            ("- a\n    - b\n- c", Some("- a\n    - b\n    - c"), None),
+            (
+                "- a\n    - b\n        - c",
+                None,
+                Some("- a\n    - b\n    - c"),
+            ),
+            (
+                "- a\n\t- b\n\t- c",
+                Some("- a\n\t- b\n\t  - c"),
+                Some("- a\n\t- b\n- c"),
+            ),
+            // No list to be in: only back to the margin.
+            ("    - a", None, Some("- a")),
+            // One column in is still beside it.
+            ("- a\n - b", Some("- a\n  - b"), Some("- a\n- b")),
+        ] {
+            for (extend, expected) in [(false, tab), (true, shift_tab)] {
+                let (mut ed, fonts, rect) = pane(text, text.len());
+                press(&mut ed, &fonts, rect, extend, &[KeyAction::Tab]);
+                let expected = expected.unwrap_or(text);
+                assert_eq!(ed.text.text(), expected, "{text:?}, Shift {extend}");
+                assert_eq!(ed.text.cursor(), expected.len(), "still after the label");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_of_nested_items_leaves_its_parent_in_one_press() {
+        for unit in ["  ", "    ", "\t"] {
+            let text = format!("- a\n{unit}- b\n{unit}{unit}- c\n{unit}- d");
+            // Over the nested items alone, and with the one they are in.
+            for from in [4, 0] {
+                let (mut ed, fonts, rect) = pane(&text, 0);
+                ed.text.select_range(from, text.len());
+                press(&mut ed, &fonts, rect, true, &[KeyAction::Tab]);
+                let outdented = format!("- a\n- b\n{unit}- c\n- d");
+                assert_eq!(ed.text.text(), outdented, "{text:?} from {from}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_moved_item_takes_its_children_from_one_column_in() {
+        let (mut ed, fonts, rect) = pane("- z\n - a\n  - b\n- c", 8);
+        press(&mut ed, &fonts, rect, false, &[KeyAction::Tab]);
+        assert_eq!(ed.text.text(), "- z\n  - a\n    - b\n- c");
+    }
+
+    #[test]
+    fn code_in_a_moved_item_keeps_its_own_indentation() {
+        // The recipe's tab is the code's, whatever the item is indented with.
+        for (before, after) in [
+            (
+                "- a\n  - b\n    ```make\n    all:\n    \tcc x\n    ```",
+                "- a\n- b\n  ```make\n  all:\n  \tcc x\n  ```",
+            ),
+            (
+                "- a\n\t- b\n\t  ```make\n\t  all:\n\t  \tcc x\n\t  ```",
+                "- a\n- b\n  ```make\n  all:\n  \tcc x\n  ```",
+            ),
+        ] {
+            let end_of_b = before.find("- b").unwrap() + 3;
+            // Moved alone, and as part of a selected block.
+            for select in [false, true] {
+                let (mut ed, fonts, rect) = pane(before, end_of_b);
+                if select {
+                    ed.text.select_range(end_of_b, before.len());
+                }
+                press(&mut ed, &fonts, rect, true, &[KeyAction::Tab]);
+                assert_eq!(ed.text.text(), after, "selected: {select}");
+                press(&mut ed, &fonts, rect, false, &[KeyAction::Tab]);
+                let back = "- a\n  - b\n    ```make\n    all:\n    \tcc x\n    ```";
+                assert_eq!(ed.text.text(), back, "selected: {select}");
+            }
+        }
+    }
+
+    #[test]
+    fn tab_over_lines_of_code_shifts_the_code() {
+        for (text, from, shifted) in [
+            (
+                "```\nall:\n\tcc x\n```",
+                4,
+                "```\n    all:\n    \tcc x\n```",
+            ),
+            (
+                "- a\n  ```\n  all:\n  \tcc x\n  ```",
+                10,
+                "- a\n  ```\n      all:\n      \tcc x\n  ```",
+            ),
+        ] {
+            let (mut ed, fonts, rect) = pane(text, 0);
+            ed.text.select_range(from, text.find("cc x").unwrap() + 4);
+            press(&mut ed, &fonts, rect, false, &[KeyAction::Tab]);
+            assert_eq!(ed.text.text(), shifted);
+            press(&mut ed, &fonts, rect, true, &[KeyAction::Tab]);
+            assert_eq!(ed.text.text(), text);
+        }
+    }
+
+    #[test]
+    fn tab_over_a_block_nests_it_as_its_first_item_and_shift_tab_puts_it_back() {
+        for (text, from, nested) in [
+            // An item takes the text and the items below it along.
+            (
+                "- a\n- b\n  text\n- c",
+                4,
+                Some("- a\n  - b\n    text\n  - c"),
+            ),
+            ("one\ntwo", 0, Some("    one\n    two")),
+            // The first item has nothing to nest under.
+            ("- a\n  - b\n  - c", 4, None),
+            ("- a\n- b", 0, None),
+        ] {
+            let (mut ed, fonts, rect) = pane(text, 0);
+            ed.text.select_range(from, text.len());
+            press(&mut ed, &fonts, rect, false, &[KeyAction::Tab]);
+            assert_eq!(ed.text.text(), nested.unwrap_or(text));
+            if nested.is_some() {
+                press(&mut ed, &fonts, rect, true, &[KeyAction::Tab]);
+                assert_eq!(ed.text.text(), text);
+            } else {
+                assert!(!ed.text.undo(), "no undo step for {text:?}");
+            }
         }
     }
 

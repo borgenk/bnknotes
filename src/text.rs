@@ -27,8 +27,10 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ops::{Range, RangeInclusive};
 
 use crate::markdown;
+use crate::nesting::{self, nests_under};
 use crate::platform::grapheme;
 use crate::rope::Rope;
 use crate::table;
@@ -467,12 +469,9 @@ impl TextBuffer {
         }
     }
 
-    /// Handle Shift+Enter on a list item: insert a continuation line indented to
-    /// the item's content column, with no marker of its own, so it reads as
-    /// belonging to the item above. Splits the line at the cursor like a soft
-    /// break. The indent is the item's full marker width in spaces; the layout
-    /// recognizes such a line and insets it under the item text with no bullet.
-    /// Falls back to a plain break when the cursor is not on an item's content.
+    /// Handle Shift+Enter on a list item: split the line at the cursor and indent the rest
+    /// to the item's text, with no marker, so it still belongs to the item. A plain break
+    /// when the cursor is not in an item's text.
     pub fn list_continuation(&mut self) -> bool {
         if self.locked {
             return false;
@@ -482,8 +481,9 @@ impl TextBuffer {
         if marker_len == 0 || self.cursor < ls + marker_len {
             return self.enter();
         }
-        let indent = " ".repeat(marker_len);
-        self.insert_str(&format!("\n{indent}"));
+        let (indent, marker) = line[..marker_len].split_at(markdown::leading_indent(&line));
+        let continuation = format!("\n{indent}{}", " ".repeat(marker.len()));
+        self.insert_str(&continuation);
         true
     }
 
@@ -501,7 +501,7 @@ impl TextBuffer {
         let Some((mut number, _)) = markdown::ordered_number(&line) else {
             return;
         };
-        let indent = markdown::leading_indent(&line);
+        let column = markdown::indent_columns(&line);
         // Collect the digit-range edits first: renumbering can change byte
         // lengths ("9" -> "10"), so they apply back to front afterwards.
         let mut edits: Vec<(usize, usize, u64)> = Vec::new();
@@ -512,8 +512,8 @@ impl TextBuffer {
             if line.trim().is_empty() {
                 continue;
             }
-            let li = markdown::leading_indent(&line);
-            if is_list(&line) && li > indent {
+            let item_column = markdown::indent_columns(&line);
+            if is_list(&line) && nests_under(item_column, column) {
                 continue; // a nested child; its numbering is its own
             }
             // A shallower line, a non-list line, or a same-level bullet/task
@@ -521,7 +521,7 @@ impl TextBuffer {
             let Some((value, (ds, de))) = markdown::ordered_number(&line) else {
                 break;
             };
-            if li < indent {
+            if item_column < column {
                 break;
             }
             number += 1;
@@ -720,52 +720,87 @@ impl TextBuffer {
         is_list(&line)
     }
 
-    /// Nest the cursor's list item one level deeper, or `outdent` it one level
-    /// shallower, by adding or removing one indentation unit of leading spaces.
-    /// Indenting stops at level `deepest`. The cursor rides with the text so the
-    /// editing position is preserved. Returns whether the buffer changed.
-    pub fn nest_list_item(&mut self, outdent: bool, deepest: usize) -> bool {
-        if self.locked {
+    /// Move the cursor's list item sideways with the lines nested in it, so none is
+    /// orphaned by its parent moving. A line of code moves by what code gives for it,
+    /// as in shift_lines. Returns whether the buffer changed.
+    pub fn move_list_item(&mut self, by: isize, code: impl Fn(usize) -> Option<usize>) -> bool {
+        let first = self.text.byte_to_line(self.cursor);
+        let (.., line) = self.content_line_at(self.cursor);
+        if self.locked || !is_list(&line) {
             return false;
         }
-        let line_idx = self.text.byte_to_line(self.cursor);
-        let (ls, _, line) = self.content_line_at(self.cursor);
-        if !is_list(&line) {
-            return false;
-        }
-        let unit = markdown::LIST_INDENT_SPACES;
-        let cur_indent = markdown::leading_indent(&line);
-        // The leading-space change applied to the item and its whole subtree.
-        let delta: i64 = if outdent {
-            let remove = cur_indent.min(unit);
-            if remove == 0 {
-                return false;
-            }
-            -(remove as i64)
-        } else {
-            if cur_indent / unit >= deepest {
-                return false;
-            }
-            unit as i64
-        };
-        // The subtree: this line plus the following lines indented deeper than it
-        // (its nested descendants), so reparenting carries them along rather than
-        // orphaning a child whose parent just moved.
-        let starts = self.subtree_line_starts(line_idx, cur_indent);
-        self.checkpoint(Coalesce::None);
-        // Edit bottom-up so each line start stays valid as lower lines change.
-        for &start in starts.iter().rev() {
-            if delta > 0 {
-                self.text.insert(start, &" ".repeat(delta as usize));
+        let last = self.last_nested_line(first, markdown::indent_columns(&line));
+        // An item that is itself code moves with the code nested in it.
+        let in_code = code(first).is_some();
+        let changed = self.shift_lines(first..=last, by, |line| {
+            if in_code {
+                Some(usize::MAX)
             } else {
-                self.text.remove(start..start + (-delta) as usize);
+                code(line)
             }
+        });
+        if changed {
+            self.anchor = None;
         }
-        // Only the cursor's own line (at `ls`) shifts it; deeper lines come after.
-        self.cursor = (self.cursor as i64 + delta).max(ls as i64) as usize;
-        self.anchor = None;
-        self.touch();
-        true
+        changed
+    }
+
+    /// Move the indentation of lines by a number of columns as one undo step, with the
+    /// cursor and selection staying over the same text. On a line of code only the
+    /// columns code gives for it move. Returns whether the buffer changed.
+    fn shift_lines(
+        &mut self,
+        lines: RangeInclusive<usize>,
+        by: isize,
+        code: impl Fn(usize) -> Option<usize>,
+    ) -> bool {
+        let mut changed = false;
+        // Bottom-up, so a line start above the one being edited stays valid.
+        for line in lines.rev() {
+            let Some((run, pad)) = self.indent_edit(line, by, code(line)) else {
+                continue;
+            };
+            if !changed {
+                self.checkpoint(Coalesce::None);
+                changed = true;
+            }
+            let (at, delta) = (run.start, pad as i64 - run.len() as i64);
+            self.text.remove(run);
+            self.text.insert(at, &" ".repeat(pad));
+            self.cursor = shift_past(self.cursor, at, delta);
+            self.anchor = self.anchor.map(|a| shift_past(a, at, delta));
+        }
+        if changed {
+            self.touch();
+        }
+        changed
+    }
+
+    /// The edit that moves a line's indentation: the run to replace, and how many
+    /// spaces take its place. On a line of code only its first code columns move, so
+    /// what the code itself starts with stays as it is. None for no change.
+    fn indent_edit(
+        &self,
+        line: usize,
+        by: isize,
+        code: Option<usize>,
+    ) -> Option<(Range<usize>, usize)> {
+        let (ls, le) = self.text.line_content_range(line);
+        let content = self.text.slice(ls..le).as_cow();
+        if content.is_empty() {
+            return None;
+        }
+        let at = markdown::indent_columns(&content);
+        let from = match code {
+            Some(columns) => at.min(columns),
+            None if is_list(&content) => nesting::item_column(at),
+            None => at,
+        };
+        let column = from.saturating_add_signed(by);
+        let (len, _) = markdown::indent_within(&content, code.unwrap_or(usize::MAX));
+        let (kept, reached) = markdown::indent_within(&content[..len], column);
+        let pad = column - reached;
+        (kept < len || pad > 0).then_some((ls + kept..ls + len, pad))
     }
 
     /// Whether the selection covers more than one line, so Tab shifts the whole
@@ -776,55 +811,33 @@ impl TextBuffer {
         })
     }
 
-    /// Indent every line of the cursor's block by one unit, or `outdent` them by
-    /// one. The cursor and selection stay over the same text, so holding Tab keeps
-    /// shifting the same block. Blank lines are left blank; outdenting a line with
-    /// less than a full unit of indentation takes what is there. Returns whether
-    /// the buffer changed.
-    pub fn indent_block(&mut self, outdent: bool) -> bool {
+    /// Move every line of the cursor's block by a number of columns, blank ones aside.
+    /// The selection stays over the same text, so holding Tab keeps shifting it.
+    /// Returns whether the buffer changed.
+    pub fn indent_block(&mut self, by: isize, code: impl Fn(usize) -> Option<usize>) -> bool {
         if self.locked {
             return false;
         }
         let (first, last) = self.block_lines();
-        let unit = self.block_indent_unit(first, last);
-        let mut changed = false;
-        // Bottom-up, so every line start above the one being edited stays valid.
-        // Each line's change also moves the cursor and anchor when they sit after
-        // it, which by then includes the shifts the lines below already applied.
-        for line in (first..=last).rev() {
-            let (ls, le) = self.text.line_content_range(line);
-            let delta = if outdent {
-                let indent = markdown::leading_indent(&self.text.slice(ls..le).as_cow());
-                -(indent.min(unit) as i64)
-            } else if ls == le {
-                0
-            } else {
-                unit as i64
-            };
-            if delta == 0 {
-                continue;
-            }
-            if !changed {
-                self.checkpoint(Coalesce::None);
-                changed = true;
-            }
-            if delta > 0 {
-                self.text.insert(ls, &" ".repeat(delta as usize));
-            } else {
-                self.text.remove(ls..ls + (-delta) as usize);
-            }
-            self.cursor = shift_past(self.cursor, ls, delta);
-            self.anchor = self.anchor.map(|a| shift_past(a, ls, delta));
-        }
-        if changed {
-            self.touch();
-        }
-        changed
+        // Code moves along with its fence. Where that stays, being above the block or
+        // at the margin, the code is what is shifted, from the start of its lines.
+        let inside = (first..=last).take_while(|&line| code(line).is_some());
+        let fence = first + inside.count();
+        let own = if by < 0 { by.unsigned_abs() } else { 0 };
+        self.shift_lines(first..=last, by, |line| {
+            code(line).map(|column| {
+                if line < fence || column == 0 {
+                    own
+                } else {
+                    column
+                }
+            })
+        })
     }
 
     /// The inclusive line range Tab shifts: every line the selection touches, or
     /// the cursor's own line when there is no selection.
-    fn block_lines(&self) -> (usize, usize) {
+    pub fn block_lines(&self) -> (usize, usize) {
         let Some((start, end)) = self.selection() else {
             let line = self.text.byte_to_line(self.cursor);
             return (line, line);
@@ -839,38 +852,23 @@ impl TextBuffer {
         (first, last)
     }
 
-    /// The indentation unit for the block of lines `first..=last`: a block holding
-    /// a list item shifts by one nesting level, so Tab moves it exactly one level
-    /// deeper; anything else shifts by a soft tab.
-    fn block_indent_unit(&self, first: usize, last: usize) -> usize {
-        let nests = (first..=last).any(|line| {
-            let (ls, le) = self.text.line_content_range(line);
-            is_list(&self.text.slice(ls..le).as_cow())
-        });
-        if nests {
-            markdown::LIST_INDENT_SPACES
-        } else {
-            SOFT_TAB.len()
-        }
+    pub fn line_is_list_item(&self, line: usize) -> bool {
+        let (ls, le) = self.text.line_content_range(line);
+        is_list(&self.text.slice(ls..le).as_cow())
     }
 
-    /// The line-start byte offsets of a list item's subtree: the line at
-    /// `line_idx`, then each following line indented deeper than `cur_indent` (its
-    /// descendants), stopping at the first line indented no deeper (a sibling or
-    /// ancestor) or the buffer end.
-    fn subtree_line_starts(&self, line_idx: usize, cur_indent: usize) -> Vec<usize> {
-        let n = self.text.len_lines();
-        let mut starts = vec![self.text.line_to_byte(line_idx)];
-        let mut i = line_idx + 1;
-        while i < n {
-            let (ls, le) = self.text.line_content_range(i);
-            if markdown::leading_indent(&self.text.byte_slice(ls..le)) <= cur_indent {
-                break;
-            }
-            starts.push(ls);
-            i += 1;
-        }
-        starts
+    /// The last line nested in the list item on a line whose marker starts at column:
+    /// the end of the run of deeper lines below it.
+    fn last_nested_line(&self, line: usize, column: usize) -> usize {
+        let nested = |&line: &usize| {
+            let (ls, le) = self.text.line_content_range(line);
+            let text = self.text.slice(ls..le).as_cow();
+            nests_under(markdown::indent_columns(&text), column)
+        };
+        (line + 1..self.text.len_lines())
+            .take_while(nested)
+            .last()
+            .unwrap_or(line)
     }
 
     /// Delete the byte range start..end as one undo step, leaving the cursor at
@@ -1572,16 +1570,16 @@ enum QuoteLine {
     Other,
 }
 
-/// Move a position along with a `delta`-byte indentation change made at line
-/// start `ls`. Positions before the line hold still; one inside a run that was
-/// removed lands at the line start rather than in the middle of a cluster.
-fn shift_past(pos: usize, ls: usize, delta: i64) -> usize {
-    if pos < ls {
+/// Move a position along with an indentation change of delta bytes at byte at.
+/// Positions before it hold still, and one inside a run that was removed lands at
+/// its start.
+fn shift_past(pos: usize, at: usize, delta: i64) -> usize {
+    if pos < at {
         pos
     } else if delta >= 0 {
         pos + delta as usize
     } else {
-        pos.saturating_sub((-delta) as usize).max(ls)
+        pos.saturating_sub((-delta) as usize).max(at)
     }
 }
 
@@ -1590,22 +1588,13 @@ fn shift_past(pos: usize, ls: usize, delta: i64) -> usize {
 /// cursor keeps a break inside the indent from over-indenting, and a break at
 /// column 0 from indenting at all.
 fn inherited_indent(line: &str, col: usize) -> &str {
-    let ws = line
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    &line[..ws.min(col)]
+    &line[..markdown::leading_indent(line).min(col)]
 }
 
 /// Whether `line` is a list item (bullet, ordered, or task, perhaps indented),
 /// the lines Tab nests and `enter` continues.
 fn is_list(line: &str) -> bool {
-    matches!(
-        markdown::style_of(line),
-        markdown::LineStyle::Bullet
-            | markdown::LineStyle::Ordered
-            | markdown::LineStyle::Task { .. }
-    )
+    markdown::style_of(line).is_list_item()
 }
 
 /// Whether inserting `s` should coalesce with adjacent typing: a single
@@ -2135,6 +2124,23 @@ mod tests {
     }
 
     #[test]
+    fn enter_and_shift_enter_keep_a_tab_indented_items_place() {
+        for (line, next, continued) in [
+            ("\t- a", "\t- ", "\t  "),
+            ("\t\t2. a", "\t\t3. ", "\t\t   "),
+            ("\t- [x] a", "\t- [ ] ", "\t      "),
+        ] {
+            let mut b = TextBuffer::from_text(format!("- p\n{line}"));
+            b.set_cursor(b.text().len(), false);
+            assert!(b.enter());
+            assert_eq!(b.text(), format!("- p\n{line}\n{next}"));
+            assert!(b.undo());
+            assert!(b.list_continuation());
+            assert_eq!(b.text(), format!("- p\n{line}\n{continued}"));
+        }
+    }
+
+    #[test]
     fn enter_on_an_empty_bullet_removes_the_marker() {
         let mut b = TextBuffer::new();
         b.insert_str("- ");
@@ -2284,7 +2290,7 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("- [ ] a\n- [x] b");
         assert!(b.cursor_on_list_item(), "a task line is a list item");
-        assert!(b.nest_list_item(false, 1));
+        assert!(b.move_list_item(2, |_| None));
         assert_eq!(b.text(), "- [ ] a\n  - [x] b");
     }
 
@@ -2743,6 +2749,14 @@ mod tests {
             "1. a\n  1. x\n  2. \n  3. y\n2. b",
             "the child level renumbers; the parent level is untouched"
         );
+    }
+
+    #[test]
+    fn renumbering_skips_what_is_nested_under_an_item_one_column_in() {
+        let mut b = TextBuffer::from_text(" 1. a\n  - x\n 2. b".to_string());
+        b.set_cursor(5, false);
+        b.enter();
+        assert_eq!(b.text(), " 1. a\n 2. \n  - x\n 3. b");
     }
 
     #[test]
@@ -3430,34 +3444,31 @@ mod tests {
     }
 
     #[test]
-    fn tab_nests_a_list_item_under_its_parent_and_caps_without_one() {
-        let mut b = TextBuffer::new();
-        b.insert_str("- a\n- b"); // cursor ends on the second item
-        assert!(b.cursor_on_list_item());
-        // Tab nests "- b" under "- a".
-        assert!(b.nest_list_item(false, 1));
-        assert_eq!(b.text(), "- a\n  - b");
-        // Tab again is capped at the deepest level given.
-        assert!(!b.nest_list_item(false, 1));
-        assert_eq!(b.text(), "- a\n  - b");
-        // Shift+Tab outdents it back to the top level.
-        assert!(b.nest_list_item(true, 1));
-        assert_eq!(b.text(), "- a\n- b");
-        // Shift+Tab at depth 0 has nothing to remove.
-        assert!(!b.nest_list_item(true, 1));
-    }
-
-    #[test]
     fn nesting_cascades_to_descendants() {
         let mut b = TextBuffer::new();
         b.insert_str("- a\n  - b\n    - c"); // a > b > c, each one deeper
         b.set_cursor(8, false); // on the middle item "  - b"
         // Outdenting b carries its child c along, so c stays nested under b.
-        b.nest_list_item(true, 1);
+        b.move_list_item(-2, |_| None);
         assert_eq!(b.text(), "- a\n- b\n  - c");
         // Indenting b again carries c back down: the subtree moves as a unit.
-        b.nest_list_item(false, 1);
+        b.move_list_item(2, |_| None);
         assert_eq!(b.text(), "- a\n  - b\n    - c");
+    }
+
+    #[test]
+    fn moving_a_tab_indented_item_keeps_the_tabs_it_still_fits() {
+        let mut b = TextBuffer::from_text("- a\n\t- b\n\t\t- c\n\t\t  text\n\t- d".to_string());
+        b.set_cursor(8, false); // after "\t- b"
+        assert!(b.move_list_item(-4, |_| None));
+        assert_eq!(b.text(), "- a\n- b\n\t- c\n\t  text\n\t- d");
+        assert_eq!(b.cursor(), 7, "the cursor is still after the b");
+        // Two columns are half a tab, which spaces make up.
+        assert!(b.move_list_item(2, |_| None));
+        assert_eq!(b.text(), "- a\n  - b\n\t  - c\n\t    text\n\t  - d");
+        assert_eq!(b.cursor(), 9);
+        assert!(b.undo() && b.undo());
+        assert_eq!(b.text(), "- a\n\t- b\n\t\t- c\n\t\t  text\n\t- d");
     }
 
     #[test]
@@ -3465,7 +3476,7 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("- a\n- item");
         let before = b.cursor();
-        b.nest_list_item(false, 1); // inserts two spaces at the line start
+        b.move_list_item(2, |_| None); // inserts two spaces at the line start
         assert_eq!(
             b.cursor(),
             before + 2,
@@ -3482,29 +3493,10 @@ mod tests {
         b.insert_str("- a\n- b\n- c");
         b.set_selection(2, 6); // inside "a" through inside "b", clear of "c"
         assert!(b.selection_spans_lines());
-        assert!(b.indent_block(false));
+        assert!(b.indent_block(2, |_| None));
         assert_eq!(b.text(), "  - a\n  - b\n- c");
-        assert!(b.indent_block(true));
+        assert!(b.indent_block(-2, |_| None));
         assert_eq!(b.text(), "- a\n- b\n- c");
-    }
-
-    #[test]
-    fn block_indent_uses_a_nesting_level_for_lists_and_a_soft_tab_elsewhere() {
-        let mut b = TextBuffer::new();
-        b.insert_str("- a\n  continued");
-        b.set_selection(0, b.text().len());
-        b.indent_block(false);
-        assert_eq!(
-            b.text(),
-            "  - a\n    continued",
-            "a block holding a list item moves exactly one nesting level"
-        );
-
-        let mut b = TextBuffer::new();
-        b.insert_str("one\ntwo");
-        b.set_selection(0, b.text().len());
-        b.indent_block(false);
-        assert_eq!(b.text(), "    one\n    two");
     }
 
     #[test]
@@ -3512,11 +3504,11 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("one\ntwo");
         b.set_selection(1, 5); // "ne\nt"
-        b.indent_block(false);
+        b.indent_block(4, |_| None);
         assert_eq!(b.text(), "    one\n    two");
         assert_eq!(b.selected_text().as_deref(), Some("ne\n    t"));
         // The selection still spans lines, so a second press shifts the same block.
-        assert!(b.indent_block(false));
+        assert!(b.indent_block(4, |_| None));
         assert_eq!(b.text(), "        one\n        two");
     }
 
@@ -3525,7 +3517,7 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("one\ntwo\nthree");
         b.set_selection(0, 8); // through the newline, onto the start of "three"
-        b.indent_block(false);
+        b.indent_block(4, |_| None);
         assert_eq!(b.text(), "    one\n    two\nthree");
     }
 
@@ -3534,7 +3526,7 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("one\n\ntwo");
         b.set_selection(0, b.text().len());
-        b.indent_block(false);
+        b.indent_block(4, |_| None);
         assert_eq!(
             b.text(),
             "    one\n\n    two",
@@ -3544,11 +3536,11 @@ mod tests {
         // left of that line's indent and a full unit from the other.
         b.text.remove(0..2);
         b.set_selection(0, b.text().len());
-        assert!(b.indent_block(true));
+        assert!(b.indent_block(-4, |_| None));
         assert_eq!(b.text(), "one\n\ntwo");
         // Nothing left to remove: no change, and no undo step for the no-op.
         let version = b.version;
-        assert!(!b.indent_block(true));
+        assert!(!b.indent_block(-4, |_| None));
         assert_eq!(b.version, version);
     }
 
@@ -3557,9 +3549,9 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("one\ntwo");
         b.set_selection(0, b.text().len());
-        b.indent_block(false);
+        b.indent_block(4, |_| None);
         b.set_selection(6, 9); // both ends inside the second line's new indent
-        assert!(b.indent_block(true));
+        assert!(b.indent_block(-4, |_| None));
         assert_eq!(b.text(), "one\ntwo");
         assert_eq!(b.cursor(), 4, "clamped to the line start, not into 'two'");
         // The whole block came back in a single undo.
@@ -3582,7 +3574,7 @@ mod tests {
     fn shift_tab_outdents_the_cursor_line_with_no_selection() {
         let mut b = TextBuffer::new();
         b.insert_str("      indented"); // six spaces, so one unit is left over
-        assert!(b.indent_block(true));
+        assert!(b.indent_block(-4, |_| None));
         assert_eq!(
             b.text(),
             "  indented",
@@ -3595,10 +3587,10 @@ mod tests {
         );
         assert_eq!(b.selection(), None, "outdenting a line selects nothing");
         // The stub of an indent goes on the next press, then there is nothing left.
-        assert!(b.indent_block(true));
+        assert!(b.indent_block(-4, |_| None));
         assert_eq!(b.text(), "indented");
         let version = b.version;
-        assert!(!b.indent_block(true));
+        assert!(!b.indent_block(-4, |_| None));
         assert_eq!(b.version, version, "a no-op outdent is not an undo step");
     }
 
@@ -3607,7 +3599,7 @@ mod tests {
         let mut b = TextBuffer::new();
         b.insert_str("    indented");
         b.set_cursor(2, false); // between the indent's spaces
-        assert!(b.indent_block(true));
+        assert!(b.indent_block(-4, |_| None));
         assert_eq!(b.text(), "indented");
         assert_eq!(b.cursor(), 0, "clamped to the line start");
     }

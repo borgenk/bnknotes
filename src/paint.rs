@@ -9,7 +9,7 @@ use crate::layout::{
     CellLine, Gutter, Layout, TABLE_BORDER, TABLE_CELL_PAD_Y, TableRow, VisualLine, aligned_x,
     cell_line_top, face_key, image_button_rect, is_code_marker, row_max_lines,
 };
-use crate::markdown;
+use crate::markdown::{self, TextSizes};
 use crate::menu::{Menu, MenuLayout};
 use crate::palette::{self, Palette, PaletteLayout};
 use crate::pane::{
@@ -74,8 +74,7 @@ pub(crate) struct PaintParams<'a> {
     /// The display scale, so the painter's pixel constants (margin, caret, rule,
     /// tick strip) land at the right device size. Identity at [`Scale::ONE`].
     pub scale: Scale,
-    /// Device-pixel body font size, for the find bar and other chrome sized off the
-    /// body ([`crate::theme::FONT_SIZE`] at scale 1.0).
+    /// Device-pixel body font size of the note.
     pub body_size: u32,
     pub selection: Option<(usize, usize)>,
     /// The caret to draw this frame, already reduced to a content-space rectangle by
@@ -128,6 +127,8 @@ pub(crate) struct FindPaint<'a> {
     /// How the bar's caret looks, or None when it is not drawn: only the bar that
     /// holds the keyboard of a focused window has one.
     pub caret: Option<CaretTone>,
+    /// The bar's font size, which is the interface's and not the note's.
+    pub size: u32,
 }
 
 impl FindPaint<'_> {
@@ -294,11 +295,13 @@ pub(crate) fn build_find_paint<'a>(
     find: &'a FindState,
     tick_tops: &'a [i32],
     caret: Option<CaretTone>,
+    size: u32,
 ) -> Option<FindPaint<'a>> {
     find.is_open().then_some(FindPaint {
         state: find,
         tick_tops,
         caret,
+        size,
     })
 }
 
@@ -948,32 +951,9 @@ pub(crate) fn push_palette(
 /// Draw an open context menu: a bordered panel with one row per item, the row under
 /// the pointer filled. Pushed after the rest of the frame, so the panel covers the
 /// chrome it floats over.
-///
-/// The border is the panel drawn twice, the inner one inset by its thickness, which
-/// is what gives a rounded panel a rounded outline (there is no stroked-rect
-/// command, and a hairline needs none).
 pub(crate) fn push_menu(list: &mut DisplayList, ctx: &BarCtx, menu: &Menu, layout: &MenuLayout) {
     let scale = ctx.scale;
-    let radius = scale.px(MENU_RADIUS);
-    let border = scale.px(MENU_BORDER_W).max(1);
-    list.push(DrawCmd::RoundRect {
-        rect: layout.panel,
-        color: MENU_BORDER,
-        radius,
-        corners: display::RoundedCorners::ALL,
-    });
-    list.push(DrawCmd::RoundRect {
-        rect: Rect {
-            x: layout.panel.x + border,
-            y: layout.panel.y + border,
-            w: (layout.panel.w - 2 * border).max(0),
-            h: (layout.panel.h - 2 * border).max(0),
-        },
-        color: MENU_BG,
-        radius: (radius - border).max(0),
-        corners: display::RoundedCorners::ALL,
-    });
-
+    push_menu_panel(list, scale, layout.panel);
     let m = ctx.metrics();
     let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
     for (i, item) in menu.items().iter().enumerate() {
@@ -996,6 +976,30 @@ pub(crate) fn push_menu(list: &mut DisplayList, ctx: &BarCtx, menu: &Menu, layou
             m,
         ));
     }
+}
+
+/// The bordered panel a menu and the settings stand on. The border is the panel drawn
+/// twice, the inner one inset by its thickness.
+pub(crate) fn push_menu_panel(list: &mut DisplayList, scale: Scale, panel: Rect) {
+    let radius = scale.px(MENU_RADIUS);
+    let border = scale.px(MENU_BORDER_W).max(1);
+    list.push(DrawCmd::RoundRect {
+        rect: panel,
+        color: MENU_BORDER,
+        radius,
+        corners: display::RoundedCorners::ALL,
+    });
+    list.push(DrawCmd::RoundRect {
+        rect: Rect {
+            x: panel.x + border,
+            y: panel.y + border,
+            w: (panel.w - 2 * border).max(0),
+            h: (panel.h - 2 * border).max(0),
+        },
+        color: MENU_BG,
+        radius: (radius - border).max(0),
+        corners: display::RoundedCorners::ALL,
+    });
 }
 
 /// One word placed on a wrapped diff line: its x within the panel's inner box, its
@@ -1348,16 +1352,17 @@ pub(crate) fn diff_columns(view: Rect, scale: Scale, body_size: u32, fonts: &Fon
 /// carries a faint full-line wash and, over it, the stronger wash on just its edited
 /// words; the empty half of a one-sided change is hatched; a line-number gutter runs
 /// down each column, and one scrollbar serves the pane. The two sides share
-/// `diff.scroll_y`, so they move together.
+/// `diff.scroll_y`, so they move together. The text is set at `body_size`, and the hint
+/// at the foot at the interface's size in `ctx`.
 pub(crate) fn push_diff_view(
     list: &mut DisplayList,
-    fonts: &Fonts,
+    ctx: &BarCtx,
     view: Rect,
     diff: &DiffView,
-    scale: Scale,
     body_size: u32,
     scrollbar: &scroll::Scrollbar,
 ) {
+    let (fonts, scale) = (ctx.fonts, ctx.scale);
     let g = diff_geom(view, scale, body_size, fonts);
     // The pane background covers both columns and the divider seam; the row bands, the
     // text, and the chrome all draw over it.
@@ -1430,7 +1435,7 @@ pub(crate) fn push_diff_view(
     );
     // The keys are not obvious for a tab that is not a document, so a small pill at the
     // foot names them.
-    push_diff_hint(list, &BarCtx::new(fonts, scale, body_size), view);
+    push_diff_hint(list, ctx, view);
 }
 
 /// Draw the aligned row bands beneath the diff's text. A changed line takes a faint
@@ -1618,16 +1623,13 @@ pub(crate) fn tree_metrics(fonts: &Fonts, body_size: u32) -> Metrics {
     fonts.metrics(tree_font_size(body_size))
 }
 
-/// Every pixel size the editor opens a face at: the markdown styles' sizes plus the
-/// sidebar's and the header's. A size that was never opened falls back to the body
-/// face, so theirs have to be in the set handed to [`Fonts`].
-pub(crate) fn font_sizes(body_size: u32) -> Vec<u32> {
-    let mut sizes = markdown::all_sizes(body_size);
-    for size in [tree_font_size(body_size), header_font_size(body_size)] {
-        if !sizes.contains(&size) {
-            sizes.push(size);
-        }
-    }
+/// Every pixel size the editor opens a face at: those of the interface around its
+/// `body` size, and those of the markdown styles in notes set at `notes`. One that is
+/// left out is drawn in the first body face.
+pub(crate) fn font_sizes(body: u32, notes: impl Into<TextSizes>) -> Vec<u32> {
+    let mut sizes = markdown::all_sizes(body);
+    sizes.extend([tree_font_size(body), header_font_size(body)]);
+    sizes.extend(markdown::all_sizes(notes));
     sizes
 }
 
@@ -3267,10 +3269,10 @@ impl<'a> Painter<'a> {
         self.view.y + self.view.h
     }
 
-    /// The width text wraps within: the column less its margins. What a full-width
-    /// decoration (a code panel, a thematic break) spans.
+    /// The width text wraps within: the column less the padding on its two sides. What a
+    /// full-width decoration (a code panel, a thematic break) spans.
     fn content_w(&self) -> i32 {
-        (self.view.w - 2 * self.scale.px(MARGIN)).max(0)
+        (self.view.w - 2 * (self.left - self.view.x)).max(0)
     }
 
     /// Shift a content-space rect into screen space (up by the scroll) and cull
@@ -3535,7 +3537,9 @@ impl<'a> Painter<'a> {
             // shifts a glyph.
             if let Some(folded) = line.fold
                 && (folded || self.fold_hover == Some(line.start))
-                && let Some(rect) = self.layout.fold_rect(fonts, line, self.body_size)
+                && let Some(rect) =
+                    self.layout
+                        .fold_rect(fonts, line, self.body_size, self.left - self.view.x)
             {
                 self.list.push(DrawCmd::Chevron {
                     rect: Rect {
@@ -3908,14 +3912,7 @@ impl<'a> Painter<'a> {
 
     /// The find bar panel, floating top-right over everything else.
     fn find_bar(&mut self, find: &FindPaint) {
-        push_find_bar(
-            self.list,
-            self.fonts,
-            find,
-            self.view,
-            self.scale,
-            self.body_size,
-        );
+        push_find_bar(self.list, self.fonts, find, self.view, self.scale);
     }
 }
 
@@ -4001,9 +3998,8 @@ fn push_find_bar(
     find: &FindPaint,
     view: Rect,
     scale: Scale,
-    body_size: u32,
 ) {
-    let size = body_size;
+    let size = find.size;
     let caret_w = scale.px(CARET_WIDTH);
     let margin = scale.px(MARGIN);
     let key = FaceKey::Prose {
@@ -4745,20 +4741,20 @@ pub(crate) fn push_quit_notice(
 pub(crate) fn push_pane_status(
     list: &mut DisplayList,
     fonts: &Fonts,
-    (rect, left): (Rect, i32),
-    scale: Scale,
+    rect: Rect,
+    (left, top): (i32, i32),
     body_size: u32,
     (text, color): (&str, u32),
 ) {
     let m = fonts.metrics(body_size);
     let face = fonts.face(body_size, FontStyle::Regular);
-    let right = rect.x + rect.w - scale.px(MARGIN);
+    let right = rect.x + rect.w - (left - rect.x);
     let end = left + shape::text_advance(face, text).ceil() as i32;
     let key = FaceKey::Prose {
         size: body_size,
         style: FontStyle::Regular,
     };
-    let baseline = rect.y + scale.px(MARGIN) + m.ascent;
+    let baseline = top + m.ascent;
     list.push(clip_text_x(
         text_cmd(key, left, baseline, end, color, text.to_string(), m),
         left,
@@ -4787,11 +4783,12 @@ impl MissingNoteLayout {
 const MISSING_NOTE: &str = "This note does not exist";
 const CREATE_NOTE: &str = "Create note";
 
-/// Lay out the body of a tab whose note does not exist, down the column whose left
-/// edge is left.
+/// Lay out the body of a tab whose note does not exist, in the pane rect from the corner
+/// its text would start from.
 pub(crate) fn missing_note_layout(
     fonts: &Fonts,
-    (rect, left): (Rect, i32),
+    rect: Rect,
+    (left, top): (i32, i32),
     scale: Scale,
     body_size: u32,
 ) -> MissingNoteLayout {
@@ -4800,8 +4797,7 @@ pub(crate) fn missing_note_layout(
     let row_h = m.ascent + m.descent;
     let line_h = row_h + scale.px(CONFIRM_LINE_VPAD);
     let pad = (body_size as i32 / 2).max(4);
-    let top = rect.y + scale.px(MARGIN);
-    let right = (rect.x + rect.w - scale.px(MARGIN)).max(left);
+    let right = (rect.x + rect.w - (left - rect.x)).max(left);
     let label_w = shape::text_advance(face, CREATE_NOTE).ceil() as i32;
     MissingNoteLayout {
         left,
@@ -4963,10 +4959,9 @@ mod tests {
         let mut list: DisplayList = Vec::new();
         push_diff_view(
             &mut list,
-            &fonts,
+            &BarCtx::new(&fonts, Scale::ONE, FONT_SIZE),
             view,
             &diff,
-            Scale::ONE,
             FONT_SIZE,
             &scroll::Scrollbar::default(),
         );
@@ -5040,10 +5035,9 @@ mod tests {
         let mut list: DisplayList = Vec::new();
         push_diff_view(
             &mut list,
-            &fonts,
+            &BarCtx::new(&fonts, Scale::ONE, FONT_SIZE),
             view,
             &diff,
-            Scale::ONE,
             FONT_SIZE,
             &scroll::Scrollbar::default(),
         );
@@ -5132,10 +5126,9 @@ mod tests {
         let mut list: DisplayList = Vec::new();
         push_diff_view(
             &mut list,
-            &fonts,
+            &BarCtx::new(&fonts, Scale::ONE, FONT_SIZE),
             view,
             &diff,
-            Scale::ONE,
             FONT_SIZE,
             &scroll::Scrollbar::default(),
         );
@@ -7037,7 +7030,7 @@ mod tests {
         let params = PaintParams {
             // The app mirrors the current match into the selection.
             selection: Some((8, 11)),
-            find: build_find_paint(&bar, &tops, Some(CaretTone::Bright)),
+            find: build_find_paint(&bar, &tops, Some(CaretTone::Bright), FONT_SIZE),
             ..paint_params(w, h)
         };
         let list = build_display_list(&fonts, &layout, &rope, &params);
@@ -7090,7 +7083,7 @@ mod tests {
         let tops = tick_tops(&layout, bar.matches());
         let list = |caret: Option<CaretTone>| {
             let params = PaintParams {
-                find: build_find_paint(&bar, &tops, caret),
+                find: build_find_paint(&bar, &tops, caret, FONT_SIZE),
                 ..paint_params(w, h)
             };
             build_display_list(&fonts, &layout, &rope, &params)
@@ -7140,7 +7133,7 @@ mod tests {
             );
         }
 
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let text = "one two one\n";
         let rope = Rope::from_str(text);
         let (w, h) = (600i32, 200i32);
@@ -7170,7 +7163,7 @@ mod tests {
         let tops = tick_tops(&layout, bar.matches());
         assert_dims("the find bar", |caret| {
             let params = PaintParams {
-                find: build_find_paint(&bar, &tops, caret),
+                find: build_find_paint(&bar, &tops, caret, FONT_SIZE),
                 ..paint_params(w, h)
             };
             build_display_list(&fonts, &layout, &rope, &params)
@@ -7227,7 +7220,7 @@ mod tests {
         let tops = tick_tops(&layout, bar.matches());
         let params = PaintParams {
             selection: Some((0, 3)),
-            find: build_find_paint(&bar, &tops, Some(CaretTone::Bright)),
+            find: build_find_paint(&bar, &tops, Some(CaretTone::Bright), FONT_SIZE),
             ..paint_params(w, h)
         };
         let list = build_display_list(&fonts, &layout, &rope, &params);
@@ -7258,6 +7251,64 @@ mod tests {
             ticks >= 2,
             "expected match ticks at the right edge, got {ticks}"
         );
+    }
+
+    #[test]
+    fn the_find_bar_keeps_the_interfaces_size_over_larger_text() {
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, 28)).expect("a default font");
+        let rope = Rope::from_str("one two\n");
+        let (w, h) = (600i32, 200i32);
+        let wrap = w - 2 * MARGIN;
+        let layout = Layout::build(&fonts, &rope, MARGIN, MARGIN, wrap, 28, (8, 8));
+        let buf = crate::text::TextBuffer::from_text("one two\n".to_string());
+        let mut bar = FindState::new();
+        bar.open_at(0, &buf);
+        bar.push_str("tw", &buf);
+        let params = PaintParams {
+            body_size: 28,
+            find: build_find_paint(&bar, &[], None, FONT_SIZE),
+            ..paint_params(w, h)
+        };
+        let list = build_display_list(&fonts, &layout, &rope, &params);
+        let size_of = |wanted: &str| {
+            list.iter().find_map(|cmd| match cmd {
+                DrawCmd::Text { text, face, .. } if text == wanted => Some(face.size()),
+                _ => None,
+            })
+        };
+        assert_eq!(size_of("one two"), Some(28));
+        assert_eq!(size_of("tw"), Some(FONT_SIZE));
+    }
+
+    #[test]
+    fn a_code_panel_and_a_rule_span_the_text_between_any_padding() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rope = Rope::from_str("```\ncode\n```\n\n---\n\n");
+        for padding in [10, MARGIN, 170] {
+            let view = Rect {
+                x: 250,
+                ..paint_params(700, 400).view
+            };
+            let (left, wrap) = (view.x + padding, view.w - 2 * padding);
+            let off = rope.len();
+            let layout = Layout::build(&fonts, &rope, left, MARGIN, wrap, FONT_SIZE, (off, off));
+            let params = PaintParams {
+                view,
+                ..paint_params(700, 400)
+            };
+            let list = build_display_list(&fonts, &layout, &rope, &params);
+            for wanted in [CODE_BG, RULE_COLOR] {
+                let spans = list.iter().find_map(|cmd| match cmd {
+                    DrawCmd::RoundRect { rect, color, .. } | DrawCmd::Fill { rect, color }
+                        if *color == wanted =>
+                    {
+                        Some((rect.x, rect.w))
+                    }
+                    _ => None,
+                });
+                assert_eq!(spans, Some((left, wrap)), "{padding}");
+            }
+        }
     }
 
     #[test]
@@ -7521,18 +7572,18 @@ mod tests {
         for body in 8..=64 {
             assert!(tree_font_size(body) < body, "body {body}");
             assert!(
-                font_sizes(body).contains(&tree_font_size(body)),
+                font_sizes(body, body).contains(&tree_font_size(body)),
                 "the sidebar's face is opened, so it never falls back to the body's"
             );
             // The header's text is a step below that, and opened too.
             assert!(header_font_size(body) < tree_font_size(body), "body {body}");
-            assert!(font_sizes(body).contains(&header_font_size(body)));
+            assert!(font_sizes(body, body).contains(&header_font_size(body)));
         }
 
         // Every string the sidebar draws (its rows and its footer's line) is in that
         // size, not the body's.
         let fx = TreeDir::new("size");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let mut list = DisplayList::new();
         let rect = Rect {
             x: 0,
@@ -7566,7 +7617,7 @@ mod tests {
     #[test]
     fn tree_rows_paint_chevron_column_names_and_inset_highlight() {
         let fx = TreeDir::new("rows");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         // Row 0 (the folder) is active, so it draws its highlight.
         let tree = tree_pane(&fx.0, Some(0));
         let rect = Rect {
@@ -7654,7 +7705,7 @@ mod tests {
     #[test]
     fn tree_active_and_hover_share_the_gray_highlight() {
         let fx = TreeDir::new("hover");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let rect = Rect {
             x: 0,
             y: 0,
@@ -7698,7 +7749,7 @@ mod tests {
 
     #[test]
     fn the_footer_takes_its_row_off_the_bottom_of_the_column() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let m = tree_metrics(&fonts, FONT_SIZE);
         let column = Rect {
             x: 10,
@@ -7724,7 +7775,7 @@ mod tests {
 
     #[test]
     fn a_sidebar_with_no_vault_says_so_and_draws_no_tree() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let rect = Rect {
             x: 0,
             y: 0,
@@ -7766,7 +7817,7 @@ mod tests {
     #[test]
     fn the_sidebar_has_a_footer_only_while_it_has_something_to_say() {
         let fx = TreeDir::new("footer");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let rect = Rect {
             x: 0,
             y: 0,
@@ -7813,7 +7864,7 @@ mod tests {
         for i in 0..20 {
             std::fs::write(fx.0.join(format!("n{i:02}.md")), b"n").expect("write a note");
         }
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let m = tree_metrics(&fonts, FONT_SIZE);
         let column = Rect {
             x: 0,
@@ -7845,7 +7896,7 @@ mod tests {
     #[test]
     fn tree_rows_scroll_within_the_viewport_above_the_footer() {
         let fx = TreeDir::new("scroll");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let mut tree = tree_pane_reading(&fx.0);
         // A column too short for both rows, so the scroll has somewhere to go.
         let m = tree_metrics(&fonts, FONT_SIZE);
@@ -7985,7 +8036,7 @@ mod tests {
         let params = PaintParams {
             view,
             content_height: layout.text_height() + 2 * MARGIN,
-            find: build_find_paint(&find, &tops, Some(CaretTone::Bright)),
+            find: build_find_paint(&find, &tops, Some(CaretTone::Bright), FONT_SIZE),
             ..paint_params(view.w, view.h)
         };
         let list = build_display_list(&fonts, &layout, &rope, &params);
@@ -8122,7 +8173,7 @@ mod tests {
 
     #[test]
     fn conflict_banner_buttons_are_ordered_and_hit_where_drawn() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let view = Rect {
             x: 40,
             y: 12,
@@ -8172,7 +8223,7 @@ mod tests {
             w: 300,
             h: 400,
         };
-        let layout = missing_note_layout(&fonts, (view, 60), Scale::ONE, FONT_SIZE);
+        let layout = missing_note_layout(&fonts, view, (60, 40), Scale::ONE, FONT_SIZE);
         let draw = |lit| {
             let mut list: DisplayList = Vec::new();
             let path = "a/folder/with/a/long/name/".repeat(4) + "note.md";
@@ -8208,7 +8259,7 @@ mod tests {
     fn the_confirm_panel_fits_a_short_window_and_counts_the_rest() {
         use crate::confirm::{Confirm, Item, Subject};
         use crate::pane::{AtRisk, DocId};
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
         let items = (0..40).map(|n| Item {
             doc: DocId::from_raw(n),
@@ -8260,7 +8311,7 @@ mod tests {
 
     #[test]
     fn conflict_banner_paints_a_strip_with_a_lit_button() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let view = Rect {
             x: 0,
             y: 0,

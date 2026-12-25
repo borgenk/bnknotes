@@ -35,6 +35,7 @@ use crate::lane::image::ImageDesk;
 use crate::lane::search::SearchDesk;
 use crate::lane::state::{Baked, Request as StateRequest, SessionDesk};
 use crate::lane::{self, Lanes, Pass};
+use crate::markdown::TextSizes;
 use crate::menu::{Menu, MenuAction, MenuItem};
 use crate::paint::{
     BarCtx, CaretPaint, PaintParams, RailDragView, RailView, TabStrip, TreeDrop, TreeMarks,
@@ -53,7 +54,7 @@ use crate::paste;
 use crate::platform::conn::{self, Connection, Fill};
 use crate::platform::error::{Error, Result};
 use crate::platform::ffi::PollSet;
-use crate::platform::freetype::{FontConfig, Fonts};
+use crate::platform::freetype::Fonts;
 use crate::platform::geom::Rect;
 use crate::platform::protocol::{
     self, wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_seat,
@@ -70,6 +71,7 @@ use crate::render::display::{DisplayList, DrawCmd};
 use crate::render::image::ImageStore;
 use crate::scale::Scale;
 use crate::search;
+use crate::settings::{Knobs, NoteStyle, SettingsLayout, Slider, SliderDrag, push_settings};
 use crate::store;
 use crate::text::TextBuffer;
 use crate::theme::{
@@ -116,6 +118,17 @@ fn config_font_px(scale_120: u32) -> u32 {
     Scale::from_120(scale_120)
         .font_px(FONT_SIZE)
         .clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end())
+}
+
+/// The device-pixel sizes of a note's text where the interface's is `body`. The
+/// style's own bounds keep them to a small multiple of a size already in range.
+fn note_font_px(style: NoteStyle, body: u32) -> TextSizes {
+    let least = *FONT_SIZE_RANGE.start();
+    let sizes = style.sizes(body);
+    TextSizes {
+        body: sizes.body.max(least),
+        heading: sizes.heading.max(least),
+    }
 }
 
 /// Compositor scale tracking and the objects that deliver it.
@@ -464,12 +477,14 @@ struct Drags {
     vault: Option<VaultDrag>,
     /// A tree row pressed, and maybe being dragged to another folder.
     tree: Option<TreeDrag>,
+    /// A slider of the settings panel whose knob is held.
+    slider: Option<SliderDrag>,
 }
 
 /// What ending the drags leaves to do.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DragEnd {
-    /// A splitter, tab or chip moved, so the session's layout changed.
+    /// A splitter, slider, tab or chip moved, so the session changed.
     save: bool,
     /// The region whose scrollbar thumb was let go of.
     scrollbar: Option<Focus>,
@@ -491,7 +506,7 @@ impl Drags {
     /// switch vault, a tree row that never moved open, or a dragged one land.
     fn end(&mut self, released: bool) -> DragEnd {
         let mut end = DragEnd {
-            save: self.splitter.take().is_some(),
+            save: self.splitter.take().is_some() | self.slider.take().is_some(),
             scrollbar: self.scroll.take(),
             ..DragEnd::default()
         };
@@ -526,12 +541,13 @@ impl Drags {
             || self.tab.is_some()
             || self.vault.is_some()
             || self.tree.is_some()
+            || self.slider.is_some()
     }
 
     /// Let go of what names a tab or a row of the vault being left: a held
     /// scrollbar thumb, a carried tab, and a pressed tree row, which would open or
-    /// land in the vault that takes its place. A splitter and a chip belong to the
-    /// window, and carry on.
+    /// land in the vault that takes its place. A splitter, a slider and a chip belong
+    /// to the window, and carry on.
     fn leave_vault(&mut self) {
         self.scroll = None;
         self.tab = None;
@@ -640,6 +656,11 @@ struct State {
     /// The open context menu, `None` when none is. It floats over the chrome and
     /// takes every press while it is up (see [`crate::menu`]).
     menu: Option<Menu>,
+    /// How the notes are set, as the settings panel left it.
+    note_style: NoteStyle,
+    /// The knobs of the settings panel while it is open. It floats over the panes and
+    /// takes every press while it is up.
+    settings: Option<Knobs>,
     /// The open AI text-action preview, `None` when none is. While it is up it holds
     /// the keyboard (Enter accepts the diff, Escape discards it) and no editing
     /// reaches the buffer, so the captured selection stays valid until it resolves.
@@ -748,14 +769,13 @@ struct State {
     height: u32,
     /// Compositor scale tracking and the objects that deliver it.
     scaling: Scaling,
-    /// Device-pixel body font size, derived from the scale (or pinned by
-    /// `BNKNOTES_FONT_SIZE`). The fonts are opened at this size and every heading
-    /// scales off it; [`FONT_SIZE`] at scale 1.0.
+    /// Device-pixel font size of the interface (the sidebar, the bars, the panels),
+    /// derived from the scale or pinned by `BNKNOTES_FONT_SIZE`; [`FONT_SIZE`] at scale
+    /// 1.0.
     body_size: u32,
-    /// The font paths and line-height scale, retained so a DPI change can reopen the
-    /// font set at the new device body size without rebuilding the whole config.
-    font_config: FontConfig,
-    line_height_scale: f32,
+    /// Device-pixel font sizes of the notes: [`Self::body_size`] by the text and heading
+    /// sizes in the settings.
+    note_sizes: TextSizes,
 
     // Object ids. Globals are Option (discovered via the registry); ids we
     // create default to 0 (never valid) until assigned.
@@ -1017,9 +1037,11 @@ impl State {
         // after the first configure), so the body size starts at the logical
         // FONT_SIZE unless BNKNOTES_FONT_SIZE pins it.
         let body_size = config_font_px(SCALE_120_UNITY);
+        let note_style = session.note_style;
+        let note_sizes = note_font_px(note_style, body_size);
         let fonts = Fonts::with_config(
             &config.fonts,
-            &font_sizes(body_size),
+            &font_sizes(body_size, note_sizes),
             config.line_height_scale,
         )?;
 
@@ -1104,7 +1126,7 @@ impl State {
                 .open(model.root(), model.expanded_dirs(), Instant::now());
         }
 
-        Ok(Self {
+        let mut state = Self {
             conn,
             fonts,
             glyph_gamma: config.glyph_coverage_gamma,
@@ -1120,6 +1142,8 @@ impl State {
             icon_px: ChipPx::default(),
             icon_seq: 0,
             menu: None,
+            note_style,
+            settings: None,
             ai: None,
             lanes,
             sessions: SessionDesk::default(),
@@ -1168,8 +1192,7 @@ impl State {
             height: session.window.1,
             scaling: Scaling::new(session.window),
             body_size,
-            font_config: config.fonts,
-            line_height_scale: config.line_height_scale,
+            note_sizes,
             registry: 0,
             compositor: None,
             wm_base: None,
@@ -1208,7 +1231,9 @@ impl State {
             dirty: true,
             pacing: Pacing::default(),
             stats: std::env::var_os("BNKNOTES_STATS").is_some(),
-        })
+        };
+        state.style_panes();
+        Ok(state)
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -1354,22 +1379,72 @@ impl State {
         self.dirty = true;
     }
 
-    /// Reopen the fonts at device-pixel `size` (keeping the working fonts on a
-    /// font-open failure, so a DPI change never blanks the window), then push the
-    /// current scale and effective body size to both panes so their cached layouts
-    /// invalidate and re-measure at the new size.
+    /// Reopen the fonts for an interface at device-pixel `size` and notes at their size
+    /// beside it, then set both panes by them. When the fonts do not open, the working
+    /// ones stay, so a DPI change never blanks the window.
     fn apply_font_size(&mut self, size: u32) {
-        if size != self.body_size
-            && let Ok(fonts) =
-                Fonts::with_config(&self.font_config, &font_sizes(size), self.line_height_scale)
+        let note_sizes = note_font_px(self.note_style, size);
+        if (size, note_sizes) != (self.body_size, self.note_sizes)
+            && let Ok(fonts) = Fonts::open(
+                self.fonts.selection().clone(),
+                &font_sizes(size, note_sizes),
+            )
         {
             self.fonts = fonts;
             self.body_size = size;
+            self.note_sizes = note_sizes;
         }
-        let (scale, body) = (self.scale(), self.body_size);
-        for ed in &mut self.editors {
-            ed.set_scale(scale, body);
+        self.style_panes();
+    }
+
+    /// Hand both panes the display scale and the notes' size and padding, so their
+    /// cached layouts invalidate and re-measure.
+    fn style_panes(&mut self) {
+        let scale = self.scale();
+        for group in &mut self.editors {
+            group.set_scale(scale, self.note_sizes);
+            group.set_padding(self.note_style.padding as i32);
         }
+    }
+
+    /// Take hold of `slider` with a press at window x `px`.
+    fn hold_slider(&mut self, slider: Slider, px: f32) {
+        if let Some(knobs) = &self.settings {
+            self.drags.slider = Some(self.settings_layout().hold(slider, knobs, px));
+            self.drag_slider_to(px);
+        }
+    }
+
+    /// Move the held knob to window x `px` and set the notes by the stop nearest it.
+    fn drag_slider_to(&mut self, px: f32) {
+        let layout = self.settings_layout();
+        let Some(drag) = &mut self.drags.slider else {
+            return;
+        };
+        drag.follow(&layout, px);
+        let (slider, value) = drag.value();
+        if self.note_style.set(slider, value) {
+            self.apply_font_size(self.body_size);
+        }
+        self.dirty = true;
+    }
+
+    /// Where the settings panel is on screen this frame, under the button that opens it.
+    fn settings_layout(&self) -> SettingsLayout {
+        let scale = self.scale();
+        let at = HeaderLayout::new(&self.columns(), scale).settings_at();
+        SettingsLayout::new(&BarCtx::new(&self.fonts, scale, self.body_size), at)
+    }
+
+    /// Close the settings panel if it is open, reporting whether it was. A slider still
+    /// held stays where it got to.
+    fn close_settings(&mut self) -> bool {
+        let was_open = self.settings.take().is_some();
+        if self.drags.slider.take().is_some() {
+            self.save_session();
+        }
+        self.dirty |= was_open;
+        was_open
     }
 
     /// On the integer-scale fallback, recompute the surface scale as the max over
@@ -1534,6 +1609,7 @@ impl State {
             vaults: self.vault_prefs.clone(),
             rail: Vec::new(),
             recent: self.recent.clone(),
+            note_style: self.note_style,
         };
         self.launch.session(session, &self.vaults)
     }
@@ -1690,7 +1766,6 @@ impl State {
                 }
             }
         }
-        let (scale, body_size) = (self.scale(), self.body_size);
         let now = Instant::now();
         for (g, pane) in layout.panes.iter().enumerate() {
             // The documents with a save to write stay held until it answers. The new
@@ -1705,11 +1780,9 @@ impl State {
                 Some(written) => self.editors[g].carry(old, written, &root),
                 None => self.files.leave(old, g),
             }
-            // A restored group starts at scale 1.0, which is the truth only at
-            // startup, before the compositor has reported one. This window already
-            // knows its scale, so the new tabs take it now.
-            self.editors[g].set_scale(scale, body_size);
         }
+        // A restored group starts at scale 1.0 and the built-in size and padding.
+        self.style_panes();
         self.lanes.vault().open(&root, layout.expanded.clone(), now);
         self.pictures.switched(now);
         self.searches.switched(now);
@@ -1896,8 +1969,10 @@ impl State {
     /// opens no menu, and closes any that was up.
     pub(super) fn open_menu(&mut self, px: f32, py: f32) {
         // Hit-test with any open menu out of the way: a right-click while one is up
-        // is aimed at what is under it, not at the menu itself.
+        // is aimed at what is under it, not at the menu itself. The settings panel gives
+        // way the same.
         self.close_menu();
+        self.close_settings();
         let items = self.menu_items_at(px, py);
         if !items.is_empty() {
             self.menu = Some(Menu::new(items, (px as i32, py as i32)));
@@ -3207,12 +3282,12 @@ impl State {
             // their word highlights, scrolling together, in place of a document. Its
             // scroll lives on the view; the column scrollbar rides the taller side.
             if self.editors[i].active_is_diff() {
-                let (scale, body_size) = (self.scale(), self.body_size);
-                let dc = diff_columns(rect, scale, body_size, &self.fonts);
+                let (scale, sizes) = (self.scale(), self.note_sizes);
+                let dc = diff_columns(rect, scale, sizes.body, &self.fonts);
                 let Some(dv) = self.editors[i].active_diff_mut() else {
                     continue;
                 };
-                dv.ensure_layouts(&self.fonts, &dc, scale, body_size);
+                dv.ensure_layouts(&self.fonts, &dc, scale, sizes);
                 dv.scroll_y = scroll::clamp(dv.scroll_y, dv.content_height(), rect.h);
                 let content_h = dv.content_height();
                 tick_scrollbar(&mut self.editors[i].scrollbar, content_h, rect.h, now);
@@ -3221,11 +3296,10 @@ impl State {
                 };
                 push_diff_view(
                     &mut list,
-                    &self.fonts,
+                    &BarCtx::new(&self.fonts, scale, self.body_size),
                     rect,
                     dv,
-                    scale,
-                    body_size,
+                    sizes.body,
                     &self.editors[i].scrollbar,
                 );
                 continue;
@@ -3239,7 +3313,7 @@ impl State {
                     &mut list,
                     &self.fonts,
                     &layout,
-                    self.body_size,
+                    self.note_sizes.body,
                     shown.display().to_string(),
                     self.hovered_create == Some(i),
                 );
@@ -3247,7 +3321,7 @@ impl State {
             }
             if !self.editors[i].is_ready() {
                 let ed = &self.editors[i];
-                let left = ed.body_left(rect);
+                let corner = ed.body_corner(rect);
                 let status = match ed.load_error() {
                     Some(why) => (why, PANE_STATUS_ERROR),
                     None => ("Loading", PANE_STATUS_TEXT),
@@ -3255,9 +3329,9 @@ impl State {
                 push_pane_status(
                     &mut list,
                     &self.fonts,
-                    (rect, left),
-                    self.scale(),
-                    self.body_size,
+                    rect,
+                    corner,
+                    self.note_sizes.body,
                     status,
                 );
                 continue;
@@ -3279,7 +3353,8 @@ impl State {
                 && px < (rect.x + rect.w) as f32
                 && py >= rect.y as f32
                 && py < (rect.y + rect.h) as f32;
-            let hovering = over && !ed.dragging() && self.drags.splitter.is_none();
+            let hovering =
+                over && !ed.dragging() && self.drags.splitter.is_none() && self.settings.is_none();
             let table_hover = if hovering {
                 ed.layout_cache.as_ref().and_then(|l| {
                     l.table_button_at(&self.fonts, ed.text.rope(), px, ed.content_y(py))
@@ -3291,21 +3366,27 @@ impl State {
             // cannot go stale after a scroll or an edit moved the heading.
             let fold_hover = hovering
                 .then(|| {
-                    ed.layout_cache
-                        .as_ref()
-                        .and_then(|l| l.fold_at(&self.fonts, px, ed.content_y(py), self.body_size))
+                    ed.layout_cache.as_ref().and_then(|l| {
+                        let at = (px, ed.content_y(py));
+                        l.fold_at(&self.fonts, at, self.note_sizes.body, l.left() - rect.x)
+                    })
                 })
                 .flatten();
             let params = PaintParams {
                 view: rect,
                 scale: self.scale(),
-                body_size: self.body_size,
+                body_size: self.note_sizes.body,
                 scroll_y: ed.scroll_y,
                 content_height: ed.content_height,
                 scrollbar: &ed.scrollbar,
                 selection: ed.text.selection(),
                 caret,
-                find: build_find_paint(&ed.find, &tick_tops, self.caret.tone(CaretOwner::Find(i))),
+                find: build_find_paint(
+                    &ed.find,
+                    &tick_tops,
+                    self.caret.tone(CaretOwner::Find(i)),
+                    self.body_size,
+                ),
                 table_hover,
                 fold_hover,
                 diff: None,
@@ -3388,7 +3469,11 @@ impl State {
                 layout: HeaderLayout::new(&cols, scale),
                 vault,
                 selectable: other_vaults(&self.vaults, active_vault).next().is_some(),
-                hovered: self.hovered_header,
+                hovered: if self.settings.is_some() {
+                    Some(HeaderPart::Settings)
+                } else {
+                    self.hovered_header
+                },
                 note: NotePath::new(tab, root, unnamed),
             };
             push_header(&mut list, &ctx, &header);
@@ -3433,6 +3518,14 @@ impl State {
                 &view.raw,
                 scale,
             );
+        }
+        if let Some(knobs) = &mut self.settings {
+            knobs.tick(self.note_style, self.drags.slider.as_ref(), now);
+        }
+        if let Some(knobs) = &self.settings {
+            let ctx = BarCtx::new(&self.fonts, scale, self.body_size);
+            let layout = self.settings_layout();
+            push_settings(&mut list, &ctx, &layout, self.note_style, knobs);
         }
         // The context menu floats over everything, so it is pushed after everything.
         if let Some(menu) = &self.menu {
@@ -3501,7 +3594,7 @@ impl State {
     /// painter shifts it by scroll.
     fn build_caret(&mut self, i: usize, rect: Rect, now: Instant) -> Option<CaretPaint> {
         let scale = self.scale();
-        let body_size = self.body_size;
+        let sizes = self.note_sizes;
         let config = self.caret_config;
         let tone = self.caret.tone(CaretOwner::Editor(i));
         let from_pointer = self.caret_from_pointer;
@@ -3528,13 +3621,14 @@ impl State {
             .as_ref()?
             .caret(fonts, ed.text.rope(), cursor);
         let caret_width = scale.px(CARET_WIDTH);
+        let (left, wrap_width) = ed.text_column(rect);
         let frame = CaretFrame {
             target: (cx as f32, cy as f32),
             height: ch as f32,
             width: caret_width,
             cursor,
             from_pointer,
-            key: (rect.x, rect.w, body_size, scale.factor_120()),
+            key: (left, wrap_width, sizes, scale.factor_120()),
         };
         let anim = ed.caret_anim_mut();
         anim.update(frame, &config, now);
@@ -3648,19 +3742,22 @@ impl State {
             .chain([&self.editors[1].scrollbar])
     }
 
-    /// Whether a scrollbar is still fading or growing or a vault chip is between
-    /// sizes, so the next compositor frame should carry it on.
+    /// Whether a scrollbar is still fading or growing, a vault chip is between sizes or
+    /// a slider's knob is on its way, so the next compositor frame should carry it on.
     fn chrome_animating(&self) -> bool {
-        self.chip_motion.animating() || self.scrollbars().any(Scrollbar::animating)
+        self.chip_motion.animating()
+            || self.settings.as_ref().is_some_and(Knobs::animating)
+            || self.scrollbars().any(Scrollbar::animating)
     }
 
-    /// When the loop should next tick the scrollbars and the vault chips: the soonest
-    /// deadline any of them wants, whether that is the next step of a transition or
+    /// When the loop should next tick the scrollbars, the vault chips and the sliders'
+    /// knobs: the soonest deadline any of them wants, whether that is the next step of a transition or
     /// the moment a lit bar's hold lapses and it starts fading.
     fn chrome_retry_at(&self) -> Option<Instant> {
         self.scrollbars()
             .filter_map(Scrollbar::retry_at)
             .chain(self.chip_motion.retry_at())
+            .chain(self.settings.as_ref().and_then(Knobs::retry_at))
             .min()
     }
 
@@ -4121,6 +4218,7 @@ impl State {
     /// and a drag in progress ends where it is, so nothing acts under the question.
     pub(super) fn open_confirm(&mut self, confirm: Confirm) {
         self.close_menu();
+        self.close_settings();
         self.close_palette();
         self.cancel_tree_field();
         self.close_image_view();
@@ -4569,6 +4667,7 @@ mod tests {
             tab: Some(tab(true)),
             vault: Some(chip(true)),
             tree: Some(tree_row(true, Some("/home/user/vault/zeta"))),
+            slider: Some(held_slider()),
         };
         // A row dragged over a folder lands only on a release.
         let ended = DragEnd {
@@ -4594,6 +4693,50 @@ mod tests {
             moved,
             target: target.map(PathBuf::from),
             opening: Opening::Preview,
+        }
+    }
+
+    #[test]
+    fn every_text_size_differs_from_the_next_on_a_dense_display() {
+        for factor_120 in [120, 240, 360, 480] {
+            let body = Scale::from_120(factor_120).font_px(FONT_SIZE);
+            let sizes: Vec<TextSizes> = (80..=200)
+                .step_by(10)
+                .map(|percent| {
+                    let style = NoteStyle {
+                        text_percent: percent,
+                        heading_percent: percent,
+                        ..NoteStyle::default()
+                    };
+                    note_font_px(style, body)
+                })
+                .collect();
+            let grows = |a: &TextSizes, b: &TextSizes| a.body < b.body && a.heading < b.heading;
+            assert!(sizes.is_sorted_by(grows), "at {factor_120}/120");
+        }
+    }
+
+    fn held_slider() -> SliderDrag {
+        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        let layout = SettingsLayout::new(&ctx, (900, 30));
+        layout.hold(Slider::Padding, &Knobs::default(), 800.0)
+    }
+
+    #[test]
+    fn letting_go_of_a_slider_saves_where_it_got_to() {
+        for released in [true, false] {
+            let mut drags = Drags {
+                slider: Some(held_slider()),
+                ..Drags::default()
+            };
+            assert!(drags.any());
+            let saved = DragEnd {
+                save: true,
+                ..DragEnd::default()
+            };
+            assert_eq!(drags.end(released), saved);
+            assert!(!drags.any());
         }
     }
 
@@ -4633,6 +4776,7 @@ mod tests {
             tab: Some(tab(true)),
             vault: Some(chip(true)),
             tree: Some(tree_row(true, Some("/home/user/vault/zeta"))),
+            slider: Some(held_slider()),
         };
         drags.leave_vault();
         // The row, the tab and the thumb are gone, so the release moves no entry of
@@ -4757,7 +4901,7 @@ mod tests {
         // A folder whose name starts like the vault's is still outside it.
         let outside = group.open_or_focus(Path::new("/home/user/vault2/a.md"), Opening::Keep);
         group.toggle_pin(outside);
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         let blank = group.active_index();
         let rows = |tab: usize, vault: Option<&Path>| -> Vec<(String, MenuAction)> {
             State::tab_menu_items(&group, 1, tab, vault)

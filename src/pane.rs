@@ -16,7 +16,7 @@ use crate::lane::vault::Moved;
 use crate::layout::{
     Adjust, ImageUi, Layout, LayoutCtx, LineIndex, NO_REVEAL, RevealAdjust, VisualLine,
 };
-use crate::markdown;
+use crate::markdown::{self, TextSizes};
 #[cfg(test)]
 use crate::platform::error::{Error, Result};
 use crate::platform::freetype::Fonts;
@@ -26,6 +26,7 @@ use crate::platform::scroll::{self, Scrollbar};
 use crate::render::image::{Fulfilled, Image, ImageStore, Waiting};
 use crate::rope::Rope;
 use crate::scale::Scale;
+use crate::settings::Slider;
 use crate::store;
 use crate::target::{self, Target, names_heading};
 use crate::text::{DragGrain, TextBuffer};
@@ -137,10 +138,10 @@ const CARET_FIRST_STEP: Duration = Duration::from_millis(16);
 const CARET_VERTICAL_BOOST: f32 = 1.6;
 
 /// Content-space geometry the caret target was computed under: column left and
-/// width, body font size, and the display scale (its 120ths factor). A change means
+/// wrap width, the text's sizes, and the display scale (its 120ths factor). A change means
 /// the document reflowed (resize, DPI change, column move, show/hide a pane), so the
 /// caret snaps to its new target rather than smearing across the jump.
-type CaretGeomKey = (i32, i32, u32, u32);
+type CaretGeomKey = (i32, i32, TextSizes, u32);
 
 /// Euclidean distance between two content-space points.
 fn caret_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -662,7 +663,7 @@ type LayoutKey = (
     u64,
     i32,
     i32,
-    u32,
+    TextSizes,
     u32,
     usize,
     usize,
@@ -673,11 +674,11 @@ type LayoutKey = (
     u64,
 );
 
-/// The inputs the line-metrics index depends on: content version, column x and
-/// width, body font size, and the display scale (its 120ths factor). Reveal and
+/// The inputs the line-metrics index depends on: content version, the text's left edge
+/// and wrap width, the text's sizes, and the display scale (its 120ths factor). Reveal and
 /// scroll leave these unchanged, so a cursor move or a scroll reuses the index and
 /// only the visible window rebuilds.
-type IndexKey = (u64, i32, i32, u32, u32);
+type IndexKey = (u64, i32, i32, TextSizes, u32);
 
 /// Cap on worker threads for a parallel index build. Bounds the transient memory
 /// of the per-worker font sets (each worker opens its own FreeType faces).
@@ -995,6 +996,13 @@ pub(crate) enum Hit {
     Rail,
     /// A button of the header.
     Header(HeaderPart),
+    /// A slider of the open settings panel: take hold of it.
+    Slider(Slider),
+    /// The rest of the settings panel, which consumes the press.
+    Settings,
+    /// Anywhere outside the open settings panel: the press puts it away and goes no
+    /// further.
+    SettingsOutside,
     Splitter(usize),
     /// A row of the sidebar's file tree, carrying the rows' viewport (the column
     /// above any footer), which is what a row index and the scroll clamp measure
@@ -1387,7 +1395,13 @@ pub(crate) struct EditorPane {
     /// set by the app's State and refreshed on a DPI change. At [`Scale::ONE`] the body is
     /// [`FONT_SIZE`] and every geometry constant is its authored value.
     scale: Scale,
-    body_size: u32,
+    sizes: TextSizes,
+    /// The padding on each side of the text, in logical pixels.
+    padding: i32,
+    /// The logical line the view started in, and how far down it as a part of its
+    /// height, when the text's size or padding last changed. The next index puts the
+    /// view back there.
+    held_place: Option<(usize, f32)>,
     /// The buffer version the autosave last looked at, for [`Self::poll_edited`].
     autosave_seen: u64,
     /// A caret placed before the text arrived is brought into view, the folds over
@@ -1440,7 +1454,9 @@ impl EditorPane {
             caret_anim: CaretAnim::new(),
             link_scratch: markdown::InlineScratch::default(),
             scale: Scale::ONE,
-            body_size: FONT_SIZE,
+            sizes: FONT_SIZE.into(),
+            padding: MARGIN,
+            held_place: None,
             autosave_seen: 0,
             reveal_caret: false,
             uncover_caret: false,
@@ -1448,12 +1464,60 @@ impl EditorPane {
         }
     }
 
-    /// Adopt a new display scale and device-pixel body size (a DPI change), so the
-    /// next layout re-measures at the new size. The memoization keys carry both, so
-    /// simply setting them invalidates the cached index and window.
-    pub(crate) fn set_scale(&mut self, scale: Scale, body_size: u32) {
+    /// Adopt a new display scale and device-pixel text sizes, so the next layout
+    /// re-measures at them. The memoization keys carry both, so simply setting them
+    /// invalidates the cached index and window.
+    pub(crate) fn set_scale(&mut self, scale: Scale, sizes: impl Into<TextSizes>) {
+        let sizes = sizes.into();
+        if scale == self.scale && sizes != self.sizes {
+            self.hold_place();
+        }
+        if (scale, sizes) != (self.scale, self.sizes) {
+            self.goal_x = None;
+        }
         self.scale = scale;
-        self.body_size = body_size;
+        self.sizes = sizes;
+    }
+
+    /// Set the padding on each side of the text, in logical pixels.
+    pub(crate) fn set_padding(&mut self, padding: i32) {
+        if padding != self.padding {
+            self.hold_place();
+            self.goal_x = None;
+        }
+        self.padding = padding;
+    }
+
+    /// Remember where in the text the view starts, before its lines change height. A
+    /// view that shows the space above the first line stays where it is.
+    fn hold_place(&mut self) {
+        let y = self.scroll_y - self.top_margin();
+        let Some(index) = self.line_index.as_ref().filter(|_| y > 0) else {
+            return;
+        };
+        if self.held_place.is_none() {
+            let adjust = self.adjust();
+            let line = index.line_at_y(y, adjust);
+            let top = index.logical_top(line, adjust);
+            let height = index.logical_top(line + 1, adjust) - top;
+            self.held_place = Some((line, (y - top) as f32 / height.max(1) as f32));
+        }
+    }
+
+    /// Where the text stands in the column `rect`: its left edge and the width it wraps
+    /// in. The padding takes no more than a quarter of the column on either side, so a
+    /// narrow pane keeps half its width for text.
+    pub(crate) fn text_column(&self, rect: Rect) -> (i32, i32) {
+        let most = (rect.w / 4).max(self.scale.px(MARGIN));
+        let pad = self.scale.px(self.padding).min(most);
+        (rect.x + pad, rect.w - 2 * pad)
+    }
+
+    /// The space above the first line and below the last: as much as beside the text, up
+    /// to the built-in padding. It changes only with the text's left edge, so the layout
+    /// keys that hold the edge cover it.
+    fn top_margin(&self) -> i32 {
+        self.scale.px(self.padding.min(MARGIN))
     }
 
     /// Point this pane's image store at the vault root, so a wikilink embed resolves
@@ -1562,11 +1626,9 @@ impl EditorPane {
         true
     }
 
-    /// The left edge of the text column in rect.
-    pub(crate) fn body_left(&self, rect: Rect) -> i32 {
-        self.layout_cache
-            .as_ref()
-            .map_or(rect.x + self.scale.px(MARGIN), Layout::left)
+    /// The corner of rect the text starts from.
+    pub(crate) fn body_corner(&self, rect: Rect) -> (i32, i32) {
+        (self.text_column(rect).0, rect.y + self.top_margin())
     }
 
     /// The place a document that has not loaded keeps for its text.
@@ -2630,16 +2692,16 @@ impl EditorPane {
     /// any revealed image sources. The index is where the O(document) measuring
     /// lives now, paid once per edit or resize rather than per keystroke.
     pub(crate) fn ensure_index(&mut self, fonts: &Fonts, rect: Rect) {
-        let margin = self.scale.px(MARGIN);
+        let margin = self.top_margin();
+        let (left, wrap_width) = self.text_column(rect);
         let key = (
             self.text.version(),
-            rect.x,
-            rect.w,
-            self.body_size,
+            left,
+            wrap_width,
+            self.sizes,
             self.scale.factor_120(),
         );
         if self.index_key != Some(key) {
-            let wrap_width = rect.w - 2 * margin;
             if self.scanned != Some(self.text.version()) {
                 self.scan_images();
             }
@@ -2657,8 +2719,8 @@ impl EditorPane {
             // or a resize) rebuild in full.
             let geometry_same = matches!(
                 self.index_key,
-                Some((_, x, w, fsize, f120))
-                    if x == rect.x && w == rect.w && fsize == self.body_size
+                Some((_, x, w, sizes, f120))
+                    if x == left && w == wrap_width && sizes == self.sizes
                         && f120 == self.scale.factor_120()
             );
             let incremental = geometry_same
@@ -2669,7 +2731,7 @@ impl EditorPane {
                     fonts,
                     self.text.rope(),
                     wrap_width,
-                    self.body_size,
+                    self.sizes,
                     &self.images,
                     self.scale,
                 );
@@ -2690,7 +2752,7 @@ impl EditorPane {
                     fonts,
                     self.text.rope(),
                     wrap_width,
-                    self.body_size,
+                    self.sizes,
                     &self.images,
                     self.scale,
                     threads,
@@ -2702,8 +2764,16 @@ impl EditorPane {
         self.ensure_fold_map();
         let adjust = self.adjust();
         if let Some(index) = self.line_index.as_ref() {
-            self.content_height = index.content_height(adjust) + 2 * margin;
+            let content_height = index.content_height(adjust) + 2 * margin;
+            let held = self.held_place.map(|(line, part)| {
+                let top = index.logical_top(line, adjust);
+                let height = index.logical_top(line + 1, adjust) - top;
+                margin + top + (part * height as f32).round() as i32
+            });
+            self.content_height = content_height;
+            self.scroll_y = held.unwrap_or(self.scroll_y);
         }
+        self.held_place = None;
     }
 
     /// Re-resolve what the document hides when the content, the fold set, or the
@@ -2744,7 +2814,7 @@ impl EditorPane {
             fonts,
             self.text.rope(),
             wrap_width,
-            self.body_size,
+            self.sizes,
             active,
             &self.images,
             self.image_ui(),
@@ -2771,11 +2841,12 @@ impl EditorPane {
             let rope = self.text.rope();
             (rope.byte_to_line(active.0), rope.byte_to_line(active.1))
         };
+        let (left, wrap_width) = self.text_column(rect);
         let key = (
             self.text.version(),
-            rect.x,
-            rect.w,
-            self.body_size,
+            left,
+            wrap_width,
+            self.sizes,
             self.scale.factor_120(),
             active_lines.0,
             active_lines.1,
@@ -2806,15 +2877,14 @@ impl EditorPane {
         }
         let start = vis_top.saturating_sub(over);
         let end = (vis_bot + over + 1).min(n).max(start);
-        let margin = self.scale.px(MARGIN);
-        let wrap_width = rect.w - 2 * margin;
+        let margin = self.top_margin();
         let layout = {
             let ctx = self.layout_ctx(fonts, active, wrap_width);
             let Some(index) = self.line_index.as_ref() else {
                 return;
             };
             let seed = rect.y + margin + index.logical_top(start, adjust);
-            Layout::build_window(&ctx, rect.x + margin, seed, index, start, end)
+            Layout::build_window(&ctx, left, seed, index, start, end)
         };
         self.layout_cache = Some(layout);
         self.layout_band = (start, end);
@@ -2866,18 +2936,11 @@ impl EditorPane {
         let n = index.len();
         let start = cursor_line.saturating_sub(span);
         let end = (cursor_line + span + 1).min(n).max(start);
-        let margin = self.scale.px(MARGIN);
+        let margin = self.top_margin();
         let seed = rect.y + margin + index.logical_top(start, adjust);
-        let wrap_width = rect.w - 2 * margin;
+        let (left, wrap_width) = self.text_column(rect);
         let ctx = self.layout_ctx(fonts, active, wrap_width);
-        Some(Layout::build_window(
-            &ctx,
-            rect.x + margin,
-            seed,
-            index,
-            start,
-            end,
-        ))
+        Some(Layout::build_window(&ctx, left, seed, index, start, end))
     }
 
     /// The cursor byte offset paired with a window laid out around it, after
@@ -3123,15 +3186,15 @@ impl EditorPane {
         px: f32,
         py: f32,
     ) -> Option<usize> {
-        let body_size = self.body_size;
+        let body_size = self.sizes.body;
         let (layout, _, y) = self.layout_at(fonts, rect, py)?;
-        layout.fold_at(fonts, px, y, body_size)
+        layout.fold_at(fonts, (px, y), body_size, layout.left() - rect.x)
     }
 
     /// How many visual lines make up a Page Up/Down jump in this column: its
     /// height in body line-heights, less one row of overlap, at least one.
     pub(crate) fn page_lines(&self, fonts: &Fonts, rect: Rect) -> usize {
-        let line_height = fonts.metrics(self.body_size).line_height.max(1);
+        let line_height = fonts.metrics(self.sizes.body).line_height.max(1);
         (rect.h / line_height - 1).max(1) as usize
     }
 
@@ -3147,7 +3210,7 @@ impl EditorPane {
         }
         let rope = self.text.rope();
         let adjust = self.adjust();
-        let margin = self.scale.px(MARGIN);
+        let margin = self.top_margin();
         self.find
             .matches()
             .iter()
@@ -3806,10 +3869,10 @@ impl EditorPane {
 }
 
 /// The two columns' aligned layout is memoized on the geometry it was built for: the
-/// old and new text-area widths (a resize or a split-ratio drag changes them), the body
-/// size, and the display scale. A scroll leaves all of these unchanged and reuses the
+/// old and new text-area widths (a resize or a split-ratio drag changes them), the text
+/// sizes, and the display scale. A scroll leaves all of these unchanged and reuses the
 /// layout; only the visible window shifts.
-type DiffLayoutKey = (i32, i32, u32, u32);
+type DiffLayoutKey = (i32, i32, TextSizes, u32);
 
 /// The two text rectangles a [`DiffView`] lays its columns into: the old (left) and the
 /// new (right). Each is the text area only, its line-number gutter already carved off.
@@ -3958,14 +4021,10 @@ impl DiffView {
         fonts: &Fonts,
         cols: &DiffColumns,
         scale: Scale,
-        body_size: u32,
+        sizes: impl Into<TextSizes>,
     ) {
-        let key = (
-            cols.old_text.w,
-            cols.new_text.w,
-            body_size,
-            scale.factor_120(),
-        );
+        let sizes = sizes.into();
+        let key = (cols.old_text.w, cols.new_text.w, sizes, scale.factor_120());
         if self.layout_key == Some(key) {
             return;
         }
@@ -3975,7 +4034,7 @@ impl DiffView {
                 fonts,
                 rope,
                 (rect.w - 2 * margin).max(0),
-                body_size,
+                sizes,
                 NO_REVEAL,
                 &self.images,
                 ImageUi::default(),
@@ -4344,11 +4403,11 @@ pub(crate) struct PaneGroup {
     /// The document an empty pane's deref targets, so the `pane.field` sites stay
     /// panic-free with no tabs open. Never painted.
     placeholder: EditorPane,
-    /// The display scale and body size the group lays out at, so a tab opened
-    /// after a DPI change is stamped with the current scale rather than the unity
-    /// default a fresh [`EditorPane`] carries.
+    /// The display scale, text sizes and side padding the group lays out at, which every
+    /// tab that opens in it takes.
     scale: Scale,
-    body_size: u32,
+    sizes: TextSizes,
+    padding: i32,
     /// The vault root every tab resolves wikilink embeds against, stamped onto each
     /// document as it opens so a `![[name]]` finds its picture. `None` outside a
     /// vault (a bare file argument with no session root).
@@ -4373,7 +4432,8 @@ impl PaneGroup {
             active: 0,
             placeholder: EditorPane::empty(),
             scale: Scale::ONE,
-            body_size: FONT_SIZE,
+            sizes: FONT_SIZE.into(),
+            padding: MARGIN,
             vault: None,
             scrollbar: Scrollbar::default(),
             next_id: seed,
@@ -4767,11 +4827,17 @@ impl PaneGroup {
         }
     }
 
-    /// Open a fresh blank tab and focus it, stamped with the group's scale. Backs
-    /// the new-tab button and the first keystroke into an empty pane.
-    pub(crate) fn new_tab(&mut self, scale: Scale, body_size: u32) {
+    /// Give doc the size and padding the group lays out at.
+    fn style(&self, doc: &mut EditorPane) {
+        doc.set_scale(self.scale, self.sizes);
+        doc.set_padding(self.padding);
+    }
+
+    /// Open a fresh blank tab and focus it. Backs the new-tab button and the first
+    /// keystroke into an empty pane.
+    pub(crate) fn new_tab(&mut self) {
         let mut doc = EditorPane::empty();
-        doc.set_scale(scale, body_size);
+        self.style(&mut doc);
         doc.set_vault_root(self.vault.as_deref());
         self.active = self.push_doc(doc, Hold::Open);
     }
@@ -4801,7 +4867,7 @@ impl PaneGroup {
             return i;
         }
         let mut doc = EditorPane::pending(path, SavedView::default());
-        doc.set_scale(self.scale, self.body_size);
+        self.style(&mut doc);
         doc.set_vault_root(self.vault.as_deref());
         doc.id = self.mint_id();
         let (hold, preview) = match opening {
@@ -4960,18 +5026,18 @@ impl PaneGroup {
     /// Add doc as the last tab, leaving the active one where it is, so keys typed
     /// in it keep going there. An empty pane shows it.
     pub(crate) fn push_behind(&mut self, mut doc: EditorPane) {
-        doc.set_scale(self.scale, self.body_size);
+        self.style(&mut doc);
         self.tabs.push(Tab::doc(doc, Hold::Open));
         if self.tabs.len() == 1 {
             self.active = 0;
         }
     }
 
-    /// Insert `doc` as a tab at index `i` (clamped to the end), adopt it under the
-    /// group's scale, make it active, and return the index it landed at. Receives a
+    /// Insert `doc` as a tab at index `i` (clamped to the end), style it as the
+    /// group's own, make it active, and return the index it landed at. Receives a
     /// tab dragged in from the other pane.
     pub(crate) fn insert_tab(&mut self, i: usize, mut doc: EditorPane) -> usize {
-        doc.set_scale(self.scale, self.body_size);
+        self.style(&mut doc);
         let i = i.min(self.tabs.len());
         self.tabs.insert(i, Tab::doc(doc, Hold::Open));
         self.active = i;
@@ -5001,16 +5067,24 @@ impl PaneGroup {
         };
     }
 
-    /// Adopt a new display scale and body size (a DPI change), fanning it out to
-    /// every document tab (and the placeholder) so an inactive tab re-measures
-    /// correctly when next shown.
-    pub(crate) fn set_scale(&mut self, scale: Scale, body_size: u32) {
+    /// Adopt a new display scale and text sizes, fanning them out to every document tab
+    /// (and the placeholder) so an inactive tab re-measures correctly when next shown.
+    pub(crate) fn set_scale(&mut self, scale: Scale, sizes: TextSizes) {
         self.scale = scale;
-        self.body_size = body_size;
+        self.sizes = sizes;
         for doc in self.docs_mut() {
-            doc.set_scale(scale, body_size);
+            doc.set_scale(scale, sizes);
         }
-        self.placeholder.set_scale(scale, body_size);
+        self.placeholder.set_scale(scale, sizes);
+    }
+
+    /// Set the padding beside the text of every tab, in logical pixels.
+    pub(crate) fn set_padding(&mut self, padding: i32) {
+        self.padding = padding;
+        for doc in self.docs_mut() {
+            doc.set_padding(padding);
+        }
+        self.placeholder.set_padding(padding);
     }
 
     /// The persisted form of this pane: each document tab's file, caret, scroll, and
@@ -6266,12 +6340,12 @@ mod tests {
     #[test]
     fn a_release_ends_a_drag_in_a_note_behind_another_tab() {
         let mut group = PaneGroup::empty();
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         group.text = TextBuffer::from_text("one two".to_string());
         let word = group.text.select_word_at(0);
         group.drag = Some(DragSelect::text(word, DragGrain::Word));
         group.autoscroll = AUTOSCROLL_STEP;
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         let note = group.release_drags().expect("the first tab had a drag");
         assert_eq!(note.text.selection(), Some((0, 3)));
         assert_eq!((note.dragging(), note.autoscroll), (false, 0));
@@ -6284,7 +6358,7 @@ mod tests {
         group.drag = Some(DragSelect::text((0, 0), DragGrain::Char));
         assert!(group.dragging());
         // A key typed meanwhile opens a note over it.
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         assert!(group.release_drags().is_some());
         assert!(!group.placeholder.dragging());
     }
@@ -7879,7 +7953,7 @@ ran the numbers
     fn marked_group(n: i32) -> PaneGroup {
         let mut g = PaneGroup::empty();
         for i in 0..n {
-            g.new_tab(Scale::ONE, FONT_SIZE);
+            g.new_tab();
             g.active_doc_mut().scroll_y = i;
         }
         g
@@ -8221,7 +8295,7 @@ ran the numbers
         assert_eq!(tab_labels(&group).len(), 2);
         assert_eq!(group.active_index(), 0);
         // A fresh blank tab (the new-tab button) is replaced in place by an open.
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         assert_eq!(tab_labels(&group), vec!["a", "b", "untitled"]);
         let c = dir.join("c.md");
         std::fs::write(&c, b"gamma").expect("write c");
@@ -8489,7 +8563,7 @@ ran the numbers
         assert_eq!(take_wants(&mut pane).len(), 1);
         let placeholder = picture_box(&pane).expect("a placeholder");
         assert!(placeholder.pending);
-        let line_height = fonts.metrics(pane.body_size).line_height;
+        let line_height = fonts.metrics(pane.sizes.body).line_height;
         assert_eq!(placeholder.height, 3 * line_height);
         // Laid out again, and again after an edit, the picture is not asked for twice.
         pane.ensure_layout(&fonts, rect);
@@ -8690,7 +8764,7 @@ ran the numbers
         std::fs::write(&a, b"alpha").expect("write a");
 
         let mut group = PaneGroup::empty();
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         group.toggle_pin(0);
         // Pinning the blank tab asks to keep it: the open stacks a new tab rather
         // than filling the blank in place.
@@ -8767,14 +8841,14 @@ ran the numbers
         let (_dir, notes) = tmp_notes("blank", &["a", "b", "c"]);
         let mut group = PaneGroup::empty();
         open_as(&mut group, &notes[0], Opening::Preview);
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         // A kept open fills the blank and leaves the preview.
         open_as(&mut group, &notes[1], Opening::Keep);
         assert_eq!(tab_labels(&group), vec!["a", "b"]);
         assert_eq!(holds(&group), vec![Hold::Preview, Hold::Open]);
         // A preview open fills the blank and the old preview goes, so the pane
         // keeps one, and the filled tab stays the active one.
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         open_as(&mut group, &notes[2], Opening::Preview);
         assert_eq!(tab_labels(&group), vec!["b", "c"]);
         assert_eq!(holds(&group), vec![Hold::Open, Hold::Preview]);
@@ -8885,8 +8959,8 @@ ran the numbers
     #[test]
     fn to_session_carries_each_tabs_pin() {
         let mut group = PaneGroup::empty();
-        group.new_tab(Scale::ONE, FONT_SIZE);
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
+        group.new_tab();
         group.toggle_pin(0);
         let session = group.to_session();
         assert_eq!(
@@ -8898,7 +8972,7 @@ ran the numbers
     #[test]
     fn closing_the_last_tab_empties_the_pane() {
         let mut group = PaneGroup::empty();
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         assert!(group.has_tabs());
         group.close(0);
         assert!(!group.has_tabs());
@@ -8978,8 +9052,8 @@ ran the numbers
     fn the_two_panes_mint_distinct_ids_that_survive_a_move() {
         let mut a = PaneGroup::with_seed(0);
         let mut b = PaneGroup::with_seed(1);
-        a.new_tab(Scale::ONE, FONT_SIZE);
-        b.new_tab(Scale::ONE, FONT_SIZE);
+        a.new_tab();
+        b.new_tab();
         // Even in A, odd in B: the two panes can never mint the same id.
         assert_ne!(a.id, b.id);
         // A document keeps its id when it is dragged across the split.
@@ -8991,17 +9065,204 @@ ran the numbers
     }
 
     #[test]
-    fn set_scale_reaches_every_tab_and_new_tabs() {
+    fn the_size_and_padding_reach_every_tab_however_it_opens() {
         let dir = TestDir::new("scale");
         let a = dir.join("a.md");
         std::fs::write(&a, b"alpha").expect("write");
         let mut group = PaneGroup::empty();
+        group.new_tab();
         let scale = Scale::from_120(180);
-        group.set_scale(scale, 21);
-        // Every existing tab adopts the new body size, and so does one opened after.
-        assert_eq!(group.body_size, 21);
+        let sizes = TextSizes {
+            body: 21,
+            heading: 16,
+        };
+        group.set_scale(scale, sizes);
+        group.set_padding(90);
         group.open_loaded(&a);
-        assert_eq!(group.active_doc_mut().body_size, 21);
+        group.new_tab();
+        let mut other = PaneGroup::with_seed(1);
+        other.new_tab();
+        let moved = other.detach(0).expect("a document tab");
+        group.insert_tab(0, moved);
+        group.push_behind(EditorPane::empty());
+        assert!(group.tab_count() >= 4);
+        for doc in group.docs() {
+            assert_eq!((doc.sizes, doc.padding), (sizes, 90));
+            assert!(doc.scale == scale);
+        }
+    }
+
+    /// A pane holding text in the column rect, set at body_size with padding.
+    fn styled(text: &str, fonts: &Fonts, rect: Rect, body_size: u32, padding: i32) -> EditorPane {
+        let mut pane = pane_of(text);
+        pane.set_scale(Scale::ONE, body_size);
+        pane.set_padding(padding);
+        pane.ensure_layout(fonts, rect);
+        pane
+    }
+
+    #[test]
+    fn the_padding_is_the_same_on_both_sides_and_leaves_a_narrow_pane_half_its_width() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let text = format!("# Title\n\n{}\n", "several words to wrap ".repeat(60));
+        for (w, padding, stands) in [
+            (900, 10, 10),
+            (900, MARGIN, MARGIN),
+            (900, 200, 200),
+            (400, 200, 100),
+            // A pane too narrow for the quarter keeps the built-in padding.
+            (120, 200, MARGIN),
+        ] {
+            let rect = Rect {
+                x: 300,
+                y: 60,
+                w,
+                h: 600,
+            };
+            let pane = styled(&text, &fonts, rect, FONT_SIZE, padding);
+            let layout = pane.layout_cache.as_ref().expect("a built layout");
+            assert_eq!(layout.left(), rect.x + stands, "{w} wide");
+            let rope = pane.text.rope();
+            let mut farthest = 0;
+            for line in layout.lines() {
+                // The end of a wrapped line is the start of the next one.
+                let last = line.end.saturating_sub(1).max(line.start);
+                let (x, ..) = layout.caret(&fonts, rope, last);
+                farthest = farthest.max(x);
+            }
+            let edge = rect.x + w - stands;
+            assert!(farthest <= edge, "{w} wide: {farthest} past {edge}");
+            if w >= 400 {
+                assert!(farthest > edge - 60, "{w} wide: {farthest} short of {edge}");
+            }
+            // The chevron that folds the heading hangs in the padding, inside the pane.
+            let chevron = layout
+                .lines()
+                .iter()
+                .find_map(|line| layout.fold_rect(&fonts, line, FONT_SIZE, stands))
+                .expect("the heading folds");
+            assert!(chevron.x >= rect.x, "{w} wide: the chevron is cut");
+        }
+    }
+
+    #[test]
+    fn a_fold_chevron_stays_in_the_least_padding_at_the_largest_text() {
+        let size = 2 * FONT_SIZE;
+        let fonts = Fonts::new(&markdown::all_sizes(size)).expect("a default font");
+        let rect = Rect {
+            x: 300,
+            y: 0,
+            w: 900,
+            h: 600,
+        };
+        for padding in [10, 15, 20, 30] {
+            let mut pane = styled("# Title\n\ntext\n", &fonts, rect, size, padding);
+            let layout = pane.layout_cache.as_ref().expect("a built layout");
+            let heading = &layout.lines()[0];
+            let chevron = layout
+                .fold_rect(&fonts, heading, size, padding)
+                .expect("the heading folds");
+            let text = rect.x + padding;
+            assert!(chevron.x >= rect.x && chevron.x + chevron.w < text);
+            assert!(chevron.w >= crate::theme::CHEVRON_MIN, "{chevron:?}");
+            // A press on it folds, and one on the heading's first letter does not.
+            let y = (chevron.y + chevron.h / 2) as f32;
+            let mut at = |x: i32| pane.fold_under_pointer(&fonts, rect, x as f32, y);
+            assert_eq!(at(chevron.x + chevron.w / 2), Some(0), "{padding}");
+            assert_eq!(at(text), None, "{padding}");
+        }
+    }
+
+    #[test]
+    fn moving_down_after_a_new_padding_keeps_the_carets_column() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 900,
+            h: 600,
+        };
+        let line = "the same words on every line\n";
+        let mut pane = styled(&line.repeat(4), &fonts, rect, FONT_SIZE, MARGIN);
+        pane.text.set_cursor(20, false);
+        assert!(pane.move_vertical(&fonts, rect, 1, false));
+        pane.set_padding(140);
+        pane.ensure_layout(&fonts, rect);
+        assert!(pane.move_vertical(&fonts, rect, 1, false));
+        assert_eq!(pane.text.cursor(), 2 * line.len() + 20);
+    }
+
+    #[test]
+    fn the_space_above_the_text_goes_with_a_small_padding_and_no_further_than_the_built_in_one() {
+        let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
+        let rect = Rect {
+            x: 300,
+            y: 60,
+            w: 1200,
+            h: 400,
+        };
+        for (padding, above) in [(10, 10), (25, 25), (MARGIN, MARGIN), (200, MARGIN)] {
+            let pane = styled("one\ntwo", &fonts, rect, FONT_SIZE, padding);
+            let layout = pane.layout_cache.as_ref().expect("a built layout");
+            let (x, y, _) = layout.caret(&fonts, pane.text.rope(), 0);
+            assert_eq!((x, y), (rect.x + padding, rect.y + above), "{padding}");
+            // A note that has not loaded says so where its text will start.
+            assert_eq!(pane.body_corner(rect), (x, y));
+            // The same space is below the last line.
+            assert_eq!(pane.content_height, layout.text_height() + 2 * above);
+        }
+    }
+
+    #[test]
+    fn a_new_text_size_or_padding_keeps_the_text_at_the_top_of_the_view() {
+        let fonts =
+            Fonts::new(&[14, 21, 28].map(markdown::all_sizes).concat()).expect("a default font");
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 700,
+            h: 400,
+        };
+        let mut text = String::new();
+        for i in 0..80 {
+            text.push_str(&format!(
+                "## Part {i}\n\n{}\n\n",
+                "some words ".repeat(i % 7 * 20)
+            ));
+        }
+        let top_line = |pane: &EditorPane| {
+            let index = pane.line_index.as_ref().expect("an index");
+            index.line_at_y(pane.scroll_y - MARGIN, pane.adjust())
+        };
+        let mut pane = styled(&text, &fonts, rect, 14, MARGIN);
+        pane.scroll_y = pane.content_height / 2;
+        pane.ensure_layout(&fonts, rect);
+        let (line, before) = (top_line(&pane), pane.scroll_y);
+
+        pane.set_scale(Scale::ONE, 28);
+        pane.ensure_layout(&fonts, rect);
+        assert_eq!(top_line(&pane), line);
+        assert!(pane.scroll_y > before, "the text above grew");
+        // Several steps between two frames, as a fast drag takes them.
+        pane.set_scale(Scale::ONE, 21);
+        pane.set_padding(120);
+        pane.set_padding(170);
+        pane.ensure_layout(&fonts, rect);
+        assert_eq!(top_line(&pane), line);
+        pane.set_scale(Scale::ONE, 14);
+        pane.set_padding(MARGIN);
+        pane.ensure_layout(&fonts, rect);
+        assert_eq!(top_line(&pane), line);
+        assert!((pane.scroll_y - before).abs() <= 2, "back where it was");
+
+        // The top of the note stays the top, and a scroll after the change stands.
+        pane.scroll_y = 0;
+        pane.set_scale(Scale::ONE, 28);
+        pane.ensure_layout(&fonts, rect);
+        assert_eq!(pane.scroll_y, 0);
+        pane.scroll_y = 500;
+        pane.ensure_layout(&fonts, rect);
+        assert_eq!(pane.scroll_y, 500);
     }
 
     #[test]
@@ -9146,7 +9407,15 @@ ran the numbers
 
     /// A geometry key standing in for one column, body size, and scale; the tests
     /// only care that it stays constant (a change would force a snap).
-    const CARET_KEY: CaretGeomKey = (0, 600, FONT_SIZE, 120);
+    const CARET_KEY: CaretGeomKey = (
+        0,
+        600,
+        TextSizes {
+            body: FONT_SIZE,
+            heading: FONT_SIZE,
+        },
+        120,
+    );
     /// The caret height the tests animate with.
     const CARET_H: f32 = 20.0;
     /// The caret width the tests animate with.
@@ -9650,7 +9919,7 @@ ran the numbers
         // reflows, so even a keyboard offset change snaps rather than smearing across
         // the jump.
         let reflowed = CaretFrame {
-            key: (0, 700, FONT_SIZE, 120),
+            key: (0, 700, FONT_SIZE.into(), 120),
             ..nav((200.0, 0.0), 1)
         };
         a.update(reflowed, &cfg, t0 + Duration::from_millis(16));
@@ -10067,7 +10336,7 @@ ran the numbers
     /// A group holding one scratch tab with text typed into it.
     fn scratch_with(text: &str) -> PaneGroup {
         let mut group = PaneGroup::empty();
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         group.active_doc_mut().text.insert_str(text);
         group
     }
@@ -10084,7 +10353,7 @@ ran the numbers
     #[test]
     fn closing_an_empty_scratch_tab_does_not_ask() {
         let mut group = PaneGroup::empty();
-        group.new_tab(Scale::ONE, FONT_SIZE);
+        group.new_tab();
         assert!(close_now(&mut group, 0).is_none());
         assert_eq!(group.tab_count(), 0);
     }
@@ -10262,7 +10531,7 @@ ran the numbers
         a.open_loaded(&path);
         a.active_doc_mut().text.insert_str("saved ");
         let mut b = PaneGroup::with_seed(1);
-        b.new_tab(Scale::ONE, FONT_SIZE);
+        b.new_tab();
         let mut groups = [a, b];
         assert!(save_and_ask(Subject::Quit, &mut groups).is_none());
         FileDesk::default().serve_inline(&mut groups, 0);
@@ -10467,7 +10736,7 @@ ran the numbers
             saved_tab(real.join("e.md"), Hold::Open),
         ];
         let mut old = restore_group(&[], 0, Some(&link), 0);
-        old.new_tab(Scale::ONE, FONT_SIZE);
+        old.new_tab();
         let mut group = restore_group(&tabs, 1, Some(&real), old.next_seed());
         group.carry(old, &link, &real);
         assert_eq!((group.tab_count(), group.active_index()), (2, 1));

@@ -326,13 +326,32 @@ fn quote_marker(line: &str) -> Option<usize> {
     Some(if bytes.get(1) == Some(&b' ') { 2 } else { 1 })
 }
 
-/// The pixel size `style` renders at, scaled from the body `base`. Heading scales
-/// step down from 1.7x at H1 to body size at H5, and H6 is slightly *smaller*
-/// than body (0.9x): per-level color, not size, marks the lower headings. Lists
-/// and quotes are body size (they style via their marker and indentation, not
-/// size). Scales are in tenths to stay in integer pixels without a float
-/// dependency on rounding.
-pub fn font_size(style: LineStyle, base: u32) -> u32 {
+/// The pixel sizes a note's text is set at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSizes {
+    /// The size of everything but headings and code, which is a step below it.
+    pub body: u32,
+    /// The size the heading levels step down to, that of an H5.
+    pub heading: u32,
+}
+
+/// Text with its headings in their built-in proportion to the body.
+impl From<u32> for TextSizes {
+    fn from(body: u32) -> Self {
+        Self {
+            body,
+            heading: body,
+        }
+    }
+}
+
+/// The pixel size `style` renders at. Heading scales step down from 1.7x at H1 to
+/// 1x at H5, and H6 is slightly *smaller* (0.9x): per-level color, not size, marks the
+/// lower headings. Small headings over large text stop at the body size, H6 at 0.9 of
+/// it, so a heading never reads as less than what it heads. Lists and quotes are body
+/// size (they style via their marker and indentation, not size). Scales are in tenths
+/// to stay in integer pixels without a float dependency on rounding.
+pub fn font_size(style: LineStyle, sizes: TextSizes) -> u32 {
     let tenths = match style {
         LineStyle::Body
         | LineStyle::Bullet
@@ -340,7 +359,7 @@ pub fn font_size(style: LineStyle, base: u32) -> u32 {
         | LineStyle::Task { .. }
         | LineStyle::Quote
         | LineStyle::Rule => {
-            return base;
+            return sizes.body;
         }
         LineStyle::Heading(1) => 17,
         LineStyle::Heading(2) => 15,
@@ -351,7 +370,8 @@ pub fn font_size(style: LineStyle, base: u32) -> u32 {
         // Any out-of-range level falls back to body size.
         _ => 10,
     };
-    (base * tenths + 5) / 10
+    let of = |size: u32, tenths: u32| (size * tenths + 5) / 10;
+    of(sizes.heading, tenths).max(of(sizes.body, tenths.min(10)))
 }
 
 /// The pixel size a fenced code block renders at, a step below the body `base`
@@ -362,18 +382,19 @@ pub fn code_size(base: u32) -> u32 {
     (base * 7 + 4) / 8
 }
 
-/// Every distinct pixel size the styles use at body size `base`, so the font set
-/// can be opened up front. Body first, then each heading size, then the code size,
-/// each added only if not already seen.
-pub fn all_sizes(base: u32) -> Vec<u32> {
-    let mut sizes = vec![font_size(LineStyle::Body, base)];
+/// Every distinct pixel size the styles use at `text`, so the font set can be opened
+/// up front. Body first, then each heading size, then the code size, each added only
+/// if not already seen.
+pub fn all_sizes(text: impl Into<TextSizes>) -> Vec<u32> {
+    let text = text.into();
+    let mut sizes = vec![font_size(LineStyle::Body, text)];
     for level in 1..=6u8 {
-        let size = font_size(LineStyle::Heading(level), base);
+        let size = font_size(LineStyle::Heading(level), text);
         if !sizes.contains(&size) {
             sizes.push(size);
         }
     }
-    let code = code_size(base);
+    let code = code_size(text.body);
     if !sizes.contains(&code) {
         sizes.push(code);
     }
@@ -1367,14 +1388,40 @@ mod tests {
     #[test]
     fn font_size_steps_down_with_a_subbody_h6() {
         let base = 32;
-        assert_eq!(font_size(LineStyle::Body, base), base);
-        let h1 = font_size(LineStyle::Heading(1), base);
-        let h2 = font_size(LineStyle::Heading(2), base);
-        let h3 = font_size(LineStyle::Heading(3), base);
+        let sizes = TextSizes::from(base);
+        assert_eq!(font_size(LineStyle::Body, sizes), base);
+        let h1 = font_size(LineStyle::Heading(1), sizes);
+        let h2 = font_size(LineStyle::Heading(2), sizes);
+        let h3 = font_size(LineStyle::Heading(3), sizes);
         assert!(h1 > h2 && h2 > h3 && h3 > base);
         // H5 matches body; H6 is smaller (the theme marks low headings by color).
-        assert_eq!(font_size(LineStyle::Heading(5), base), base);
-        assert!(font_size(LineStyle::Heading(6), base) < base);
+        assert_eq!(font_size(LineStyle::Heading(5), sizes), base);
+        assert!(font_size(LineStyle::Heading(6), sizes) < base);
+    }
+
+    #[test]
+    fn headings_and_text_are_sized_apart_and_a_heading_is_never_below_its_text() {
+        let all = |body, heading| {
+            let sizes = TextSizes { body, heading };
+            let levels = (1..=6).map(LineStyle::Heading);
+            (
+                font_size(LineStyle::Body, sizes),
+                levels
+                    .map(|style| font_size(style, sizes))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(all(14, 14), (14, vec![24, 21, 17, 15, 14, 13]));
+        // Larger headings leave the text alone, and larger text the headings above it.
+        assert_eq!(all(14, 20), (14, vec![34, 30, 24, 22, 20, 18]));
+        assert_eq!(all(16, 14), (16, vec![24, 21, 17, 16, 16, 14]));
+        // Where the text has grown past every heading, they go with it.
+        assert_eq!(all(28, 11), (28, vec![28, 28, 28, 28, 28, 25]));
+        for (body, heading) in [(14, 20), (16, 14), (28, 11)] {
+            let opened = all_sizes(TextSizes { body, heading });
+            let (text, levels) = all(body, heading);
+            assert!(levels.iter().chain([&text]).all(|s| opened.contains(s)));
+        }
     }
 
     #[test]
@@ -1452,7 +1499,11 @@ mod tests {
         // Lists and quotes keep their markers on screen.
         for line in ["- item", "1. item", "> quoted"] {
             assert!(persists(line), "{line:?} persists");
-            assert_eq!(font_size(style_of(line), 32), 32, "{line:?} is body size");
+            assert_eq!(
+                font_size(style_of(line), 32.into()),
+                32,
+                "{line:?} is body size"
+            );
         }
     }
 
@@ -1570,7 +1621,11 @@ mod tests {
     fn a_task_is_body_sized_and_its_marker_persists() {
         for line in ["- [ ] todo", "- [x] done"] {
             assert!(persists(line), "{line:?} persists");
-            assert_eq!(font_size(style_of(line), 32), 32, "{line:?} is body size");
+            assert_eq!(
+                font_size(style_of(line), 32.into()),
+                32,
+                "{line:?} is body size"
+            );
         }
     }
 
@@ -1629,7 +1684,7 @@ mod tests {
         assert_eq!(marker_len("- - -"), 5);
         // A rule never continues on Enter and is body size.
         assert_eq!(next_item_marker("---"), None);
-        assert_eq!(font_size(LineStyle::Rule, 32), 32);
+        assert_eq!(font_size(LineStyle::Rule, 32.into()), 32);
     }
 
     #[test]

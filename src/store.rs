@@ -26,6 +26,7 @@ use crate::icon::VaultIcon;
 use crate::pane::Hold;
 use crate::platform::error::{Error, Result};
 use crate::recent::{Command, MAX_RECENT, RecentCommands};
+use crate::settings::NoteStyle;
 
 pub(crate) const FILENAME: &str = "state.bin";
 /// Sibling of the state file, flock'd for the duration of a save so concurrent
@@ -37,11 +38,12 @@ const MAGIC: &[u8; 4] = b"BNKN";
 /// The version written. Older versions still readable are listed in
 /// [`MIN_VERSION`]; a decode fills anything they predate with its default, so a
 /// schema addition costs the user nothing.
-const VERSION: u8 = 11;
+const VERSION: u8 = 13;
 /// The oldest version [`decode`] understands. v6 is v7 without the per-tab fold
 /// list; v7 is v8 without the per-tab hold byte, which v8 limits to pinned or not;
 /// v9 is v10 without the recent commands; v10 is v11 with a folder filter byte per
-/// vault, which is read past.
+/// vault, which is read past; v11 is v12 without the note style; v12 is v13 with one
+/// size for text and headings.
 /// Anything older is refused and the session falls back to defaults.
 const MIN_VERSION: u8 = 6;
 /// Cap on folded headings persisted per tab, matching the in-memory cap so a
@@ -204,6 +206,8 @@ pub struct Session {
     pub rail: Vec<RailVault>,
     /// The commands the palette ran last, whichever vault they ran in.
     pub recent: RecentCommands,
+    /// The text sizes and padding of every note, as the settings panel left them.
+    pub note_style: NoteStyle,
 }
 
 /// A chip's arrangement: which vault it is, and the color it wears. Its place in
@@ -239,6 +243,7 @@ impl Default for Session {
             vaults: VaultPrefs::default(),
             rail: Vec::new(),
             recent: RecentCommands::default(),
+            note_style: NoteStyle::default(),
         }
     }
 }
@@ -261,6 +266,7 @@ impl Session {
         } else {
             0.5
         };
+        self.note_style = self.note_style.sanitized();
         // A chip color is 0x00RRGGBB, so a hand-edited one with anything in the top
         // byte is masked back to a color the painter can mean.
         for chip in &mut self.rail {
@@ -299,6 +305,7 @@ pub(crate) fn merged_session(disk: &Session, incoming: &Session) -> Session {
     // list, and half of each is neither.
     out.rail = incoming.rail.clone();
     out.recent = incoming.recent.clone();
+    out.note_style = incoming.note_style;
     if let Some(entry) = incoming
         .active_vault
         .as_deref()
@@ -320,6 +327,9 @@ pub(crate) fn encode(s: &Session) -> Result<Vec<u8>> {
     out.push(u8::from(s.tree_visible));
     out.push(u8::from(s.second_open));
     out.push(s.focus.tag());
+    out.extend_from_slice(&s.note_style.text_percent.to_le_bytes());
+    out.extend_from_slice(&s.note_style.heading_percent.to_le_bytes());
+    out.extend_from_slice(&s.note_style.padding.to_le_bytes());
     write_opt_path(&mut out, s.active_vault.as_deref())?;
 
     let vaults = u32::try_from(s.vaults.vaults.len())
@@ -454,6 +464,22 @@ pub(crate) fn decode(data: &[u8]) -> Result<Session> {
     let tree_visible = r.u8()? != 0;
     let second_open = r.u8()? != 0;
     let focus = Focus::from_tag(r.u8()?)?;
+    let note_style = if r.version >= 12 {
+        let text_percent = r.u32()?;
+        // Up to v12 headings went by the size of the text.
+        let heading_percent = if r.version >= 13 {
+            r.u32()?
+        } else {
+            text_percent
+        };
+        NoteStyle {
+            text_percent,
+            heading_percent,
+            padding: r.u32()?,
+        }
+    } else {
+        NoteStyle::default()
+    };
     let active_vault = r.opt_path()?;
 
     let vault_count = r.u32()? as usize;
@@ -493,6 +519,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Session> {
         vaults: VaultPrefs { vaults },
         rail,
         recent: recent.into_iter().collect(),
+        note_style,
     })
 }
 
@@ -791,6 +818,11 @@ pub(crate) mod tests {
             ]
             .into_iter()
             .collect(),
+            note_style: NoteStyle {
+                text_percent: 130,
+                heading_percent: 90,
+                padding: 80,
+            },
         }
     }
 
@@ -954,10 +986,10 @@ pub(crate) mod tests {
         assert_eq!(work.expanded, [PathBuf::from("/home/user/work")]);
     }
 
-    /// Encode a session the way v6 to v10 did. Kept as a literal transcription of the
+    /// Encode a session the way v6 to v12 did. Kept as a literal transcription of the
     /// old writers so the migrations are tested against the real historical bytes, and
     /// so a later change to [`encode`] cannot quietly redefine what an old file means.
-    /// Every vault's folder filter is written as hiding.
+    /// Every vault's folder filter, which v11 dropped, is written as hiding.
     fn encode_old(s: &Session, version: u8) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
@@ -969,11 +1001,17 @@ pub(crate) mod tests {
         out.push(u8::from(s.tree_visible));
         out.push(u8::from(s.second_open));
         out.push(s.focus.tag());
+        if version >= 12 {
+            out.extend_from_slice(&s.note_style.text_percent.to_le_bytes());
+            out.extend_from_slice(&s.note_style.padding.to_le_bytes());
+        }
         write_opt_path(&mut out, s.active_vault.as_deref()).expect("path");
         out.extend_from_slice(&(s.vaults.vaults.len() as u32).to_le_bytes());
         for vault in &s.vaults.vaults {
             write_path(&mut out, &vault.root).expect("path");
-            out.push(0);
+            if version < 11 {
+                out.push(0);
+            }
             out.extend_from_slice(&(vault.expanded.len() as u32).to_le_bytes());
             for dir in &vault.expanded {
                 write_path(&mut out, dir).expect("path");
@@ -1026,6 +1064,7 @@ pub(crate) mod tests {
             }
         }
         want.recent = RecentCommands::default();
+        want.note_style = NoteStyle::default();
         let loaded = decode(&encode_old(&sample(), 6)).expect("a v6 file must still decode");
         assert_eq!(loaded, want);
     }
@@ -1055,6 +1094,7 @@ pub(crate) mod tests {
         // v9 ended at the rail.
         let want = Session {
             recent: RecentCommands::default(),
+            note_style: NoteStyle::default(),
             ..sample()
         };
         let loaded = decode(&encode_old(&sample(), 9)).expect("a v9 file must still decode");
@@ -1063,8 +1103,30 @@ pub(crate) mod tests {
 
     #[test]
     fn a_v10_state_file_still_loads_past_its_folder_filters() {
+        let want = Session {
+            note_style: NoteStyle::default(),
+            ..sample()
+        };
         let loaded = decode(&encode_old(&sample(), 10)).expect("a v10 file must still decode");
-        assert_eq!(loaded, sample());
+        assert_eq!(loaded, want);
+    }
+
+    #[test]
+    fn a_v11_state_file_still_loads_with_notes_in_their_built_in_style() {
+        let want = Session {
+            note_style: NoteStyle::default(),
+            ..sample()
+        };
+        let loaded = decode(&encode_old(&sample(), 11)).expect("a v11 file must still decode");
+        assert_eq!(loaded, want);
+    }
+
+    #[test]
+    fn a_v12_state_file_still_loads_with_its_headings_the_size_they_were() {
+        let mut want = sample();
+        want.note_style.heading_percent = want.note_style.text_percent;
+        let loaded = decode(&encode_old(&sample(), 12)).expect("a v12 file must still decode");
+        assert_eq!(loaded, want);
     }
 
     #[test]
@@ -1158,9 +1220,16 @@ pub(crate) mod tests {
             tree_width: 5,
             split_ratio: 9.0,
             window: (10, 999_999),
+            note_style: NoteStyle {
+                text_percent: 0,
+                heading_percent: 0,
+                padding: 99_999,
+            },
             ..Session::default()
         }
         .sanitized();
+        assert_eq!(s.note_style, s.note_style.sanitized());
+        assert_ne!(s.note_style.text_percent, 0);
         assert_eq!(s.tree_width, 120);
         assert_eq!(s.split_ratio, 0.9);
         assert_eq!(s.window, (400, 16384));
@@ -1247,10 +1316,12 @@ pub(crate) mod tests {
         let incoming = Session {
             window: (1600, 900),
             focus: Focus::Tree,
+            note_style: sample().note_style,
             ..session_on("/x", vec![vault_with("/x", "/x/a.md")])
         };
         let merged = merged_session(&disk, &incoming);
         assert_eq!(merged.window, (1600, 900));
+        assert_eq!(merged.note_style, sample().note_style);
         assert_eq!(merged.focus, Focus::Tree);
     }
 

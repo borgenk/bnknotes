@@ -124,7 +124,8 @@ pub(crate) const TABLE_BORDER_COLOR: u32 = 0x003f_444b;
 pub(crate) const TABLE_HEADER_BG: u32 = 0x0028_2c34;
 /// Body text pixel size; headings scale up from it (see [`crate::markdown::font_size`]).
 pub(crate) const FONT_SIZE: u32 = 14;
-/// Inset of the text from the top-left corner (both axes).
+/// The built-in padding around a pane's text, and the most there is above and below it
+/// however wide the settings make the sides.
 pub(crate) const MARGIN: i32 = 40;
 /// The caret: a thin vertical bar at the cursor position.
 pub(crate) const CARET_COLOR: u32 = 0x00ff_ffff;
@@ -134,8 +135,8 @@ pub(crate) const CARET_RESTING_COLOR: u32 = 0x008d_9093;
 pub(crate) const CARET_WIDTH: i32 = 2;
 
 /// The overlay scrollbar down the right edge of a content pane and of the sidebar.
-/// It floats over the content (in the text margin, so it never covers a glyph) and
-/// is drawn only while it is lit, so the layout never reflows around it.
+/// It floats over the content and is drawn only while it is lit, so the layout never
+/// reflows around it. At rest it stands in the least padding, clear of the text.
 ///
 /// The bar rests as a thin indicator and grows to [`SCROLL_WIDE`] when the pointer
 /// enters its zone: [`SCROLL_NEAR`] of slack to the left of the lane, so it meets the
@@ -224,19 +225,22 @@ pub(crate) const DRAG_THRESHOLD: i32 = 5;
 /// Vertical padding above and below the header's line; with the body line height and
 /// [`TAB_TOP_GAP`] it sets the header's height, which is less than the tab bar's.
 pub(crate) const HEADER_VPAD: i32 = 3;
-/// The height of the header's buttons, the vault's and the one that folds the sidebar,
-/// and the padding inside the ends of the first, which puts the vault's name on the line
-/// of the sidebar's chevrons.
+/// The height of the header's buttons, and the padding inside the ends of the vault's,
+/// which puts its name on the line of the sidebar's chevrons.
 pub(crate) const HEADER_BUTTON: i32 = 22;
 pub(crate) const HEADER_BUTTON_PAD: i32 = TREE_ROW_PAD;
 /// The space between the vault's name and its chevron.
 pub(crate) const HEADER_GAP: i32 = 6;
 /// The side of the chevron at the end of the vault's button.
 pub(crate) const HEADER_CHEVRON: i32 = 12;
-/// The sidebar button's icon.
+/// The sidebar button's icon, and the radius of its corners.
 pub(crate) const HEADER_ICON_W: i32 = 16;
 pub(crate) const HEADER_ICON_H: i32 = 12;
 pub(crate) const HEADER_ICON_RADIUS: i32 = 3;
+/// The settings button's icon, and the side of a knob in it.
+pub(crate) const SETTINGS_ICON_W: i32 = 12;
+pub(crate) const SETTINGS_ICON_H: i32 = 12;
+pub(crate) const SETTINGS_ICON_KNOB: i32 = 5;
 
 /// The vault rail: the narrow fixed column outside the sidebar, holding one chip
 /// per configured vault. It sits below the sidebar's tone by half the sidebar's own
@@ -310,6 +314,18 @@ pub(crate) const MENU_PAD: i32 = 4;
 /// sets the row height and so the hit area), and from the row's edge to its text.
 pub(crate) const MENU_ITEM_VPAD: i32 = 6;
 pub(crate) const MENU_ITEM_PAD_X: i32 = 12;
+
+/// The settings panel, on the menu's surface: its width, the padding between its edge
+/// and what is inside it, and the gap between one slider and the name of the next.
+pub(crate) const SETTINGS_WIDTH: i32 = 240;
+pub(crate) const SETTINGS_PAD: i32 = 14;
+pub(crate) const SETTINGS_GAP: i32 = 8;
+/// A slider: the height of the strip that takes a press, the thickness of the track,
+/// the side of the knob, and the height of the tick at the built-in value.
+pub(crate) const SETTINGS_BAND: i32 = 26;
+pub(crate) const SETTINGS_TRACK: i32 = 4;
+pub(crate) const SETTINGS_KNOB: i32 = 14;
+pub(crate) const SETTINGS_TICK: i32 = 10;
 
 /// The palette: the searchable panel Ctrl+K opens to jump between vaults. It has the
 /// find bar's surface with a border a step lighter, and the selected row takes the

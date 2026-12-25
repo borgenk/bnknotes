@@ -31,6 +31,7 @@ use crate::platform::protocol::{
 };
 use crate::platform::scroll::{self, Scrollbar};
 use crate::platform::wire::{Arg, Reader};
+use crate::settings::Knobs;
 use crate::target::Target;
 use crate::text::SOFT_TAB;
 use crate::theme::{DRAG_THRESHOLD, SCROLL_MIN_THUMB, TREE_PAD};
@@ -512,6 +513,13 @@ impl State {
                 return Ok(());
             }
         }
+        // The settings panel gives way to a key the same way.
+        if self.settings.is_some() && action != KeyAction::None {
+            self.close_settings();
+            if action == KeyAction::Escape {
+                return Ok(());
+            }
+        }
         // A name being typed into the file tree holds the keyboard until Enter takes
         // it or Escape drops it.
         if let Some(naming) = &self.tree.naming
@@ -615,8 +623,7 @@ impl State {
         // Typing into an empty pane opens a fresh tab to receive the text, so a
         // just-launched blank pane becomes editable on the first keystroke.
         if !self.editors[i].has_tabs() && opens_a_tab(&action) {
-            let (scale, body) = (self.scale(), self.body_size);
-            self.editors[i].new_tab(scale, body);
+            self.editors[i].new_tab();
             self.dirty = true;
         }
         let rect = self.editor_rect(i);
@@ -738,7 +745,7 @@ impl State {
 
     /// One text line's worth of scroll, for stepping a diff review with the arrows.
     fn line_step(&self) -> i32 {
-        self.fonts.metrics(self.body_size).line_height
+        self.fonts.metrics(self.note_sizes.body).line_height
     }
 
     /// Scroll the focused pane's diff review by `delta` device pixels (its two sides
@@ -986,6 +993,8 @@ impl State {
                     // The wait to quit takes no hover and no drag.
                 } else if let Some(s) = self.drags.splitter {
                     self.drag_splitter_to(s, px);
+                } else if self.drags.slider.is_some() {
+                    self.drag_slider_to(px);
                 } else if self.drags.scroll.is_some() {
                     self.drag_scroll_to(py);
                 } else if self.drags.tab.is_some() {
@@ -1136,6 +1145,13 @@ impl State {
                 Some(i) => Hit::MenuItem(i),
                 None => Hit::Menu,
             };
+        }
+        if self.settings.is_some() {
+            let layout = self.settings_layout();
+            if !layout.panel.contains(px, py) {
+                return Hit::SettingsOutside;
+            }
+            return layout.slider_at(px, py).map_or(Hit::Settings, Hit::Slider);
         }
         // A picture over the window covers everything under it, so it takes every
         // press: the click that lands on what it covers is the click that puts it
@@ -1307,6 +1323,7 @@ impl State {
         if self.on_tree_field(px, py)
             || self.press_ends_tree_field(px, py)
             || self.close_menu()
+            || self.close_settings()
             || self.close_palette()
             || self.close_image_view()
         {
@@ -1775,11 +1792,14 @@ impl State {
                 | Hit::MenuItem(_)
                 | Hit::PaletteRow(_)
                 | Hit::Header(_)
+                | Hit::Slider(_)
                 | Hit::Vault(_) => SHAPE_POINTER,
                 Hit::TabStrip(_)
                 | Hit::TreeFooter
                 | Hit::Rail
                 | Hit::Menu
+                | Hit::Settings
+                | Hit::SettingsOutside
                 | Hit::Palette
                 | Hit::PaletteOutside
                 | Hit::ImageView
@@ -1963,7 +1983,8 @@ impl State {
         }
         // A scrollbar takes a press before the column under it, but not before a
         // pop-up over it: a press while one is open belongs to the pop-up.
-        if self.menu.is_none() && self.palette.is_none() && self.scrollbar_press(px, py) {
+        let popup = self.menu.is_some() || self.palette.is_some() || self.settings.is_some();
+        if !popup && self.scrollbar_press(px, py) {
             return;
         }
         match self.hit_test(px, py) {
@@ -2002,6 +2023,18 @@ impl State {
             Hit::Rail => {}
             Hit::Header(HeaderPart::Vault) => self.open_vault_choices(),
             Hit::Header(HeaderPart::Sidebar) => self.toggle_sidebar(),
+            Hit::Header(HeaderPart::Settings) => {
+                self.settings = Some(Knobs::default());
+                self.dirty = true;
+            }
+            Hit::Slider(slider) => {
+                self.hold_slider(slider, px);
+            }
+            Hit::Settings => {}
+            Hit::SettingsOutside => {
+                self.close_settings();
+                self.update_header_hover();
+            }
             Hit::Splitter(s) => self.drags.splitter = Some(s),
             Hit::Tree(rect) => self.tree_press(rect, px, py),
             // A click in the footer acts on nothing, but it must not reach the row
@@ -2073,12 +2106,13 @@ impl State {
     pub(super) fn missing_note(&self, i: usize, rect: Rect) -> Option<MissingNoteLayout> {
         let ed = &self.editors[i];
         ed.missing_path()?;
-        let column = (rect, ed.body_left(rect));
+        let corner = ed.body_corner(rect);
         Some(missing_note_layout(
             &self.fonts,
-            column,
+            rect,
+            corner,
             self.scale(),
-            self.body_size,
+            self.note_sizes.body,
         ))
     }
 
@@ -2238,8 +2272,7 @@ impl State {
 
     /// Open a fresh blank tab in pane `g` and focus it (the new-tab button).
     fn new_tab_in(&mut self, g: usize) {
-        let (scale, body) = (self.scale(), self.body_size);
-        self.editors[g].new_tab(scale, body);
+        self.editors[g].new_tab();
         self.focus_pane(g);
         self.save_session();
     }

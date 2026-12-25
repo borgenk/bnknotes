@@ -73,7 +73,7 @@ use std::ops::Range;
 
 use crate::fold::FoldMap;
 use crate::frontmatter;
-use crate::markdown;
+use crate::markdown::{self, TextSizes};
 use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metrics};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
@@ -115,10 +115,10 @@ const CHECKBOX_HIT_PAD: i32 = 3;
 /// nothing.
 const FOLD_HIT_PAD: i32 = 6;
 
-/// The gap the fold chevron keeps between itself and the text column. Small
-/// enough that it plus the chevron stay well inside [`crate::theme::MARGIN`], so
-/// the chevron always has margin to hang in.
+/// The gap the fold chevron keeps between itself and the text column, and the least it
+/// keeps in a padding with no room for the chevron and the whole gap.
 const FOLD_CHEVRON_GAP: i32 = 8;
+const FOLD_CHEVRON_LEAST_GAP: i32 = 2;
 
 /// Horizontal padding between a table cell's border and its text, on each side of
 /// the content; vertical padding above and below a row's text; and the width of a
@@ -655,7 +655,7 @@ pub struct LayoutCtx<'a> {
     fonts: &'a Fonts,
     rope: &'a Rope,
     wrap_width: i32,
-    body_size: u32,
+    sizes: TextSizes,
     active: (usize, usize),
     images: &'a ImageStore,
     image_ui: ImageUi,
@@ -677,7 +677,7 @@ impl<'a> LayoutCtx<'a> {
         fonts: &'a Fonts,
         rope: &'a Rope,
         wrap_width: i32,
-        body_size: u32,
+        sizes: impl Into<TextSizes>,
         active: (usize, usize),
         images: &'a ImageStore,
         image_ui: ImageUi,
@@ -688,7 +688,7 @@ impl<'a> LayoutCtx<'a> {
             fonts,
             rope,
             wrap_width,
-            body_size,
+            sizes: sizes.into(),
             active,
             images,
             image_ui,
@@ -727,7 +727,7 @@ impl<'a> LayoutCtx<'a> {
         fonts: &'a Fonts,
         rope: &'a Rope,
         wrap_width: i32,
-        body_size: u32,
+        sizes: impl Into<TextSizes>,
         images: &'a ImageStore,
         scale: Scale,
     ) -> Self {
@@ -735,7 +735,7 @@ impl<'a> LayoutCtx<'a> {
             fonts,
             rope,
             wrap_width,
-            body_size,
+            sizes,
             NO_REVEAL,
             images,
             ImageUi::default(),
@@ -878,7 +878,7 @@ impl Layout {
     /// Lay `text` out within `wrap_width` pixels (<= 0 disables wrapping), with
     /// the text block starting at `top` and inset by `left`. Each logical line
     /// is classified by [`markdown`] and resolved to a pixel size from
-    /// `body_size`, so headings render larger; baselines stack by each line's
+    /// `sizes`, so headings render larger; baselines stack by each line's
     /// own metrics rather than one shared line height.
     ///
     /// `active` is the cursor/selection byte range (`(c, c)` for a bare cursor).
@@ -894,7 +894,7 @@ impl Layout {
         left: i32,
         top: i32,
         wrap_width: i32,
-        body_size: u32,
+        sizes: impl Into<TextSizes>,
         active: (usize, usize),
     ) -> Self {
         // No image store: any `![](...)` line lays out as its plain source text.
@@ -905,7 +905,7 @@ impl Layout {
             fonts,
             rope,
             wrap_width,
-            body_size,
+            sizes,
             active,
             &images,
             ImageUi::default(),
@@ -1299,16 +1299,15 @@ impl Layout {
     }
 
     /// The fold chevron's rectangle in content space for a heading that owns a
-    /// section: a square hanging in the left margin, right-anchored a gap short of
-    /// the text column and centered on the heading's ascent band. It sits entirely
-    /// left of `left`, so showing or hiding it never moves a glyph. `None` on every
-    /// line that offers no fold. The painter draws here and [`Self::fold_at`]
-    /// hit-tests against it, so the two always agree.
+    /// section: a square hanging in the `room` pixels of padding left of the text, a
+    /// gap short of it, and centered on the heading's ascent band. It never moves a
+    /// glyph. In a small padding the gap gives way first, and then the chevron.
     pub(crate) fn fold_rect(
         &self,
         fonts: &Fonts,
         line: &VisualLine,
         body_size: u32,
+        room: i32,
     ) -> Option<Rect> {
         line.fold?;
         // The size the file tree marks a folder with: the shared sizing rule over
@@ -1317,7 +1316,9 @@ impl Layout {
         // chevron matches and they line up in the margin.
         let row = crate::theme::row_height(fonts.metrics(body_size).line_height, self.scale);
         let side = crate::theme::chevron_side(row, self.scale);
-        let gap = self.scale.px(FOLD_CHEVRON_GAP);
+        let (least, most) = (FOLD_CHEVRON_LEAST_GAP, FOLD_CHEVRON_GAP);
+        let gap = (room - side).clamp(self.scale.px(least), self.scale.px(most));
+        let side = side.min(room - gap).max(0);
         // Centered on the heading's glyphs, the band from its ascent to its descent,
         // which is what the eye reads as the middle of the line. The full line box
         // is not that band: its surplus is leading, and leading all falls below the
@@ -1334,15 +1335,21 @@ impl Layout {
 
     /// The buffer offset of the heading whose fold chevron contains content-space
     /// `(x, y)`, or `None`. The target is padded past the drawn shape, which is
-    /// small and sits in the margin where nothing competes for the click.
-    pub fn fold_at(&self, fonts: &Fonts, x: f32, y: f32, body_size: u32) -> Option<usize> {
+    /// small, as far as the text, where a press places the caret.
+    pub(crate) fn fold_at(
+        &self,
+        fonts: &Fonts,
+        (x, y): (f32, f32),
+        body_size: u32,
+        room: i32,
+    ) -> Option<usize> {
         let line = self.row_at(fonts, y)?;
-        let rect = self.fold_rect(fonts, line, body_size)?;
+        let rect = self.fold_rect(fonts, line, body_size, room)?;
         let pad = self.scale.px(FOLD_HIT_PAD);
         let target = Rect {
             x: rect.x - pad,
             y: rect.y - pad,
-            w: rect.w + 2 * pad,
+            w: (rect.w + 2 * pad).min(self.left - rect.x + pad),
             h: rect.h + 2 * pad,
         };
         rect_contains(&target, x, y).then_some(line.start)
@@ -2287,7 +2294,7 @@ fn classify_line(
         // one past the previous item has no parent and renders as body.
         let (style, marker, continuation) = resolve_list(line, &mut carry.list_depth);
         line_spans_into(line, marker, &mut pool.inline, &mut pool.spans);
-        let size = markdown::font_size(style, ctx.body_size);
+        let size = markdown::font_size(style, ctx.sizes);
         let column_pad = match style {
             markdown::LineStyle::Task { .. } => {
                 task_column_pad(ctx.fonts.face(size, FontStyle::Regular), line, marker)
@@ -2325,7 +2332,8 @@ fn fence_line(
         None => (0, 0),
         Some(depth) => {
             let list = list_inset(depth, ctx.scale);
-            let space = shape::text_advance(ctx.fonts.face(ctx.body_size, FontStyle::Regular), " ");
+            let space =
+                shape::text_advance(ctx.fonts.face(ctx.sizes.body, FontStyle::Regular), " ");
             let hang = (space * f32::from(fence.indent)).round() as i32;
             if ctx.wrap_width > 0 && 2 * hang > ctx.wrap_width - list {
                 (list, 0)
@@ -2343,7 +2351,7 @@ fn fence_line(
 fn code_line_class(ctx: &LayoutCtx, panel_inset: i32, indent: usize, revealed: bool) -> LineClass {
     LineClass {
         style: markdown::LineStyle::Body,
-        size: markdown::code_size(ctx.body_size),
+        size: markdown::code_size(ctx.sizes.body),
         block_marker: indent,
         block_persists: true,
         revealed,
@@ -2509,9 +2517,9 @@ fn lay_line(
                 out.push(VisualLine::image_widget(
                     ls,
                     le,
-                    y + ctx.fonts.metrics(ctx.body_size).ascent,
+                    y + ctx.fonts.metrics(ctx.sizes.body).ascent,
                     has_newline,
-                    ctx.body_size,
+                    ctx.sizes.body,
                     image,
                 ));
                 y += image.box_height();
@@ -2664,7 +2672,7 @@ fn lay_line(
             le,
             y + metrics.ascent,
             false,
-            ctx.body_size,
+            ctx.sizes.body,
             image,
         ));
         y += image.box_height();
@@ -2917,12 +2925,12 @@ impl LineIndex {
         fonts: &Fonts,
         rope: &Rope,
         wrap_width: i32,
-        body_size: u32,
+        sizes: impl Into<TextSizes>,
         images: &ImageStore,
         scale: Scale,
     ) -> Self {
         let n = rope.len_lines();
-        let ctx = LayoutCtx::for_index(fonts, rope, wrap_width, body_size, images, scale);
+        let ctx = LayoutCtx::for_index(fonts, rope, wrap_width, sizes, images, scale);
         let out = measure_chunk(&ctx, 0, n, n, LineCarry::default());
         Self::from_recs(out.recs, ctx.frontmatter)
     }
@@ -2946,17 +2954,18 @@ impl LineIndex {
         fonts: &Fonts,
         rope: &Rope,
         wrap_width: i32,
-        body_size: u32,
+        sizes: impl Into<TextSizes>,
         images: &ImageStore,
         scale: Scale,
         threads: usize,
     ) -> Self {
+        let sizes = sizes.into();
         let n = rope.len_lines();
         let threads = threads.max(1);
         if threads == 1 || n < PARALLEL_MIN_LINES {
-            return Self::build(fonts, rope, wrap_width, body_size, images, scale);
+            return Self::build(fonts, rope, wrap_width, sizes, images, scale);
         }
-        let ctx = LayoutCtx::for_index(fonts, rope, wrap_width, body_size, images, scale);
+        let ctx = LayoutCtx::for_index(fonts, rope, wrap_width, sizes, images, scale);
         Self::build_chunked(&ctx, threads)
     }
 
@@ -2983,7 +2992,7 @@ impl LineIndex {
         let selection = ctx.fonts.selection();
         let rope = ctx.rope;
         let wrap_width = ctx.wrap_width;
-        let body_size = ctx.body_size;
+        let sizes = ctx.sizes;
         let images = ctx.images;
         let scale = ctx.scale;
 
@@ -2996,11 +3005,10 @@ impl LineIndex {
                 .skip(1)
                 .map(|&(lo, hi)| {
                     s.spawn(move || {
-                        let sizes = markdown::all_sizes(body_size);
-                        let fonts = Fonts::open(selection.clone(), &sizes).ok()?;
-                        let worker_ctx = LayoutCtx::for_index(
-                            &fonts, rope, wrap_width, body_size, images, scale,
-                        );
+                        let faces = markdown::all_sizes(sizes);
+                        let fonts = Fonts::open(selection.clone(), &faces).ok()?;
+                        let worker_ctx =
+                            LayoutCtx::for_index(&fonts, rope, wrap_width, sizes, images, scale);
                         Some(measure_chunk(&worker_ctx, lo, hi, n, LineCarry::default()))
                     })
                 })
@@ -3020,7 +3028,7 @@ impl LineIndex {
                 ctx.fonts,
                 ctx.rope,
                 ctx.wrap_width,
-                ctx.body_size,
+                ctx.sizes.body,
                 ctx.images,
                 ctx.scale,
             );
@@ -3075,7 +3083,7 @@ impl LineIndex {
                 ctx.fonts,
                 new,
                 ctx.wrap_width,
-                ctx.body_size,
+                ctx.sizes.body,
                 ctx.images,
                 ctx.scale,
             );
@@ -3316,7 +3324,7 @@ fn picture_box(ctx: &LayoutCtx, key: &str) -> Option<(i32, i32, bool)> {
         let (width, height) = fit_image(iw, ih, column);
         return Some((width, height, pending));
     }
-    let height = PLACEHOLDER_LINES * ctx.fonts.metrics(ctx.body_size).line_height;
+    let height = PLACEHOLDER_LINES * ctx.fonts.metrics(ctx.sizes.body).line_height;
     let width = if ctx.wrap_width > 0 {
         ctx.wrap_width
     } else {
@@ -3930,7 +3938,7 @@ impl TableMemo {
         };
         let key = ColumnKey {
             wrap_width: ctx.wrap_width,
-            body_size: ctx.body_size,
+            body_size: ctx.sizes.body,
             scale_120: ctx.scale.factor_120(),
         };
         if block.columns.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -4066,7 +4074,7 @@ fn lay_table_row(
     out: &mut Vec<VisualLine>,
 ) -> i32 {
     let n = ctx.rope.len_lines();
-    let size = ctx.body_size;
+    let size = ctx.sizes.body;
     let metrics = ctx.fonts.metrics(size);
     // The whole table's fitted widths, measured by whichever of its rows got here
     // first. `tables` stays borrowed for the cell loop below; `pool` is a separate
@@ -4186,7 +4194,7 @@ fn cell_measure_width(
     header: bool,
     pool: &mut LayoutScratch,
 ) -> i32 {
-    let size = ctx.body_size;
+    let size = ctx.sizes.body;
     let mut max_w = 0.0f32;
     for (ps, pe) in br_pieces(cell_text) {
         let piece = &cell_text[ps..pe];
@@ -4226,7 +4234,7 @@ fn build_cell(
     measure_only: bool,
     pool: &mut LayoutScratch,
 ) -> TableCell {
-    let size = ctx.body_size;
+    let size = ctx.sizes.body;
     // Off the cursor's row a cell collapses its markers like any off-cursor line;
     // on the row (`revealed`) they show raw so the backticks and emphasis are
     // editable. The cell carries no block marker of its own.
@@ -4334,7 +4342,7 @@ mod tests {
     }
 
     fn h1_size() -> u32 {
-        markdown::font_size(LineStyle::Heading(1), BODY)
+        markdown::font_size(LineStyle::Heading(1), BODY.into())
     }
 
     /// Build with wrapping effectively disabled, at body size, with the whole
@@ -5088,7 +5096,9 @@ mod tests {
         let r = rope("# Heading\nbody\n");
         let l = folded_layout(&f, &r, 1_000_000, FoldMap::NONE);
         let heading = &l.lines()[0];
-        let rect = l.fold_rect(&f, heading, BODY).expect("a foldable heading");
+        let rect = l
+            .fold_rect(&f, heading, BODY, MARGIN)
+            .expect("a foldable heading");
         assert!(
             rect.x + rect.w <= l.left(),
             "chevron right edge {} must not reach the text column at {}",
@@ -5100,7 +5110,7 @@ mod tests {
             "chevron stays inside the margin"
         );
         // A body line offers none.
-        assert!(l.fold_rect(&f, &l.lines()[1], BODY).is_none());
+        assert!(l.fold_rect(&f, &l.lines()[1], BODY, MARGIN).is_none());
     }
 
     #[test]
@@ -5112,7 +5122,9 @@ mod tests {
         let r = rope("# Heading\nbody\n");
         let l = folded_layout(&f, &r, 1_000_000, FoldMap::NONE);
         let heading = &l.lines()[0];
-        let rect = l.fold_rect(&f, heading, BODY).expect("a foldable heading");
+        let rect = l
+            .fold_rect(&f, heading, BODY, MARGIN)
+            .expect("a foldable heading");
         let m = f.metrics(heading.size);
         let glyph_top = heading.baseline - m.ascent;
         // Equal slack above and below the glyphs, to the pixel integer division
@@ -5209,7 +5221,7 @@ mod tests {
         let boxes: Vec<Rect> = l
             .lines()
             .iter()
-            .filter_map(|v| l.fold_rect(&f, v, BODY))
+            .filter_map(|v| l.fold_rect(&f, v, BODY, MARGIN))
             .collect();
         assert_eq!(boxes.len(), 3, "one chevron per heading");
         // The size the file tree draws for a row in this font, derived through the

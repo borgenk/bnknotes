@@ -59,6 +59,7 @@ mod render;
 mod rope;
 mod scale;
 mod search;
+mod settings;
 mod store;
 mod syntax;
 mod table;

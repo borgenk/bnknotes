@@ -409,7 +409,7 @@ mod tests {
         let path = dir.join("Plans.md");
         std::fs::write(&path, "v1\n").unwrap();
         let mut groups = edited(&path);
-        groups[1].new_tab(crate::scale::Scale::ONE, crate::theme::FONT_SIZE);
+        groups[1].new_tab();
         groups[1].active_doc_mut().text.insert_str("a thought");
         let mut desk = FileDesk::default();
         let mut quit = Quit::Running;

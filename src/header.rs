@@ -1,6 +1,6 @@
 //! The header: the line along the window's top, beside the rail. Over the sidebar a
 //! button names the vault and lists the others, the one after it folds the sidebar, and
-//! the rest shows where the open note is.
+//! the rest shows where the open note is. The button at the end opens the settings.
 
 use std::borrow::Cow;
 use std::path::{Component, Path};
@@ -14,8 +14,9 @@ use crate::render::display::{DisplayList, DrawCmd, RoundedCorners};
 use crate::scale::Scale;
 use crate::theme::{
     FOREGROUND, HEADER_BUTTON, HEADER_BUTTON_PAD, HEADER_CHEVRON, HEADER_GAP, HEADER_ICON_H,
-    HEADER_ICON_RADIUS, HEADER_ICON_W, HEADER_VPAD, TAB_ACTIVE_TEXT, TAB_BUTTON_HOVER_COVER,
-    TAB_BUTTON_HOVER_INK, TAB_INACTIVE_TEXT, TAB_PAD_X, TAB_TOP_GAP, TOP_BAR_BG, TREE_PAD,
+    HEADER_ICON_RADIUS, HEADER_ICON_W, HEADER_VPAD, SETTINGS_ICON_H, SETTINGS_ICON_KNOB,
+    SETTINGS_ICON_W, TAB_ACTIVE_TEXT, TAB_BUTTON_HOVER_COVER, TAB_BUTTON_HOVER_INK,
+    TAB_INACTIVE_TEXT, TAB_PAD_X, TAB_TOP_GAP, TOP_BAR_BG, TREE_PAD,
 };
 
 /// What stands between two folders of a path, and between the last and the note.
@@ -30,6 +31,8 @@ pub(crate) enum HeaderPart {
     Vault,
     /// Fold the sidebar away, or bring it back.
     Sidebar,
+    /// Open the settings panel.
+    Settings,
 }
 
 /// The pixel height of the header: the body line `m` with a little space above and
@@ -46,6 +49,8 @@ pub(crate) struct HeaderLayout {
     /// The button over the sidebar, None while the sidebar is folded away.
     vault: Option<Rect>,
     sidebar: Rect,
+    /// The button at the header's end, empty in a header with no room for it.
+    settings: Rect,
     path: Rect,
 }
 
@@ -66,7 +71,7 @@ impl HeaderLayout {
         let pad = scale.px(TREE_PAD);
         let gap = scale.px(HEADER_GAP);
         let x = header.x + pad;
-        // With the sidebar shown the path starts at the line down the pane's left edge.
+        // With the sidebar shown the path starts where the label of the first tab does.
         let (vault, sidebar_x, path_x) = match cols.splitters[0] {
             Some(splitter) => {
                 let sidebar_x = (splitter.x.min(end) - pad - side).max(x);
@@ -76,7 +81,9 @@ impl HeaderLayout {
                     w: (sidebar_x - gap - x).max(0),
                     h: side,
                 };
-                (Some(vault), sidebar_x, divider_line(splitter, scale).x)
+                let line = divider_line(splitter, scale);
+                let path_x = line.x + line.w + scale.px(TAB_PAD_X);
+                (Some(vault), sidebar_x, path_x)
             }
             None => (None, x, x + side + gap),
         };
@@ -86,15 +93,23 @@ impl HeaderLayout {
             w: side.min((end - sidebar_x).max(0)),
             h: side,
         };
+        let settings_x = end - pad - side;
+        let settings = Rect {
+            x: settings_x,
+            y,
+            w: if settings_x >= path_x { side } else { 0 },
+            h: side,
+        };
         let path = Rect {
             x: path_x,
-            w: (end - scale.px(TAB_PAD_X) - path_x).max(0),
+            w: (settings_x - gap - path_x).max(0),
             ..row
         };
         Self {
             header,
             vault,
             sidebar,
+            settings,
             path,
         }
     }
@@ -102,6 +117,8 @@ impl HeaderLayout {
     pub(crate) fn part_at(&self, px: f32, py: f32) -> Option<HeaderPart> {
         if self.sidebar.contains(px, py) {
             Some(HeaderPart::Sidebar)
+        } else if self.settings.contains(px, py) {
+            Some(HeaderPart::Settings)
         } else if self.vault.is_some_and(|r| r.contains(px, py)) {
             Some(HeaderPart::Vault)
         } else {
@@ -113,6 +130,12 @@ impl HeaderLayout {
     pub(crate) fn menu_at(&self) -> Option<(i32, i32)> {
         let vault = self.vault?;
         Some((vault.x, self.header.y + self.header.h))
+    }
+
+    /// Where the settings panel's top-right corner goes: under the button that opens it.
+    pub(crate) fn settings_at(&self) -> (i32, i32) {
+        let right = self.settings.x + self.settings.w;
+        (right, self.header.y + self.header.h)
     }
 }
 
@@ -215,6 +238,10 @@ pub(crate) fn push_header(list: &mut DisplayList, ctx: &BarCtx, view: &HeaderVie
         layout.sidebar,
         view.hovered == Some(HeaderPart::Sidebar),
     );
+    if layout.settings.w > 0 {
+        let lit = view.hovered == Some(HeaderPart::Settings);
+        push_settings_button(list, ctx, layout.settings, lit);
+    }
     if let Some(note) = &view.note {
         push_path(list, ctx, layout.path, note);
     }
@@ -252,50 +279,102 @@ fn push_vault_button(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, view: &He
     push_label(list, ctx, at, right - x, color, name);
 }
 
-/// The button that folds the sidebar: a window with a column down its left side.
-fn push_sidebar_button(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, lit: bool) {
-    let scale = ctx.scale;
-    let (color, behind) = if lit {
-        push_button_light(list, ctx, rect, TOP_BAR_BG);
-        let lift = pixel::tint(TOP_BAR_BG, TAB_BUTTON_HOVER_INK, TAB_BUTTON_HOVER_COVER);
-        (TAB_ACTIVE_TEXT, lift)
-    } else {
-        (TAB_INACTIVE_TEXT, TOP_BAR_BG)
-    };
-    let line = scale.px(1).max(1);
-    let (w, h) = (scale.px(HEADER_ICON_W), scale.px(HEADER_ICON_H));
-    let frame = Rect {
+/// Draw the light of a lit icon button, and give the box in the middle of `rect` for an
+/// icon of `size` logical pixels, the icon's color, and the color behind it.
+fn push_icon_light(
+    list: &mut DisplayList,
+    ctx: &BarCtx,
+    rect: Rect,
+    size: (i32, i32),
+    lit: bool,
+) -> (Rect, u32, u32) {
+    let (w, h) = (ctx.scale.px(size.0), ctx.scale.px(size.1));
+    let icon = Rect {
         x: rect.x + (rect.w - w) / 2,
         y: rect.y + (rect.h - h) / 2,
         w,
         h,
     };
-    let radius = scale.px(HEADER_ICON_RADIUS);
+    if !lit {
+        return (icon, TAB_INACTIVE_TEXT, TOP_BAR_BG);
+    }
+    push_button_light(list, ctx, rect, TOP_BAR_BG);
+    let lift = pixel::tint(TOP_BAR_BG, TAB_BUTTON_HOVER_INK, TAB_BUTTON_HOVER_COVER);
+    (icon, TAB_ACTIVE_TEXT, lift)
+}
+
+/// An outline `line` thick around `rect`, which it fills with `behind`.
+fn push_outline(
+    list: &mut DisplayList,
+    rect: Rect,
+    line: i32,
+    radius: i32,
+    (color, behind): (u32, u32),
+) {
     list.push(DrawCmd::RoundRect {
-        rect: frame,
+        rect,
         color,
         radius,
         corners: RoundedCorners::ALL,
     });
     list.push(DrawCmd::RoundRect {
         rect: Rect {
-            x: frame.x + line,
-            y: frame.y + line,
-            w: frame.w - 2 * line,
-            h: frame.h - 2 * line,
+            x: rect.x + line,
+            y: rect.y + line,
+            w: rect.w - 2 * line,
+            h: rect.h - 2 * line,
         },
         color: behind,
         radius: (radius - line).max(0),
         corners: RoundedCorners::ALL,
     });
+}
+
+/// The button that folds the sidebar: a window with a column down its left side.
+fn push_sidebar_button(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, lit: bool) {
+    let size = (HEADER_ICON_W, HEADER_ICON_H);
+    let (icon, color, behind) = push_icon_light(list, ctx, rect, size, lit);
+    let line = ctx.scale.px(1).max(1);
+    let radius = ctx.scale.px(HEADER_ICON_RADIUS);
+    push_outline(list, icon, line, radius, (color, behind));
     list.push(DrawCmd::Fill {
         rect: Rect {
-            x: frame.x + w / 3,
+            x: icon.x + icon.w / 3,
             w: line,
-            ..frame
+            ..icon
         },
         color,
     });
+}
+
+/// The button that opens the settings: two sliders, their knobs apart.
+fn push_settings_button(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, lit: bool) {
+    let size = (SETTINGS_ICON_W, SETTINGS_ICON_H);
+    let (icon, color, behind) = push_icon_light(list, ctx, rect, size, lit);
+    let line = ctx.scale.px(1).max(1);
+    let knob = ctx.scale.px(SETTINGS_ICON_KNOB);
+    let from_end = icon.w / 8;
+    let knobs = [
+        (icon.x + icon.w - from_end - knob, icon.y),
+        (icon.x + from_end, icon.y + icon.h - knob),
+    ];
+    for (x, y) in knobs {
+        list.push(DrawCmd::Fill {
+            rect: Rect {
+                y: y + (knob - line) / 2,
+                h: line,
+                ..icon
+            },
+            color,
+        });
+        let knob = Rect {
+            x,
+            y,
+            w: knob,
+            h: knob,
+        };
+        push_outline(list, knob, line, knob.w / 2, (color, behind));
+    }
 }
 
 /// The note's folders, muted, and its name. The name keeps its place in a narrow header
@@ -354,7 +433,7 @@ mod tests {
     use crate::theme::FONT_SIZE;
 
     fn fonts() -> Fonts {
-        Fonts::new(&crate::paint::font_sizes(FONT_SIZE)).expect("a default font")
+        Fonts::new(&crate::paint::font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font")
     }
 
     /// The columns of a window `w` wide, with a header `h` high, in device pixels. The
@@ -433,7 +512,8 @@ mod tests {
                     let layout = HeaderLayout::new(&cols, scale);
                     let vault = layout.vault.unwrap_or(layout.path);
                     let button = layout.sidebar;
-                    let parts = [vault, button, layout.path];
+                    let settings = layout.settings;
+                    let parts = [vault, button, settings, layout.path];
                     assert!(parts.iter().all(|r| r.w >= 0 && r.h >= 0), "{w} {shown}");
                     assert_eq!(layout.vault.is_some(), shown);
                     if shown {
@@ -445,11 +525,13 @@ mod tests {
                     let end = cols.header.x + cols.header.w;
                     assert!(vault.x.min(button.x) >= cols.rail.x + cols.rail.w);
                     assert!(button.x + button.w <= layout.path.x);
-                    assert!(layout.path.x + layout.path.w <= end);
+                    assert!(layout.path.x + layout.path.w <= settings.x);
+                    assert!(settings.w > 0 && settings.x + settings.w <= end);
                     if let Some(splitter) = cols.splitters[0] {
-                        // The path starts on the line down the pane's left edge.
+                        // The path starts on the line the first tab's label does.
                         assert!(button.x + button.w <= splitter.x);
-                        assert_eq!(layout.path.x, divider_line(splitter, scale).x);
+                        let strip = cols.tab_strips[0].expect("the pane's tabs");
+                        assert_eq!(layout.path.x, strip.x + scale.px(TAB_PAD_X));
                     }
                 }
             }
@@ -594,7 +676,7 @@ mod tests {
     fn the_text_is_as_far_from_the_windows_edge_as_from_the_active_tab() {
         for (scale, size) in [(120, 16), (150, 20), (180, 24), (240, 32)] {
             let scale = Scale::from_120(scale);
-            let fonts = Fonts::new(&crate::paint::font_sizes(size)).expect("a default font");
+            let fonts = Fonts::new(&crate::paint::font_sizes(size, size)).expect("a default font");
             let ctx = BarCtx::new(&fonts, scale, size);
             let h = height(fonts.metrics(size), scale);
             let layout = HeaderLayout::new(&columns(1900, h, true, scale), scale);
@@ -618,6 +700,7 @@ mod tests {
         let vault = shown.vault.expect("the button over the sidebar");
         assert_eq!(at(&shown, vault), Some(HeaderPart::Vault));
         assert_eq!(at(&shown, shown.sidebar), Some(HeaderPart::Sidebar));
+        assert_eq!(at(&shown, shown.settings), Some(HeaderPart::Settings));
         assert_eq!(at(&shown, shown.path), None);
         assert!(shown.menu_at().is_some());
         // Folded, the vault's name is part of the path and no button.

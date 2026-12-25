@@ -331,7 +331,6 @@ mod tests {
     use crate::platform::freetype::Fonts;
     use crate::platform::geom::Rect;
     use crate::platform::test_dir::TestDir;
-    use crate::scale::Scale;
     use crate::theme::FONT_SIZE;
 
     const RECT: Rect = Rect {
@@ -664,7 +663,7 @@ mod tests {
         let mut window = Window::new(&dir);
         window.open("a.md", Opening::Keep);
         window.open("b.md", Opening::Keep);
-        window.pane().new_tab(Scale::ONE, FONT_SIZE);
+        window.pane().new_tab();
         window.watch();
         // The pane's own tab is the one, wherever else the note is open.
         window.groups[1].open_loaded(&dir.join("b.md"));

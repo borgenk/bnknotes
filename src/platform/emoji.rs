@@ -64,6 +64,10 @@ pub struct ColorGlyph {
     pub argb: Vec<u32>,
 }
 
+/// The longest side of a strike and of the canvas a cluster's strikes are composited
+/// on. Strikes are a hundred-odd pixels, so only a malformed font reaches it.
+const MAX_CANVAS_SIDE: usize = 4096;
+
 /// The families asked of fontconfig for the color emoji font, in order: its emoji
 /// alias, then the font that alias usually names, for a fontconfig without the
 /// alias. With neither resolving to a font with bitmap strikes, the editor draws
@@ -173,30 +177,34 @@ impl EmojiFont {
         let scale = self.scale(target);
         let (placed, pen) = self.place_strikes(&shaped);
         let advance = pen * scale;
-        if placed.is_empty() {
-            // Shaped but inkless; keep the advance so layout stays consistent.
-            return Some(ColorGlyph {
-                left: 0,
-                top: 0,
-                width: 0,
-                rows: 0,
-                advance,
-                argb: Vec::new(),
-            });
-        }
-        let Composited {
+        // Shaped with nothing to draw. It keeps the advance it was measured with.
+        let inkless = ColorGlyph {
+            left: 0,
+            top: 0,
+            width: 0,
+            rows: 0,
+            advance,
+            argb: Vec::new(),
+        };
+        let Some(Composited {
             x0,
             top,
             w,
             h,
             argb,
-        } = Self::composite(&placed);
+        }) = Self::composite(&placed)
+        else {
+            return Some(inkless);
+        };
         let dst_w = ((w as f32) * scale).round().max(1.0) as i32;
         let dst_h = ((h as f32) * scale).round().max(1.0) as i32;
         let argb: Vec<u32> = resample_argb(&argb, w as u32, h as u32, dst_w, dst_h)
             .into_iter()
             .map(straight_from_premultiplied)
             .collect();
+        if argb.is_empty() {
+            return Some(inkless);
+        }
         Some(ColorGlyph {
             left: (x0 as f32 * scale).round() as i32,
             top: (top as f32 * scale).round() as i32,
@@ -218,8 +226,10 @@ impl EmojiFont {
             if let Some(bitmap) = self.load_strike(g.id) {
                 // x/y are the bitmap's left and top edges relative to the pen
                 // origin and baseline.
-                let x = (pen + g.x_offset).round() as i32 + bitmap.left;
-                let y = bitmap.top + g.y_offset.round() as i32;
+                let x = bitmap
+                    .left
+                    .saturating_add((pen + g.x_offset).round() as i32);
+                let y = bitmap.top.saturating_add(g.y_offset.round() as i32);
                 placed.push(Placed { x, y, bitmap });
             }
             pen += g.x_advance;
@@ -230,37 +240,43 @@ impl EmojiFont {
     /// Composite the placed strikes into one premultiplied, strike-sized canvas.
     /// A single pass over the strikes finds the union box (top-left `x0`/`top`,
     /// size `w` x `h`); a second blends each strike onto the canvas with
-    /// premultiplied source-over. Only called for a non-empty placement.
-    fn composite(placed: &[Placed]) -> Composited {
-        // The union box of every placed bitmap, still in strike space, folded in
-        // one pass: x0/x1 are the horizontal extent, top/bottom the vertical.
-        let (mut x0, mut x1, mut top, mut bottom) = (i32::MAX, i32::MIN, i32::MIN, i32::MAX);
+    /// premultiplied source-over. None when that box is empty, or longer on a side than
+    /// [`MAX_CANVAS_SIDE`], which the font's own offsets can ask for.
+    fn composite(placed: &[Placed]) -> Option<Composited> {
+        // In i64, where no offset plus a bitmap's side overflows.
+        let (mut x0, mut x1, mut top, mut bottom) = (i64::MAX, i64::MIN, i64::MIN, i64::MAX);
         for p in placed {
-            x0 = x0.min(p.x);
-            x1 = x1.max(p.x + p.bitmap.width as i32);
-            top = top.max(p.y);
-            bottom = bottom.min(p.y - p.bitmap.rows as i32);
+            let (x, y) = (i64::from(p.x), i64::from(p.y));
+            x0 = x0.min(x);
+            x1 = x1.max(x + p.bitmap.width as i64);
+            top = top.max(y);
+            bottom = bottom.min(y - p.bitmap.rows as i64);
         }
-        let (w, h) = ((x1 - x0).max(0) as usize, (top - bottom).max(0) as usize);
+        let side = |from: i64, to: i64| {
+            let side = usize::try_from(to.checked_sub(from)?).ok()?;
+            (1..=MAX_CANVAS_SIDE).contains(&side).then_some(side)
+        };
+        let (w, h) = (side(x0, x1)?, side(bottom, top)?);
         let mut argb = vec![0u32; w * h];
-        for p in placed {
-            for row in 0..p.bitmap.rows {
-                let dst_row = (top - p.y) as usize + row;
-                for col in 0..p.bitmap.width {
-                    let dst_col = (p.x - x0) as usize + col;
-                    let src = p.bitmap.argb[row * p.bitmap.width + col];
-                    let dst = &mut argb[dst_row * w + dst_col];
+        for p in placed.iter().filter(|p| p.bitmap.width > 0) {
+            let left = usize::try_from(i64::from(p.x) - x0).ok()?;
+            let above = usize::try_from(top - i64::from(p.y)).ok()?;
+            let rows = p.bitmap.argb.chunks_exact(p.bitmap.width);
+            for (row, src) in rows.enumerate() {
+                let start = (above + row) * w + left;
+                let dst = argb.get_mut(start..start + src.len())?;
+                for (dst, &src) in dst.iter_mut().zip(src) {
                     *dst = premultiplied_over(src, *dst);
                 }
             }
         }
-        Composited {
-            x0,
-            top,
+        Some(Composited {
+            x0: i32::try_from(x0).ok()?,
+            top: i32::try_from(top).ok()?,
             w,
             h,
             argb,
-        }
+        })
     }
 
     /// Decode one glyph's color strike into premultiplied ARGB. `None` for a
@@ -332,21 +348,22 @@ struct Composited {
 /// confirm FT_PIXEL_MODE_BGRA first.
 ///
 /// Returns the width and rows it copied along with the pixels, all zero when
-/// FreeType gave no buffer, so the size never claims pixels the copy lacks.
+/// FreeType gave no buffer or one past [`MAX_CANVAS_SIDE`], so the size never claims
+/// pixels the copy lacks.
 fn copy_bgra(bitmap: &FtBitmap) -> (usize, usize, Vec<u32>) {
-    let width = bitmap.width as usize;
-    let rows = width
-        .checked_mul(4)
-        .and_then(|row_bytes| bitmap.rows_top_down(row_bytes));
+    let (width, height) = (bitmap.width as usize, bitmap.rows as usize);
+    let rows = (width.max(height) <= MAX_CANVAS_SIDE)
+        .then(|| bitmap.rows_top_down(4 * width))
+        .flatten();
     let Some(rows) = rows else {
         return (0, 0, Vec::new());
     };
-    let mut argb = Vec::with_capacity(width * bitmap.rows as usize);
+    let mut argb = Vec::with_capacity(width * height);
     for row in rows {
         let pixels = row.as_chunks::<4>().0.iter();
         argb.extend(pixels.map(|&[b, g, r, a]| u32::from_be_bytes([a, r, g, b])));
     }
-    (width, bitmap.rows as usize, argb)
+    (width, height, argb)
 }
 
 #[cfg(test)]
@@ -379,10 +396,40 @@ mod tests {
             copy_bgra(&FtBitmap::over(2, 2, -12, up[12..].as_ptr())),
             (2, 2, pixels)
         );
+        let long = vec![0u8; 4 * (MAX_CANVAS_SIDE + 1)];
+        let row = |width: usize| {
+            let bitmap = FtBitmap::over(1, width as _, 4 * width as i32, long.as_ptr());
+            copy_bgra(&bitmap).0
+        };
+        assert_eq!(row(MAX_CANVAS_SIDE), MAX_CANVAS_SIDE);
+        assert_eq!(row(MAX_CANVAS_SIDE + 1), 0, "past the cap");
     }
 
     fn emoji() -> EmojiFont {
         EmojiFont::open().expect("a color emoji font should be installed")
+    }
+
+    /// A font's offsets place its strikes, so a malformed font can ask for a canvas of
+    /// any size at any place.
+    #[test]
+    fn a_canvas_past_the_cap_is_refused_and_one_at_the_edge_of_i32_is_not() {
+        let dot = |x, y| Placed {
+            x,
+            y,
+            bitmap: StrikeBitmap {
+                left: 0,
+                top: 0,
+                width: 1,
+                rows: 1,
+                argb: vec![0xffff_0000],
+            },
+        };
+        let size = |placed: &[Placed]| EmojiFont::composite(placed).map(|c| (c.w, c.h));
+        assert_eq!(size(&[]), None);
+        assert_eq!(size(&[dot(0, 0), dot(4095, 0)]), Some((4096, 1)));
+        assert_eq!(size(&[dot(0, 0), dot(4096, 0)]), None);
+        assert_eq!(size(&[dot(0, i32::MIN), dot(0, i32::MAX)]), None);
+        assert_eq!(size(&[dot(i32::MAX, i32::MIN)]), Some((1, 1)));
     }
 
     /// The shaper keeps the face it shapes with, so the font's other owner can go

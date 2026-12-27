@@ -46,6 +46,9 @@ pub(crate) fn straight_from_premultiplied(px: u32) -> u32 {
     (a << 24) | un(16) | un(8) | un(0)
 }
 
+/// The largest buffer [`resample_argb`] fills, 64 MiB of pixels.
+const MAX_RESAMPLED: i64 = 4096 * 4096;
+
 /// Resample ARGB `src` (`src_w` x `src_h`) into a fresh `dst_w` x `dst_h`
 /// buffer. A downscale uses an area (box) filter, so every source pixel
 /// contributes its coverage-weighted share — a bilinear tap would read only the
@@ -53,7 +56,8 @@ pub(crate) fn straight_from_premultiplied(px: u32) -> u32 {
 /// eyes, stair-stepped edges). Upscales and 1:1 use bilinear, which is exact at
 /// 1:1 and smooth going up. A color emoji glyph is resampled to its display size
 /// once and the result cached, so this runs per (glyph, size), not per frame.
-/// Returns an empty buffer for degenerate or malformed input.
+/// Returns an empty buffer for degenerate or malformed input, and for a destination
+/// past [`MAX_RESAMPLED`].
 pub(crate) fn resample_argb(
     src: &[u32],
     src_w: u32,
@@ -61,11 +65,20 @@ pub(crate) fn resample_argb(
     dst_w: i32,
     dst_h: i32,
 ) -> Vec<u32> {
-    let (sw, sh) = (src_w as i32, src_h as i32);
-    if dst_w <= 0 || dst_h <= 0 || sw <= 0 || sh <= 0 || src.len() < (sw * sh) as usize {
+    let (Ok(sw), Ok(sh)) = (i32::try_from(src_w), i32::try_from(src_h)) else {
+        return Vec::new();
+    };
+    let area = |w: i32, h: i32| i64::from(w) * i64::from(h);
+    if dst_w <= 0
+        || dst_h <= 0
+        || sw <= 0
+        || sh <= 0
+        || area(sw, sh) > src.len() as i64
+        || area(dst_w, dst_h) > MAX_RESAMPLED
+    {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity((dst_w * dst_h) as usize);
+    let mut out = Vec::with_capacity(area(dst_w, dst_h) as usize);
     if dst_w < sw || dst_h < sh {
         // Downscale: average each destination pixel's source footprint.
         let (fx, fy) = (sw as f32 / dst_w as f32, sh as f32 / dst_h as f32);
@@ -224,6 +237,14 @@ mod tests {
         assert!(
             resample_argb(&[0xff_ff_00_00], 1, 1, 0, 4).is_empty(),
             "zero dst"
+        );
+        assert!(
+            resample_argb(&[0xff_ff_00_00], 65536, 65536, 1, 1).is_empty(),
+            "a source size whose product wraps to nothing in 32 bits"
+        );
+        assert!(
+            resample_argb(&[0xff_ff_00_00], 1, 1, 4096, 4097).is_empty(),
+            "a destination past the cap"
         );
     }
 

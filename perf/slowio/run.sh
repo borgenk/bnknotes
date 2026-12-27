@@ -17,6 +17,7 @@ run=$root/target/slowio/run
 vault=$root/target/slowio/vault
 small=$root/target/slowio/small
 config=$run/home/.config/bnknotes
+state=$run/home/.local/state/bnknotes
 
 rm -rf target/slowio/run target/slowio/vault target/slowio/small
 mkdir -p "$run/xdg" "$run/shots" "$run/bin" "$run/slowcat" "$config"
@@ -39,6 +40,7 @@ chmod 755 "$run/slowcat/cat"
 printf 'vault %s\nvault %s\n' "$vault" "$small" > "$config/config"
 
 export XDG_RUNTIME_DIR="$run/xdg" HOME="$run/home" XDG_CONFIG_HOME="$run/home/.config"
+export XDG_STATE_HOME="$run/home/.local/state"
 export SLOWFS_LOG="$run/slow.log"
 unset WAYLAND_DISPLAY DISPLAY
 
@@ -66,7 +68,7 @@ up() {
 	export WAYLAND_DISPLAY=wayland-0
 	"$app" --slowio-drive mark "$step"
 	(cd "$run" && LD_PRELOAD="$root/target/slowio/slowfs.so" SLOWFS_LAT_US="$lat" \
-		SLOWFS_PREFIXES="vault=$vault,small=$small,config=$config,fonts=/usr/share/fonts${SLOWIO_EXTRA_PREFIXES:+,$SLOWIO_EXTRA_PREFIXES}" \
+		SLOWFS_PREFIXES="vault=$vault,small=$small,config=$config,state=$state,fonts=/usr/share/fonts${SLOWIO_EXTRA_PREFIXES:+,$SLOWIO_EXTRA_PREFIXES}" \
 		PATH="$run/bin:$PATH" exec "$app" "$@") >> "$run/app.log" 2>&1 &
 	editor=$!
 	"$app" --slowio-drive quiet
@@ -224,7 +226,7 @@ up "relaunch through a link to the vault"
 	mark "quit after the link resolved" tap f2 quiet
 gone
 down
-if grep -aq "$run/links" "$config/state.bin"; then
+if grep -aq "$run/links" "$state/state.bin"; then
 	echo "the session remembers the vault by its link" >&2
 	exit 1
 fi

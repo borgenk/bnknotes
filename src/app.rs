@@ -1026,10 +1026,10 @@ impl State {
         // The config and the saved layout are the only user storage the frame
         // thread reads, both before the first frame, and a bad file falls back to
         // the defaults. Every font size the styles use is opened here.
-        let config_dir = config::config_dir();
+        let dirs = config::Dirs::from_environment();
         #[allow(clippy::disallowed_methods, reason = "runs before the first frame")]
-        let (config, session) = lane::state::startup(config_dir.as_deref());
-        let mut lanes = Lanes::start(config_dir)?;
+        let (config, session) = lane::state::startup(&dirs);
+        let mut lanes = Lanes::start(dirs)?;
         let searches = SearchDesk::new(lanes.search_generation());
         // The window opens at scale 1.0 (the compositor reports the real scale
         // after the first configure), so the body size starts at the logical
@@ -2650,7 +2650,7 @@ impl State {
             stale: chip.icon.as_ref().map(|icon| icon.source.clone()),
         };
         if self.lanes.send_state(request).is_err() {
-            eprintln!("bnknotes: could not set the icon: the config folder is busy");
+            eprintln!("bnknotes: could not set the icon: the state folder is busy");
             return;
         }
         if let Some(vault) = self.vaults.get_mut(i) {
@@ -2680,7 +2680,7 @@ impl State {
         };
         self.drop_icon_bitmaps(keys);
         if self.lanes.send_state(request).is_err() {
-            eprintln!("bnknotes: could not delete the icon's picture: the config folder is busy");
+            eprintln!("bnknotes: could not delete the icon's picture: the state folder is busy");
         }
         self.save_session();
         self.dirty = true;

@@ -1,4 +1,4 @@
-//! On-disk session state: a small binary blob at `~/.config/bnknotes/state.bin`
+//! On-disk session state: a small binary blob, `state.bin` in the state folder,
 //! remembering the pane layout across restarts, so reopening bnknotes restores
 //! the active vault and its expanded folders, the column widths, and each
 //! content pane's open tabs with their cursors and scroll. Each vault's own

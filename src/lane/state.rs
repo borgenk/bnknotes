@@ -1,11 +1,11 @@
-//! The state lane: what the editor keeps in the config folder. The session state,
-//! the config file's vault lines and the chip pictures are read and written here,
-//! one request at a time, so their writes keep the order they were asked in.
+//! The state lane: what the editor keeps in the config and state folders. The session
+//! state, the config file's vault lines and the chip pictures are read and written
+//! here, one request at a time, so their writes keep the order they were asked in.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, Dirs};
 use crate::icon::{self, ChipPx, VaultIcon};
 use crate::lane::Outbox;
 use crate::lane::disk::{self, FileLock};
@@ -16,8 +16,8 @@ use crate::store::{self, Session};
 use crate::theme::ICON_HOVER_ZOOM;
 
 /// The tag every state request carries. The state lane is never replaced, since its
-/// work is on the config folder and not on any vault, so its requests name no vault
-/// generation.
+/// work is on the editor's own folders and not on any vault, so its requests name no
+/// vault generation.
 pub(crate) const TAG: u64 = 0;
 
 /// Requests the lane's queue holds: one session save, MAX_BAKES chip bakes, and
@@ -100,21 +100,15 @@ pub(crate) enum Answer {
     },
 }
 
-/// The lane's core: the config folder it keeps everything in. None when neither
-/// XDG_CONFIG_HOME nor HOME names one, and then every write fails and says why.
+/// The lane's core: the folders it keeps everything in. A write to one that has no
+/// place fails and says why.
 pub(crate) struct Core {
-    dir: Option<PathBuf>,
+    dirs: Dirs,
 }
 
 impl Core {
-    pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
-    }
-
-    fn dir(&self) -> Result<&Path> {
-        self.dir
-            .as_deref()
-            .ok_or_else(|| Error::msg("no XDG_CONFIG_HOME or HOME to keep it in"))
+    pub fn new(dirs: Dirs) -> Self {
+        Self { dirs }
     }
 }
 
@@ -127,15 +121,13 @@ impl crate::lane::Core for Core {
             Request::SaveSession { seq, session } => Answer::SessionSaved {
                 seq,
                 result: self
-                    .dir()
+                    .dirs
+                    .state()
                     .and_then(|dir| save_session(&dir.join(store::FILENAME), &session))
                     .map_err(text),
             },
             Request::AddVault { vault } => {
-                let result = self
-                    .dir()
-                    .and_then(|dir| add_vault(&dir.join(config::FILENAME), &vault))
-                    .map_err(text);
+                let result = add_vault(&self.dirs, &vault).map_err(text);
                 Answer::VaultAdded { vault, result }
             }
             Request::PasteIcon {
@@ -146,7 +138,8 @@ impl crate::lane::Core for Core {
                 stale,
             } => {
                 let result = self
-                    .dir()
+                    .dirs
+                    .state()
                     .and_then(|dir| paste_icon(dir, &vault, &bytes, px, stale.as_deref()))
                     .map_err(text);
                 Answer::IconPasted {
@@ -158,7 +151,8 @@ impl crate::lane::Core for Core {
             }
             Request::ClearIcon { vault, source } => {
                 let result = self
-                    .dir()
+                    .dirs
+                    .state()
                     .and_then(|dir| clear_icon(dir, &vault, &source))
                     .map_err(text);
                 Answer::IconCleared { vault, result }
@@ -183,16 +177,15 @@ fn text(e: Error) -> String {
 }
 
 /// What the editor reads before its first frame: the config, and the session state
-/// the window reopens as, from the config folder dir. Each falls back to its
-/// defaults, so a missing or broken file never stops the editor opening.
-pub(crate) fn startup(dir: Option<&Path>) -> (Config, Session) {
-    match dir {
-        Some(dir) => (
-            load_config(&dir.join(config::FILENAME)),
-            load_session(&dir.join(store::FILENAME)),
-        ),
-        None => (Config::default(), Session::default()),
-    }
+/// the window reopens as. Each falls back to its defaults, so a missing or broken
+/// file never stops the editor opening.
+pub(crate) fn startup(dirs: &Dirs) -> (Config, Session) {
+    let config = dirs.config.as_ref().map(|dir| dir.join(config::FILENAME));
+    let session = dirs.state.as_ref().map(|dir| dir.join(store::FILENAME));
+    (
+        config.map_or_else(Config::default, |path| load_config(&path)),
+        session.map_or_else(Session::default, |path| load_session(&path)),
+    )
 }
 
 /// Read and parse the config at path. A file that is not there is the common case
@@ -227,16 +220,19 @@ fn read_config(path: &Path) -> Result<Option<String>> {
         .map_err(|_| Error::msg("the config is not UTF-8 text"))
 }
 
-/// Name vault in the config file at path, creating the file and its folder for the
-/// first one. A vault the config already names is left alone. The line is appended
-/// under the lock, so the rest of the file stays as the user wrote it.
-fn add_vault(path: &Path, vault: &Path) -> Result<()> {
+/// Name vault in the config file, creating the file and its folder for the first one.
+/// A vault the config already names is left alone. The line is appended under the
+/// lock, so the rest of the file stays as the user wrote it.
+fn add_vault(dirs: &Dirs, vault: &Path) -> Result<()> {
     let line = config::vault_line(vault)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let _lock = FileLock::acquire(&path.with_file_name(config::LOCK_FILENAME));
-    let mut text = read_config(path)?.unwrap_or_default();
+    let dir = dirs.config()?;
+    std::fs::create_dir_all(dir)?;
+    let _lock = dirs.state.as_ref().and_then(|state| {
+        std::fs::create_dir_all(state).ok()?;
+        FileLock::acquire(&state.join(config::LOCK_FILENAME))
+    });
+    let path = dir.join(config::FILENAME);
+    let mut text = read_config(&path)?.unwrap_or_default();
     if config::vault_paths(&text).iter().any(|p| p == vault) {
         return Ok(());
     }
@@ -246,7 +242,7 @@ fn add_vault(path: &Path, vault: &Path) -> Result<()> {
         text.push('\n');
     }
     text.push_str(&line);
-    disk::save_atomic(path, text.as_bytes())?;
+    disk::save_atomic(&path, text.as_bytes())?;
     Ok(())
 }
 
@@ -285,7 +281,7 @@ fn save_session(path: &Path, session: &Session) -> Result<()> {
     Ok(())
 }
 
-/// Keep bytes as vault's chip picture in the config folder dir and bake the chip it
+/// Keep bytes as vault's chip picture in the state folder dir and bake the chip it
 /// makes at px. They are decoded and baked before anything is written, so a failure
 /// leaves the folder as it was. A vault keeps one file: its others are deleted.
 fn paste_icon(
@@ -321,7 +317,7 @@ fn paste_icon(
 }
 
 /// Delete source, the picture vault's chip wore, and the picture under every name
-/// a paste into the config folder dir can give it. A file already gone is the
+/// a paste into the state folder dir can give it. A file already gone is the
 /// state wanted.
 fn clear_icon(dir: &Path, vault: &Path, source: &Path) -> Result<()> {
     let folder = icon::folder(dir);
@@ -435,7 +431,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use crate::config::{self, Config, VaultKind};
+    use crate::config::{self, Config, Dirs, VaultKind};
     use crate::icon::{ChipPx, VaultIcon};
     use crate::lane::state::*;
     use crate::lane::{Lane, Wake};
@@ -590,15 +586,30 @@ mod tests {
         assert_eq!(load_session(&path).rail, rail_of(&["/y", "/x"]));
     }
 
-    fn config_with(name: &str, text: &str) -> (TestDir, PathBuf) {
-        let dir = TestDir::new(name);
-        let path = dir.join(config::FILENAME);
-        std::fs::write(&path, text).expect("write config");
-        (dir, path)
+    /// A config and a state folder in dir, neither made yet.
+    fn dirs_in(dir: &Path) -> Dirs {
+        Dirs {
+            config: Some(dir.join("config")),
+            state: Some(dir.join("state")),
+        }
     }
 
-    fn vault_paths(path: &Path) -> Vec<PathBuf> {
-        load_config(path)
+    fn config_file(dirs: &Dirs) -> PathBuf {
+        dirs.config()
+            .expect("a config folder")
+            .join(config::FILENAME)
+    }
+
+    fn config_with(name: &str, text: &str) -> (TestDir, Dirs) {
+        let dir = TestDir::new(name);
+        let dirs = dirs_in(&dir);
+        std::fs::create_dir(dirs.config().expect("a config folder")).expect("make it");
+        std::fs::write(config_file(&dirs), text).expect("write config");
+        (dir, dirs)
+    }
+
+    fn vault_paths(dirs: &Dirs) -> Vec<PathBuf> {
+        load_config(&config_file(dirs))
             .vaults
             .iter()
             .map(|v| v.path.clone())
@@ -609,10 +620,10 @@ mod tests {
     fn add_vault_writes_the_first_one_into_a_config_that_is_not_there_yet() {
         // The folder is made too, as a first "Save as vault" on a fresh account needs.
         let dir = TestDir::new("first");
-        let path = dir.join("bnknotes").join(config::FILENAME);
-        add_vault(&path, Path::new("/home/user/notes")).expect("add");
+        let dirs = dirs_in(&dir);
+        add_vault(&dirs, Path::new("/home/user/notes")).expect("add");
         assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
+            std::fs::read_to_string(config_file(&dirs)).expect("read"),
             "vault /home/user/notes\n"
         );
     }
@@ -622,20 +633,20 @@ mod tests {
         // A user's comments, their ordering, and a field this version does not read
         // all survive being written to.
         let before = "# my vaults\nvault /home/user/notes\n\nfuture_option whatever\n";
-        let (_dir, path) = config_with("append", before);
-        add_vault(&path, Path::new("/home/user/work")).expect("add");
+        let (_dir, dirs) = config_with("append", before);
+        add_vault(&dirs, Path::new("/home/user/work")).expect("add");
         assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
+            std::fs::read_to_string(config_file(&dirs)).expect("read"),
             format!("{before}vault /home/user/work\n")
         );
     }
 
     #[test]
     fn add_vault_does_not_run_onto_a_last_line_without_a_break() {
-        let (_dir, path) = config_with("nobreak", "vault /home/user/notes");
-        add_vault(&path, Path::new("/home/user/work")).expect("add");
+        let (_dir, dirs) = config_with("nobreak", "vault /home/user/notes");
+        add_vault(&dirs, Path::new("/home/user/work")).expect("add");
         assert_eq!(
-            vault_paths(&path),
+            vault_paths(&dirs),
             [
                 PathBuf::from("/home/user/notes"),
                 PathBuf::from("/home/user/work")
@@ -646,18 +657,19 @@ mod tests {
     #[test]
     fn add_vault_leaves_a_vault_the_config_already_names() {
         let before = "vault /home/user/notes\n";
-        let (_dir, path) = config_with("dup", before);
-        add_vault(&path, Path::new("/home/user/notes")).expect("add");
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        let (_dir, dirs) = config_with("dup", before);
+        add_vault(&dirs, Path::new("/home/user/notes")).expect("add");
+        let after = std::fs::read_to_string(config_file(&dirs)).expect("read");
+        assert_eq!(after, before);
     }
 
     #[test]
     fn add_vault_then_load_reads_it_back() {
         let dir = TestDir::new("readback");
-        let path = dir.join(config::FILENAME);
-        add_vault(&path, Path::new("/home/user/notes")).expect("add");
-        add_vault(&path, Path::new("/home/user/work")).expect("add");
-        let vaults = load_config(&path).vaults;
+        let dirs = dirs_in(&dir);
+        add_vault(&dirs, Path::new("/home/user/notes")).expect("add");
+        add_vault(&dirs, Path::new("/home/user/work")).expect("add");
+        let vaults = load_config(&config_file(&dirs)).vaults;
         assert_eq!(
             vaults.iter().map(|v| v.path.clone()).collect::<Vec<_>>(),
             [
@@ -670,16 +682,30 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_config_folder_is_written_where_it_points() {
+        let (dir, shared) = config_with("linked", "font serif\n");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(shared.config().expect("a folder"), &link).expect("link");
+        let dirs = Dirs {
+            config: Some(link.clone()),
+            ..shared.clone()
+        };
+        add_vault(&dirs, Path::new("/home/user/notes")).expect("add");
+        assert_eq!(vault_paths(&shared), [PathBuf::from("/home/user/notes")]);
+        assert!(link.is_symlink(), "the link stays");
+    }
+
+    #[test]
     fn add_vault_refuses_a_path_the_line_format_cannot_hold() {
         // No escaping in the format, so a path a parse could not read back is an
         // error rather than a line that silently names another directory.
         let dir = TestDir::new("unwritable");
-        let path = dir.join(config::FILENAME);
-        assert!(add_vault(&path, Path::new("/home/user/two\nlines")).is_err());
-        assert!(add_vault(&path, Path::new("/home/user/padded ")).is_err());
-        assert!(add_vault(&path, Path::new("")).is_err());
+        let dirs = dirs_in(&dir);
+        assert!(add_vault(&dirs, Path::new("/home/user/two\nlines")).is_err());
+        assert!(add_vault(&dirs, Path::new("/home/user/padded ")).is_err());
+        assert!(add_vault(&dirs, Path::new("")).is_err());
         // None of them left a config behind.
-        assert!(!path.exists());
+        assert!(!config_file(&dirs).exists());
     }
 
     #[test]
@@ -693,8 +719,8 @@ mod tests {
     fn an_oversized_config_is_the_defaults() {
         // A note saved over the config by accident is refused, not read in.
         let huge = "# padding\n".repeat(config::CONFIG_MAX_BYTES as usize);
-        let (_dir, path) = config_with("huge", &huge);
-        assert_eq!(load_config(&path).vaults, Config::default().vaults);
+        let (_dir, dirs) = config_with("huge", &huge);
+        assert_eq!(vault_paths(&dirs), Vec::<PathBuf>::new());
     }
 
     unsafe extern "C" {
@@ -711,7 +737,10 @@ mod tests {
             assert_eq!(unsafe { mkfifo(c.as_ptr(), 0o600) }, 0);
         }
         assert_eq!(load_session(&dir.join(store::FILENAME)), Session::default());
-        let (config, session) = startup(Some(&dir));
+        let (config, session) = startup(&Dirs {
+            config: Some(dir.to_path_buf()),
+            state: Some(dir.to_path_buf()),
+        });
         assert_eq!(session, Session::default());
         assert_eq!(config.vaults, Config::default().vaults);
         let icon = |name: &str| VaultIcon {
@@ -731,14 +760,14 @@ mod tests {
     }
 
     #[test]
-    fn startup_reads_the_config_and_the_session_from_the_folder() {
-        let dir = TestDir::new("startup");
-        std::fs::write(dir.join(config::FILENAME), "vault /home/user/notes\n").expect("config");
-        save_session(&dir.join(store::FILENAME), &snapshot(Some("/a"), 777)).expect("state");
-        let (config, session) = startup(Some(&dir));
+    fn startup_reads_the_config_and_the_session_from_their_folders() {
+        let (_dir, dirs) = config_with("startup", "vault /home/user/notes\n");
+        let state = dirs.state().expect("a state folder").join(store::FILENAME);
+        save_session(&state, &snapshot(Some("/a"), 777)).expect("state");
+        let (config, session) = startup(&dirs);
         assert_eq!(config.vaults.len(), 1);
         assert_eq!(session.window.0, 777);
-        let (config, session) = startup(None);
+        let (config, session) = startup(&Dirs::default());
         assert!(config.vaults.is_empty());
         assert_eq!(session, Session::default());
     }
@@ -829,11 +858,9 @@ mod tests {
         }
     }
 
-    fn state_lane(wake: &Wake, dir: PathBuf) -> Lane<Core> {
-        Lane::start("state", QUEUE, 64, wake, move || {
-            Core::new(Some(dir.clone()))
-        })
-        .expect("start the state lane")
+    fn state_lane(wake: &Wake, dirs: Dirs) -> Lane<Core> {
+        Lane::start("state", QUEUE, 64, wake, move || Core::new(dirs.clone()))
+            .expect("start the state lane")
     }
 
     /// The next answer, parked on the wake as the frame loop parks, or None once
@@ -862,8 +889,11 @@ mod tests {
     fn a_held_state_lane_does_not_hold_its_caller() {
         let dir = TestDir::new("held");
         let wake = Wake::new().expect("wake");
-        let lane = state_lane(&wake, dir.to_path_buf());
-        let lock = crate::lane::disk::FileLock::acquire(&dir.join(store::LOCK_FILENAME))
+        let dirs = dirs_in(&dir);
+        let state = dirs.state().expect("a state folder").to_path_buf();
+        std::fs::create_dir(&state).expect("make it");
+        let lane = state_lane(&wake, dirs);
+        let lock = crate::lane::disk::FileLock::acquire(&state.join(store::LOCK_FILENAME))
             .expect("hold the state lock");
         let mut desk = SessionDesk::default();
         desk.want(snapshot(Some("/a"), 640));
@@ -966,11 +996,11 @@ mod tests {
         }
     }
 
-    /// Send every request to a lane over dir and collect the answers until the last
+    /// Send every request to a lane over dirs and collect the answers until the last
     /// request's. One thread answers in order, so nothing comes after it.
-    fn answers(dir: PathBuf, requests: Vec<Request>) -> Vec<(&'static str, bool)> {
+    fn answers(dirs: Dirs, requests: Vec<Request>) -> Vec<(&'static str, bool)> {
         let wake = Wake::new().expect("wake");
-        let lane = state_lane(&wake, dir);
+        let lane = state_lane(&wake, dirs);
         let count = requests.len();
         for request in requests {
             assert!(
@@ -993,8 +1023,8 @@ mod tests {
     #[test]
     fn every_state_request_gets_one_answer() {
         let dir = TestDir::new("every");
-        let config = dir.join("config");
-        let got = answers(config.clone(), every_request(&dir));
+        let dirs = dirs_in(&dir);
+        let got = answers(dirs.clone(), every_request(&dir));
         assert_eq!(
             got,
             [
@@ -1008,10 +1038,15 @@ mod tests {
                 ("bake", false)
             ]
         );
-        // A config folder that cannot be made: a file stands where it would go.
+        let kept: Vec<_> = std::fs::read_dir(dirs.config().expect("a config folder"))
+            .expect("the config folder is made")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(kept, [config::FILENAME], "only the config is kept there");
+        // Folders that cannot be made: a file stands where they would go.
         let blocked = dir.join("blocked");
         std::fs::write(&blocked, b"").expect("a file in the way");
-        let got = answers(blocked.join("config"), every_request(&dir));
+        let got = answers(dirs_in(&blocked), every_request(&dir));
         assert_eq!(
             got.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
             [

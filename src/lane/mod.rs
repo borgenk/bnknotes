@@ -31,6 +31,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::config::Dirs;
 use crate::platform::error::{Error, Result};
 use crate::platform::ffi;
 
@@ -473,12 +474,12 @@ pub(crate) struct Pass {
 }
 
 impl Lanes {
-    /// Start every lane. config_dir is where the state lane keeps the session, the
-    /// config and the chip pictures; None keeps nothing.
-    pub fn start(config_dir: Option<PathBuf>) -> Result<Self> {
+    /// Start every lane. dirs is where the state lane keeps the config, the session
+    /// and the chip pictures.
+    pub fn start(dirs: Dirs) -> Result<Self> {
         let wake = Wake::new()?;
         let state = Lane::start("state", state::QUEUE, ANSWERS_PER_PASS, &wake, move || {
-            state::Core::new(config_dir.clone())
+            state::Core::new(dirs.clone())
         })?;
         let vault = vault::VaultLane::start(&wake)?;
         let file = Lane::start("file", file::QUEUE, file::ANSWERS, &wake, || file::Core)?;
@@ -962,7 +963,7 @@ mod tests {
 
     #[test]
     fn every_queued_answer_is_taken_and_the_count_returns_to_zero() {
-        let mut lanes = Lanes::start(None).expect("start the lanes");
+        let mut lanes = Lanes::start(Dirs::default()).expect("start the lanes");
         assert!(lanes.next_answer(&mut Pass::default()).is_none());
         for _ in 0..3 {
             let clear = state::Request::ClearIcon {

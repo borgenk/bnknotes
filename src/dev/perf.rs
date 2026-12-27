@@ -439,7 +439,7 @@ fn measure(rounds: u32) -> Result<Vec<Sample>> {
     // The frame loop's lane drain on an idle pass, which must not touch the
     // allocator. One pass is a few nanoseconds, so a call is a hundred of them to
     // stay above the gate's rounding.
-    let mut lanes = crate::lane::Lanes::start(None)?;
+    let mut lanes = crate::lane::Lanes::start(crate::config::Dirs::default())?;
     out.push(sample(rounds, "lanes_empty_drain", 1_000, || {
         let mut taken = 0u32;
         for _ in 0..100 {

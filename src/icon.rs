@@ -5,8 +5,8 @@
 //! looking at it: snip the part of a picture you mean with whatever tool puts a
 //! picture on the clipboard, then paste it onto the chip.
 //!
-//! The pasted picture is kept beside the config rather than in the vault. It is
-//! chrome, not a note: a vault's attachment folder holds what its notes point at,
+//! The pasted picture is kept in the state folder, beside the session that names it.
+//! It is chrome, not a note: a vault's attachment folder holds what its notes point at,
 //! and an icon is pointed at by the rail. One file per vault, replaced when a new
 //! one is pasted and deleted when the icon is cleared, so the folder holds exactly
 //! the icons in use.
@@ -38,7 +38,7 @@ pub struct ChipPx {
     pub radius: u32,
 }
 
-/// The folder the pasted icons are kept in, inside the config folder dir.
+/// The folder the pasted icons are kept in, inside the state folder dir.
 pub fn folder(dir: &Path) -> PathBuf {
     dir.join("icons")
 }

@@ -46,8 +46,8 @@ use crate::platform::freetype::FontConfig;
 use crate::theme::VAULT_COLORS;
 
 pub(crate) const FILENAME: &str = "config";
-/// Sibling of the config file, flock'd while a vault is appended so two bnknotes
-/// saving a vault at once serialize their read-append-write.
+/// In the state folder, flock'd while a vault is appended so two bnknotes saving a
+/// vault at once serialize their read-append-write.
 pub(crate) const LOCK_FILENAME: &str = "config.lock";
 
 /// Largest config file read or appended to. The config is a handful of short
@@ -233,16 +233,47 @@ pub fn vault_name(path: &Path) -> &str {
         .unwrap_or("vault")
 }
 
-/// The directory holding everything bnknotes keeps for the user: the config file
-/// here, the state file beside it (see [`crate::store`]). `$XDG_CONFIG_HOME/bnknotes`
-/// when that is set, else `~/.config/bnknotes`. `None` when neither variable
-/// resolves, and then nothing is loaded or persisted.
-pub fn config_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("bnknotes"));
+/// The folders bnknotes keeps files in. config holds the config file and nothing
+/// else, so it can be shared between machines. state holds what the editor writes for
+/// itself. One the environment names no place for is None, and nothing is kept in it.
+#[derive(Clone, Debug, Default)]
+pub struct Dirs {
+    pub config: Option<PathBuf>,
+    pub state: Option<PathBuf>,
+}
+
+impl Dirs {
+    /// bnknotes in $XDG_CONFIG_HOME and $XDG_STATE_HOME, or in ~/.config and
+    /// ~/.local/state without them.
+    pub fn from_environment() -> Self {
+        let var = |name| std::env::var_os(name).map(PathBuf::from);
+        Self {
+            config: app_dir(var("XDG_CONFIG_HOME"), var("HOME"), ".config"),
+            state: app_dir(var("XDG_STATE_HOME"), var("HOME"), ".local/state"),
+        }
     }
-    let home = std::env::var_os("HOME").filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(home).join(".config").join("bnknotes"))
+
+    pub(crate) fn config(&self) -> Result<&Path> {
+        self.config
+            .as_deref()
+            .ok_or_else(|| Error::msg("no XDG_CONFIG_HOME or HOME to keep it in"))
+    }
+
+    pub(crate) fn state(&self) -> Result<&Path> {
+        self.state
+            .as_deref()
+            .ok_or_else(|| Error::msg("no XDG_STATE_HOME or HOME to keep it in"))
+    }
+}
+
+/// The bnknotes folder in base, or in home's in_home without one. A path that is not
+/// absolute counts as not set, as the base directory specification asks.
+fn app_dir(base: Option<PathBuf>, home: Option<PathBuf>, in_home: &str) -> Option<PathBuf> {
+    let absolute = |dir: &PathBuf| dir.is_absolute();
+    let base = base
+        .filter(absolute)
+        .or_else(|| Some(home.filter(absolute)?.join(in_home)))?;
+    Some(base.join("bnknotes"))
 }
 
 /// A path from the config file or the command line made absolute without touching
@@ -623,6 +654,27 @@ impl Default for FontConfig {
 mod tests {
     use crate::config::*;
     use crate::platform::test_dir::TestDir;
+
+    #[test]
+    fn a_folder_is_named_by_its_variable_then_by_home() {
+        let dir = |base: Option<&str>, home: Option<&str>| {
+            app_dir(
+                base.map(PathBuf::from),
+                home.map(PathBuf::from),
+                ".local/state",
+            )
+        };
+        let home = Some("/home/user");
+        let in_home = Some(PathBuf::from("/home/user/.local/state/bnknotes"));
+        assert_eq!(dir(Some("/s"), home), Some(PathBuf::from("/s/bnknotes")));
+        assert_eq!(dir(Some("/s"), None), Some(PathBuf::from("/s/bnknotes")));
+        // An empty or relative path would follow the folder the editor starts in.
+        for unset in [None, Some(""), Some("state")] {
+            assert_eq!(dir(unset, home), in_home);
+            assert_eq!(dir(unset, None), None);
+            assert_eq!(dir(None, unset), None);
+        }
+    }
 
     #[test]
     fn expand_tilde_joins_the_home_dir() {

@@ -129,6 +129,8 @@ pub struct FontFile {
 pub(super) struct FamilyMatch {
     pub file: FontFile,
     pub families: Vec<String>,
+    /// Whether the font has outlines. One without opens only at the sizes of its strikes.
+    pub outline: bool,
 }
 
 const GENERIC_FAMILIES: [&str; 5] = ["monospace", "sans-serif", "serif", "system-ui", "emoji"];
@@ -189,6 +191,7 @@ pub(super) fn match_family(family_name: &str, style: FontStyle) -> Option<Family
             index: pattern_integer(matched.0, FC_INDEX).unwrap_or(0),
         },
         families,
+        outline: pattern_bool(matched.0, FC_OUTLINE) == Some(true),
     })
 }
 
@@ -507,7 +510,7 @@ mod tests {
         // glyph can be drawn from.
         if let Some(at) = fonts.covering('\u{1F600}') {
             let face = Face::from_file(&fonts.file(at).expect("a file")).expect("opens");
-            assert!(face.select_first_strike().is_none(), "an outline font");
+            assert!(face.select_color_strike().is_none(), "an outline font");
         }
     }
 

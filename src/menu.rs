@@ -120,8 +120,8 @@ impl Menu {
         scale: Scale,
         window: (i32, i32),
     ) -> MenuLayout {
-        let face = fonts.face(body_size, FontStyle::Regular);
-        let m = fonts.metrics(body_size);
+        let face = fonts.ui_face(body_size, FontStyle::Regular);
+        let m = fonts.ui_metrics(body_size);
         let pad = scale.px(MENU_PAD);
         let widest = self
             .items
@@ -300,7 +300,7 @@ mod tests {
         let m = menu(1, (100, 100));
         let l = layout(&m, (1000, 800));
         let fonts = test_fonts();
-        let face = fonts.face(crate::theme::FONT_SIZE, FontStyle::Regular);
+        let face = fonts.ui_face(crate::theme::FONT_SIZE, FontStyle::Regular);
         // The row holds the label plus its padding, and the panel holds the row.
         let text = shape::text_advance(face, "Save as vault").ceil() as i32;
         assert!(l.item_rect(0).w > text);
@@ -329,7 +329,7 @@ mod tests {
             );
         }
         let label = "A vault with a name longer than most of them";
-        let face = fonts.face(crate::theme::FONT_SIZE, FontStyle::Regular);
+        let face = fonts.ui_face(crate::theme::FONT_SIZE, FontStyle::Regular);
         let text = shape::text_advance(face, label).ceil() as i32;
         assert!(of(label, Scale::ONE).item_rect(0).w > text);
     }

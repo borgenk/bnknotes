@@ -395,7 +395,7 @@ fn push_path(list: &mut DisplayList, ctx: &BarCtx, rect: Rect, note: &NotePath) 
 
 /// The face of every text in the header.
 fn text_face(ctx: &BarCtx) -> FaceKey {
-    FaceKey::Prose {
+    FaceKey::Ui {
         size: header_font_size(ctx.body_size),
         style: FontStyle::Regular,
     }
@@ -403,7 +403,7 @@ fn text_face(ctx: &BarCtx) -> FaceKey {
 
 /// The line every text in the header stands on, which centers it in `rect`.
 fn baseline(ctx: &BarCtx, rect: Rect) -> i32 {
-    let m = ctx.fonts.metrics(text_face(ctx).size());
+    let m = ctx.fonts.ui_metrics(text_face(ctx).size());
     rect.y + (rect.h - (m.ascent + m.descent)) / 2 + m.ascent
 }
 
@@ -421,7 +421,7 @@ fn push_label(
     }
     let key = text_face(ctx);
     let text = fit_label(ctx.fonts.face_for(key), text, width).into_owned();
-    let m = ctx.fonts.metrics(key.size());
+    let m = ctx.fonts.ui_metrics(key.size());
     list.push(text_cmd(key, x, y, x + width, color, text, m));
 }
 
@@ -433,7 +433,7 @@ mod tests {
     use crate::theme::FONT_SIZE;
 
     fn fonts() -> Fonts {
-        Fonts::new(&crate::paint::font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font")
+        Fonts::at(&crate::paint::font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font")
     }
 
     /// The columns of a window `w` wide, with a header `h` high, in device pixels. The
@@ -589,7 +589,7 @@ mod tests {
             push_path(&mut list, &ctx, rect, &note);
             let face = ctx
                 .fonts
-                .face(header_font_size(FONT_SIZE), FontStyle::Regular);
+                .ui_face(header_font_size(FONT_SIZE), FontStyle::Regular);
             for (text, x, _) in texts(&list) {
                 let end = x + shape::text_advance(face, text) as i32;
                 assert!(end <= w, "{text:?} ends at {end} of {w}");
@@ -676,11 +676,11 @@ mod tests {
     fn the_text_is_as_far_from_the_windows_edge_as_from_the_active_tab() {
         for (scale, size) in [(120, 16), (150, 20), (180, 24), (240, 32)] {
             let scale = Scale::from_120(scale);
-            let fonts = Fonts::new(&crate::paint::font_sizes(size, size)).expect("a default font");
+            let fonts = Fonts::at(&crate::paint::font_sizes(size, size)).expect("a default font");
             let ctx = BarCtx::new(&fonts, scale, size);
-            let h = height(fonts.metrics(size), scale);
+            let h = height(fonts.ui_metrics(size), scale);
             let layout = HeaderLayout::new(&columns(1900, h, true, scale), scale);
-            let m = fonts.metrics(header_font_size(size));
+            let m = fonts.ui_metrics(header_font_size(size));
             let line = baseline(&ctx, layout.path);
             let (above, below) = (line - m.ascent, h - (line + m.descent));
             let below = below + scale.px(TAB_TOP_GAP);
@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn a_press_lands_on_the_part_drawn_there() {
         let fonts = fonts();
-        let h = height(fonts.metrics(FONT_SIZE), Scale::ONE);
+        let h = height(fonts.ui_metrics(FONT_SIZE), Scale::ONE);
         let at = |layout: &HeaderLayout, rect: Rect| {
             let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
             layout.part_at(x as f32, y as f32)

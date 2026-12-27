@@ -363,7 +363,7 @@ impl Batcher<'_> {
                 ink: CodeInk::Block,
                 ..
             } => self.code_glyph_gamma,
-            FaceKey::Code { .. } | FaceKey::Prose { .. } => 0.0,
+            FaceKey::Code { .. } | FaceKey::Prose { .. } | FaceKey::Ui { .. } => 0.0,
         };
         // The ink class picked the gamma; the raster is the same either way, so the
         // glyph cache sees one key per face and size.
@@ -1336,12 +1336,10 @@ mod tests {
             clusters <= 1,
             "only the emoji is recorded, not {clusters} clusters"
         );
-        if crate::platform::emoji::EmojiFont::open().is_some() {
-            assert!(
-                f.vertices.iter().any(|v| v.mode == MODE_EMOJI),
-                "the emoji still draws in color"
-            );
-        }
+        assert!(
+            f.vertices.iter().any(|v| v.mode == MODE_EMOJI),
+            "the emoji still draws in color"
+        );
     }
 
     #[test]

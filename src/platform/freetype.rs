@@ -19,58 +19,65 @@ use core::ptr::{self, NonNull};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::fmt;
 use std::hash::Hash;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::platform::emoji::{ColorGlyph, EmojiFont, wants_emoji};
+use crate::platform::emoji::{ColorGlyph, EmojiFont, has_color_strikes, wants_emoji};
 use crate::platform::error::{Error, Result};
 use crate::platform::fontconfig::{self, FontFile};
 
-/// A font family resolved to one face per style.
+/// A font family resolved to its files.
 ///
-/// Missing cuts and cuts substituted from another family use the regular face. Each
-/// [`FontFile`] retains collection and variable instance indices selected by fontconfig.
+/// Each [`FontFile`] retains the collection or variable instance index fontconfig
+/// selected. A style the family has no cut of its own for is None and draws in the
+/// regular face.
 #[derive(Clone, Debug)]
 pub struct FontFamily {
     pub regular: FontFile,
-    pub bold: FontFile,
-    pub italic: FontFile,
-    pub bold_italic: FontFile,
-    matched_families: Vec<String>,
+    pub bold: Option<FontFile>,
+    pub italic: Option<FontFile>,
+    pub bold_italic: Option<FontFile>,
+    /// The names fontconfig gives the family, never empty for a real font.
+    names: Vec<String>,
 }
 
 impl FontFamily {
-    /// Resolve a real or generic family name, querying each style independently.
-    ///
-    /// Missing cuts use the regular face. An uninstalled named family returns `None`.
+    /// Resolve a real or generic family name, querying each style independently. A named
+    /// family that is not installed or has no outlines returns `None`.
     pub fn resolve(name: &str) -> Option<Self> {
-        let regular = fontconfig::match_family(name, FontStyle::Regular)?;
-        let mut family = Self {
-            bold: regular.file.clone(),
-            italic: regular.file.clone(),
-            bold_italic: regular.file.clone(),
-            regular: regular.file,
-            matched_families: regular.families,
+        let regular = text_match(name, FontStyle::Regular)?;
+        let (regular, names) = (regular.file, regular.families);
+        let cut = |style| {
+            text_match(name, style)
+                .and_then(|matched| style_file_in_family(matched, &names))
+                .filter(|file| *file != regular)
         };
-        family.bold = family
-            .resolve_style(name, FontStyle::Bold)
-            .unwrap_or_else(|| family.regular.clone());
-        family.italic = family
-            .resolve_style(name, FontStyle::Italic)
-            .unwrap_or_else(|| family.regular.clone());
-        family.bold_italic = family
-            .resolve_style(name, FontStyle::BoldItalic)
-            .unwrap_or_else(|| family.regular.clone());
-        Some(family)
+        let (bold, italic, bold_italic) = (
+            cut(FontStyle::Bold),
+            cut(FontStyle::Italic),
+            cut(FontStyle::BoldItalic),
+        );
+        Some(Self {
+            regular,
+            bold,
+            italic,
+            bold_italic,
+            names,
+        })
     }
 
-    /// Resolve a style only when fontconfig keeps it in this family.
-    fn resolve_style(&self, name: &str, style: FontStyle) -> Option<FontFile> {
-        let matched = fontconfig::match_family(name, style)?;
-        style_file_in_family(matched, &self.matched_families)
+    /// The name fontconfig ranks this family's fallback fonts by.
+    fn fallback_name(&self) -> &str {
+        self.names.first().map_or("sans-serif", String::as_str)
     }
+}
+
+/// The font of a family in style, if it has the outlines text of any size needs.
+fn text_match(name: &str, style: FontStyle) -> Option<fontconfig::FamilyMatch> {
+    fontconfig::match_family(name, style).filter(|matched| matched.outline)
 }
 
 /// Keep a style match only when it shares a family name with the regular face.
@@ -89,59 +96,62 @@ fn style_file_in_family(
         .then_some(matched.file)
 }
 
-/// Which fonts the editor opens, as family names fontconfig resolves on this machine:
-/// an ordered list of prose family candidates, an ordered list of code family
-/// candidates, and an ordered fallback chain for scalars the chosen family cannot draw.
-/// The first installed prose family is used; the first installed code family whose
-/// regular file differs from the prose one renders code, else code shares the prose
-/// face; the fallback chain is consulted glyph by glyph (see [`Fonts::glyph_face`]) for
-/// a character the prose or code face lacks. A list ending in a generic alias
-/// (`sans-serif`, `monospace`) resolves on any machine with a font at all. The concrete
-/// selection is the app's to supply: its `Default` impl lives with the app config,
-/// keeping this portable layer free of the app's own fonts.
+/// Which fonts the app opens, as family names fontconfig resolves on this machine.
+///
+/// The first installed family of a list is used, and with none installed the role's
+/// generic alias stands in. The `Default` impl lives with the app config, so this layer
+/// names no fonts of its own.
 #[derive(Clone, Debug)]
 pub struct FontConfig {
+    /// The text of a document.
     pub families: Vec<String>,
+    /// The interface around it.
+    pub ui: Vec<String>,
+    /// Code in a document. A family that resolves to the file of the text shares its face.
     pub code: Vec<String>,
-    /// Families consulted, in order, at regular weight for a scalar the prose or code
-    /// face has no glyph for: a symbols/icon font (Nerd Font and Powerline glyphs live
-    /// in the private-use area, which text families do not carry) or a wider-coverage
-    /// Unicode fallback. Only installed families open; an empty list means no fallback
-    /// (a missing glyph renders as the `.notdef` tofu box).
+    /// Families asked in order for a character the chosen face lacks, ahead of the fonts
+    /// fontconfig finds: symbol fonts, whose private-use icons mean nothing in any other.
+    /// One that is not installed is passed over.
     pub fallback: Vec<String>,
+    /// Color emoji. Only a font with bitmap strikes counts as installed.
+    pub emoji: Vec<String>,
 }
 
-impl FontConfig {
-    /// The first prose family installed on this machine.
-    fn default_family(&self) -> Result<FontFamily> {
-        self.families
-            .iter()
-            .find_map(|name| FontFamily::resolve(name))
-            .ok_or_else(|| {
-                Error::msg(format!(
-                    "no usable font family: fontconfig resolves none of {:?}",
-                    self.families
-                ))
-            })
-    }
+/// A role none of whose configured families can be used, and the generic alias that
+/// stands in for them, if it names a font that can.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unmet {
+    pub names: Vec<String>,
+    pub stand_in: Option<&'static str>,
+}
 
-    /// The first installed code family whose regular file differs from the prose
-    /// family's, or `None` if none is. A `None` leaves code sharing the prose face:
-    /// still readable, just without the visual distinction.
-    fn code_regular(&self, prose: &FontFamily) -> Option<FontFile> {
-        self.code
-            .iter()
-            .filter_map(|name| fontconfig::font_for_family(name, FontStyle::Regular))
-            .find(|file| *file != prose.regular)
+impl fmt::Display for Unmet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "none of the fonts {:?} can be used", self.names)?;
+        match self.stand_in {
+            Some(generic) => write!(f, ", using {generic}"),
+            None => write!(f, ", nor any other in their place"),
+        }
     }
+}
 
-    /// The installed fallback families' regular files, in order.
-    fn fallback_files(&self) -> Vec<FontFile> {
-        self.fallback
-            .iter()
-            .filter_map(|name| fontconfig::font_for_family(name, FontStyle::Regular))
-            .collect()
+/// The first of names that find resolves, else what it makes of generic, noted in
+/// unmet.
+fn first_installed<T>(
+    names: &[String],
+    generic: &'static str,
+    unmet: &mut Vec<Unmet>,
+    find: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    if let Some(found) = names.iter().find_map(|name| find(name)) {
+        return Some(found);
     }
+    let found = find(generic);
+    unmet.push(Unmet {
+        names: names.to_vec(),
+        stand_in: found.as_ref().map(|_| generic),
+    });
+    found
 }
 
 /// Which variant of the font family a run renders in. Body text and syntax
@@ -172,19 +182,22 @@ pub enum CodeInk {
 /// A self-contained description of which [`Face`] a run draws in, with no borrow
 /// of [`Fonts`]. The display list stores this (rather than a `&Face`) so a built
 /// frame outlives the borrow and can be diffed across frames; [`Fonts::face_for`]
-/// resolves it back to a face at paint time. The two arms mirror the two families
-/// [`Fonts`] holds: the prose family at a style, and the distinct code family.
+/// resolves it back to a face at paint time. Each arm is one of the families
+/// [`Fonts`] holds: the text of a document, its code, and the interface.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FaceKey {
     Prose { size: u32, style: FontStyle },
     Code { size: u32, ink: CodeInk },
+    Ui { size: u32, style: FontStyle },
 }
 
 impl FaceKey {
-    /// The pixel size this face is drawn at, carried by both arms.
+    /// The pixel size this face is drawn at, carried by every arm.
     pub fn size(self) -> u32 {
         match self {
-            FaceKey::Prose { size, .. } | FaceKey::Code { size, .. } => size,
+            FaceKey::Prose { size, .. } | FaceKey::Code { size, .. } | FaceKey::Ui { size, .. } => {
+                size
+            }
         }
     }
 
@@ -197,7 +210,7 @@ impl FaceKey {
                 size,
                 ink: CodeInk::Inline,
             },
-            prose => prose,
+            other => other,
         }
     }
 }
@@ -225,6 +238,8 @@ pub(crate) const FT_LOAD_COLOR: i32 = 1 << 20;
 /// One coverage byte per pixel: the only mode whose row width in bytes equals
 /// its pixel width (FT_PIXEL_MODE_GRAY).
 const FT_PIXEL_MODE_GRAY: u8 = 2;
+/// The font has color glyphs.
+const FT_FACE_FLAG_COLOR: c_long = 1 << 14;
 /// Four bytes per pixel, blue-green-red-alpha, premultiplied: what a CBDT color
 /// strike decodes to (FT_PIXEL_MODE_BGRA).
 pub(crate) const FT_PIXEL_MODE_BGRA: u8 = 7;
@@ -504,7 +519,7 @@ pub(super) fn remember<K: Eq + Hash, V>(cache: &mut HashMap<K, V>, key: K, value
 }
 
 /// The fonts fontconfig finds for characters no configured face has, in its
-/// fallback order for the prose family. The choice for a character depends only on
+/// fallback order for one family. The choice for a character depends only on
 /// that order, so measuring and drawing pick the same face, and so does every
 /// thread's own Fonts.
 pub(crate) struct SystemFallback {
@@ -548,7 +563,7 @@ impl SystemFallback {
             return face.clone();
         }
         let face = (self.fonts().and_then(|fonts| fonts.file(at)))
-            .and_then(|file| open_variant(&file, size, None, &[], None))
+            .and_then(|file| open_face(&file, size, None, &[], None).ok())
             .map(Rc::new);
         self.faces.borrow_mut().insert((at, size), face.clone());
         face
@@ -561,8 +576,8 @@ impl Face {
     /// family's variants per size itself.
     #[cfg(test)]
     pub fn open_default(pixel_size: u32) -> Result<Self> {
-        let config = FontConfig::default();
-        let face = Self::from_file(&config.default_family()?.regular)?;
+        let (selection, _) = FontSelection::resolve(&FontConfig::default(), 1.0)?;
+        let face = Self::from_file(&selection.prose.regular)?;
         face.set_pixel_size(pixel_size)?;
         Ok(face)
     }
@@ -802,13 +817,16 @@ impl Face {
         self.face.as_ptr()
     }
 
-    /// Select the face's first fixed bitmap strike and return its nominal pixel
-    /// size, or `None` when the face has none (an outline font). Only the emoji
+    /// Select the first bitmap strike of a color font and return its nominal pixel
+    /// size, or `None` for a font without color or without strikes. Only the emoji
     /// font uses strikes; outline faces size with [`Self::set_pixel_size`].
-    pub(crate) fn select_first_strike(&self) -> Option<f32> {
-        // SAFETY: face is valid; num_fixed_sizes is a plain field read.
-        let strikes = unsafe { (*self.face.as_ptr()).num_fixed_sizes };
-        if strikes <= 0 {
+    pub(crate) fn select_color_strike(&self) -> Option<f32> {
+        // SAFETY: face is valid; both are plain field reads.
+        let (flags, strikes) = unsafe {
+            let face = self.face.as_ptr();
+            ((*face).face_flags, (*face).num_fixed_sizes)
+        };
+        if flags & FT_FACE_FLAG_COLOR == 0 || strikes <= 0 {
             return None;
         }
         // SAFETY: strike 0 exists (checked above); the call selects it.
@@ -863,154 +881,232 @@ impl Drop for Face {
     }
 }
 
-/// The faces for one pixel size: the regular face (always present) plus any
-/// bold/italic/bold-italic variants the family ships, the distinct code face (if
-/// a separate code family is installed), and the cached line metrics. Metrics
-/// come from the regular face only, so emphasis or code selects a different glyph
-/// set without ever changing line height.
-struct SizedFaces {
+/// One family's faces at one pixel size. The metrics come from the regular face alone,
+/// so a style selects other glyphs and never another line height.
+struct FamilyFaces {
     size: u32,
     regular: Face,
     bold: Option<Face>,
     italic: Option<Face>,
     bold_italic: Option<Face>,
-    /// The code family's regular face at this size, or `None` when no distinct
-    /// code family is installed (code then falls back to `regular`).
-    code: Option<Face>,
     metrics: Metrics,
 }
 
-/// A set of [`Face`]s at different pixel sizes and styles, so a document can mix
-/// body text, larger headings, and inline emphasis. Each distinct size opens the
-/// family's regular face plus whatever variant files exist; the first size opened is
-/// the fallback for any size that was not requested, and a missing variant falls back
-/// to the regular face, so a lookup can never fail and never panics.
+impl FamilyFaces {
+    /// The face for style, or the regular one when the family lacks that cut.
+    fn face(&self, style: FontStyle) -> &Face {
+        match style {
+            FontStyle::Regular => None,
+            FontStyle::Bold => self.bold.as_ref(),
+            FontStyle::Italic => self.italic.as_ref(),
+            FontStyle::BoldItalic => self.bold_italic.as_ref(),
+        }
+        .unwrap_or(&self.regular)
+    }
+}
+
+/// The faces a document's text draws in at one pixel size.
+struct TextFaces {
+    prose: FamilyFaces,
+    /// The code family's regular face, or None when code shares the prose face.
+    code: Option<Face>,
+}
+
+/// The pixel sizes to open faces at: those of a document's text, and those of the
+/// interface around it.
+#[derive(Clone, Debug, Default)]
+pub struct FontSizes {
+    pub text: Vec<u32>,
+    pub ui: Vec<u32>,
+}
+
+/// A set of [`Face`]s at different pixel sizes and styles, so a document can mix body
+/// text, larger headings and emphasis beside an interface in its own family. A size
+/// that was not opened draws at the first one that was, and a missing style in the
+/// regular face, so a lookup can never fail and never panics.
 pub struct Fonts {
-    sized: Vec<SizedFaces>,
+    text: Vec<TextFaces>,
+    ui: Vec<FamilyFaces>,
     selection: FontSelection,
 }
 
 /// The font files a Fonts opens and the line spacing it lays out at, resolved
-/// once through fontconfig. Plain data, so a layout worker thread can open its
-/// own Fonts on exactly the editor's selection.
+/// once through fontconfig. Plain data, so a new size opens without asking fontconfig
+/// again, and a layout worker thread opens its own Fonts on exactly the editor's
+/// selection.
 #[derive(Clone, Debug)]
 pub struct FontSelection {
-    /// The prose family's name, which fontconfig's fallback order is sorted by.
-    family: String,
-    regular: FontFile,
-    /// A style's own file, or None when it resolved to the regular file and
-    /// draws in the regular face.
-    bold: Option<FontFile>,
-    italic: Option<FontFile>,
-    bold_italic: Option<FontFile>,
+    prose: FontFamily,
+    ui: FontFamily,
     code: Option<FontFile>,
     fallback: Vec<FontFile>,
+    emoji: Option<FontFile>,
     line_height_scale: f32,
 }
 
 impl FontSelection {
-    /// Resolve config's prose, code and fallback families through fontconfig.
-    pub fn resolve(config: &FontConfig, line_height_scale: f32) -> Result<Self> {
-        let family = config.default_family()?;
-        let own_cut = |file: &FontFile| (*file != family.regular).then_some(file.clone());
-        let (bold, italic, bold_italic) = (
-            own_cut(&family.bold),
-            own_cut(&family.italic),
-            own_cut(&family.bold_italic),
-        );
-        Ok(Self {
-            code: config.code_regular(&family),
-            fallback: config.fallback_files(),
-            family: (family.matched_families.first())
-                .map_or("sans-serif", String::as_str)
-                .to_string(),
-            regular: family.regular,
-            bold,
-            italic,
-            bold_italic,
+    /// Resolve every role of config through fontconfig, with the roles that had to
+    /// settle for their generic alias. An error only on a machine with no fonts.
+    pub fn resolve(config: &FontConfig, line_height_scale: f32) -> Result<(Self, Vec<Unmet>)> {
+        let mut unmet = Vec::new();
+        let text = |name: &str| text_match(name, FontStyle::Regular).map(|m| m.file);
+        let family = FontFamily::resolve;
+        let prose = first_installed(&config.families, "sans-serif", &mut unmet, family)
+            .ok_or_else(|| Error::msg("fontconfig finds no font on this machine"))?;
+        let ui = if config.ui == config.families {
+            prose.clone()
+        } else {
+            first_installed(&config.ui, "sans-serif", &mut unmet, family)
+                .unwrap_or_else(|| prose.clone())
+        };
+        let code = first_installed(&config.code, "monospace", &mut unmet, text)
+            .filter(|file| *file != prose.regular);
+        let emoji = first_installed(&config.emoji, "emoji", &mut unmet, |name| {
+            fontconfig::font_for_family(name, FontStyle::Regular).filter(has_color_strikes)
+        });
+        let selection = Self {
+            fallback: config.fallback.iter().filter_map(|n| text(n)).collect(),
+            prose,
+            ui,
+            code,
+            emoji,
             line_height_scale,
+        };
+        Ok((selection, unmet))
+    }
+}
+
+/// What the faces of one Fonts share while they open.
+struct Opener<'a> {
+    selection: &'a FontSelection,
+    emoji: Option<Rc<EmojiFont>>,
+}
+
+impl Opener<'_> {
+    /// The pinned fallback faces at size. They get no emoji font, since they never
+    /// route a color cluster.
+    fn fallback(&self, size: u32) -> Vec<Rc<Face>> {
+        self.selection
+            .fallback
+            .iter()
+            .filter_map(|file| open_face(file, size, None, &[], None).ok().map(Rc::new))
+            .collect()
+    }
+
+    fn face(
+        &self,
+        file: &FontFile,
+        size: u32,
+        fallback: &[Rc<Face>],
+        system: &Rc<SystemFallback>,
+    ) -> Result<Face> {
+        open_face(file, size, self.emoji.as_ref(), fallback, Some(system))
+    }
+
+    /// Open family at size. The line box is the line-height scale times the size, and
+    /// never less than the font's own line height, so lines cannot overlap. What it adds
+    /// sits below the descent.
+    fn family(
+        &self,
+        family: &FontFamily,
+        size: u32,
+        fallback: &[Rc<Face>],
+        system: &Rc<SystemFallback>,
+    ) -> Result<FamilyFaces> {
+        let cut = |file: &Option<FontFile>| self.face(file.as_ref()?, size, fallback, system).ok();
+        let regular = self.face(&family.regular, size, fallback, system)?;
+        let mut metrics = regular.metrics();
+        let target = (self.selection.line_height_scale * size as f32).round() as i32;
+        metrics.line_height = metrics.line_height.max(target);
+        Ok(FamilyFaces {
+            size,
+            regular,
+            bold: cut(&family.bold),
+            italic: cut(&family.italic),
+            bold_italic: cut(&family.bold_italic),
+            metrics,
         })
     }
 }
 
+/// The nonzero sizes, each once, in order.
+fn distinct(sizes: &[u32]) -> impl Iterator<Item = u32> {
+    sizes
+        .iter()
+        .enumerate()
+        .filter(|&(i, size)| *size != 0 && !sizes[..i].contains(size))
+        .map(|(_, &size)| size)
+}
+
 impl Fonts {
-    /// Open the default font selection at each of `sizes`, with the font's own
-    /// line height (a scale of 1.0, no extra leading). A convenience over
-    /// [`Self::with_config`] using [`FontConfig::default`]; tests and the perf
-    /// harness use it, while the editor threads its own config through
-    /// [`Self::with_config`].
-    #[cfg(any(test, feature = "dev"))]
+    /// Open the default fonts for text and interface alike at each of sizes, with the
+    /// font's own line height.
+    #[cfg(test)]
     pub fn new(sizes: &[u32]) -> Result<Self> {
         Self::with_config(&FontConfig::default(), sizes, 1.0)
     }
 
-    /// Resolve config through fontconfig and open it at each of sizes, as
-    /// Self::open does.
-    pub fn with_config(config: &FontConfig, sizes: &[u32], line_height_scale: f32) -> Result<Self> {
-        Self::open(FontSelection::resolve(config, line_height_scale)?, sizes)
+    /// Open the default fonts at sizes, as the app does.
+    #[cfg(test)]
+    pub fn at(sizes: &FontSizes) -> Result<Self> {
+        let (selection, _) = FontSelection::resolve(&FontConfig::default(), 1.0)?;
+        Self::open(selection, sizes)
     }
 
-    /// Open selection's prose family and code face at each of sizes (zeros and
-    /// duplicates skipped), loading every available style per size. Each size's
-    /// line box is grown to at least the selection's line-height scale times the
-    /// size (the CSS line-height model), never below the font's own line height,
-    /// so lines can be spaced out without overlapping. At least one nonzero size
-    /// is required; the first opened becomes the fallback.
-    pub fn open(selection: FontSelection, sizes: &[u32]) -> Result<Self> {
-        let FontSelection {
-            family,
-            regular: regular_file,
-            bold,
-            italic,
-            bold_italic,
-            code,
-            fallback: fallback_files,
-            line_height_scale,
-        } = &selection;
-        let emoji = EmojiFont::open().map(Rc::new);
-        let system = Rc::new(SystemFallback::new(family.clone()));
-        let mut sized: Vec<SizedFaces> = Vec::new();
-        for &size in sizes {
-            if size == 0 || sized.iter().any(|s| s.size == size) {
-                continue;
-            }
-            // The chain opens first: every face at this size carries it, so each can
-            // resolve a scalar it lacks on its own. A fallback face gets no emoji
-            // font, since it never routes a color cluster.
-            let fallback: Vec<Rc<Face>> = fallback_files
-                .iter()
-                .filter_map(|file| open_variant(file, size, None, &[], None).map(Rc::new))
-                .collect();
-            let variant = |file: &Option<FontFile>| {
-                open_variant(
-                    file.as_ref()?,
-                    size,
-                    emoji.as_ref(),
-                    &fallback,
-                    Some(&system),
-                )
-            };
-            let regular = open_face(regular_file, size, emoji.as_ref(), &fallback, Some(&system))?;
-            let mut metrics = regular.metrics();
-            // Grow the line box to the requested multiple of the size, keeping
-            // the font's own line height as the floor so lines never overlap.
-            // Ascent and descent stay the glyph metrics; the extra sits below.
-            let target = (line_height_scale * size as f32).round() as i32;
-            metrics.line_height = metrics.line_height.max(target);
-            sized.push(SizedFaces {
-                size,
-                regular,
-                bold: variant(bold),
-                italic: variant(italic),
-                bold_italic: variant(bold_italic),
-                code: variant(code),
-                metrics,
+    /// Resolve config through fontconfig and open it for text and interface alike at
+    /// each of sizes.
+    #[cfg(any(test, feature = "dev"))]
+    pub fn with_config(config: &FontConfig, sizes: &[u32], line_height_scale: f32) -> Result<Self> {
+        let (selection, _) = FontSelection::resolve(config, line_height_scale)?;
+        let sizes = FontSizes {
+            text: sizes.to_vec(),
+            ui: sizes.to_vec(),
+        };
+        Self::open(selection, &sizes)
+    }
+
+    /// Open selection at each of sizes, zeros and duplicates skipped. Text needs at
+    /// least one size. The interface may have none, for a thread that only lays text
+    /// out, and then draws in the text's faces.
+    pub fn open(selection: FontSelection, sizes: &FontSizes) -> Result<Self> {
+        let opener = Opener {
+            selection: &selection,
+            emoji: selection
+                .emoji
+                .as_ref()
+                .and_then(EmojiFont::open)
+                .map(Rc::new),
+        };
+        let (prose_name, ui_name) = (
+            selection.prose.fallback_name(),
+            selection.ui.fallback_name(),
+        );
+        let system = Rc::new(SystemFallback::new(prose_name.to_string()));
+        let ui_system = if ui_name == prose_name {
+            Rc::clone(&system)
+        } else {
+            Rc::new(SystemFallback::new(ui_name.to_string()))
+        };
+        let mut text = Vec::new();
+        for size in distinct(&sizes.text) {
+            let fallback = opener.fallback(size);
+            text.push(TextFaces {
+                prose: opener.family(&selection.prose, size, &fallback, &system)?,
+                code: (selection.code.as_ref())
+                    .and_then(|file| opener.face(file, size, &fallback, &system).ok()),
             });
         }
-        if sized.is_empty() {
+        if text.is_empty() {
             return Err(Error::msg("opening fonts needs at least one nonzero size"));
         }
-        Ok(Self { sized, selection })
+        let ui = distinct(&sizes.ui)
+            .map(|size| opener.family(&selection.ui, size, &opener.fallback(size), &ui_system))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            text,
+            ui,
+            selection,
+        })
     }
 
     /// The selection these fonts were opened from, to open the same fonts on
@@ -1019,46 +1115,58 @@ impl Fonts {
         &self.selection
     }
 
-    /// The entry for `size`, or the fallback (first opened) if `size` is unknown.
-    fn entry(&self, size: u32) -> &SizedFaces {
-        // `sized` is never empty (Fonts::open errors otherwise), so the `[0]`
-        // fallback for an unknown size cannot panic.
-        debug_assert!(!self.sized.is_empty());
-        self.sized
+    /// The text faces at size, or the first opened ones if size is unknown.
+    fn text(&self, size: u32) -> &TextFaces {
+        // Fonts::open refuses an empty set, so the first entry exists.
+        self.text
             .iter()
-            .find(|s| s.size == size)
-            .unwrap_or(&self.sized[0])
+            .find(|faces| faces.prose.size == size)
+            .unwrap_or(&self.text[0])
     }
 
-    /// The face for `size` in `style`, falling back to the regular face when the
-    /// family lacks that variant and to the first opened size when `size` was not
-    /// opened. Never fails, never panics.
+    /// The interface faces at size, or the first opened ones if size is unknown.
+    fn interface(&self, size: u32) -> &FamilyFaces {
+        self.ui
+            .iter()
+            .find(|faces| faces.size == size)
+            .or(self.ui.first())
+            .unwrap_or_else(|| &self.text(size).prose)
+    }
+
+    /// The face a document's text draws in at size in style.
     pub fn face(&self, size: u32, style: FontStyle) -> &Face {
-        let entry = self.entry(size);
-        match style {
-            FontStyle::Regular => &entry.regular,
-            FontStyle::Bold => entry.bold.as_ref().unwrap_or(&entry.regular),
-            FontStyle::Italic => entry.italic.as_ref().unwrap_or(&entry.regular),
-            FontStyle::BoldItalic => entry.bold_italic.as_ref().unwrap_or(&entry.regular),
-        }
+        self.text(size).prose.face(style)
     }
 
-    /// The code face for `size`: the distinct code family's regular face, or the
-    /// prose regular face when no code family is installed (or `size` was not
-    /// opened). Code never renders bold or italic, so there is only the one face.
-    /// Never fails, never panics.
+    /// The face the interface draws in at size in style.
+    pub fn ui_face(&self, size: u32, style: FontStyle) -> &Face {
+        self.interface(size).face(style)
+    }
+
+    /// The code face for size: the code family's regular face, or the prose regular
+    /// face when the two families are one. Code never renders bold or italic.
     pub fn code_face(&self, size: u32) -> &Face {
-        let entry = self.entry(size);
-        entry.code.as_ref().unwrap_or(&entry.regular)
+        let faces = self.text(size);
+        faces.code.as_ref().unwrap_or(&faces.prose.regular)
     }
 
     /// Resolve a [`FaceKey`] to its face, the inverse of the key a run records.
-    /// Routes to [`Self::face`] or [`Self::code_face`], so it inherits their
-    /// fallbacks and never panics.
     pub fn face_for(&self, key: FaceKey) -> &Face {
         match key {
             FaceKey::Prose { size, style } => self.face(size, style),
             FaceKey::Code { size, .. } => self.code_face(size),
+            FaceKey::Ui { size, style } => self.ui_face(size, style),
+        }
+    }
+
+    /// Whether key names a size that was opened, so it draws at that size.
+    #[cfg(test)]
+    pub(crate) fn has_size(&self, key: FaceKey) -> bool {
+        match key {
+            FaceKey::Prose { size, .. } | FaceKey::Code { size, .. } => {
+                self.text.iter().any(|faces| faces.prose.size == size)
+            }
+            FaceKey::Ui { size, .. } => self.ui.iter().any(|faces| faces.size == size),
         }
     }
 
@@ -1070,16 +1178,19 @@ impl Fonts {
     ///
     /// Emoji never arrive here: a color cluster is resolved through the emoji cluster
     /// path before any scalar is drawn. The GPU batcher caches the resolved raster by
-    /// `(key, ch)`, so this runs once per new glyph, never per frame. With an empty
-    /// [`FontConfig::fallback`] the chain is empty and this always returns the keyed
-    /// face.
+    /// `(key, ch)`, so this runs once per new glyph, never per frame.
     pub fn glyph_face(&self, key: FaceKey, ch: char) -> GlyphFace<'_> {
         self.face_for(key).glyph_face(ch)
     }
 
-    /// The metrics for `size`, or the fallback's metrics if `size` was not opened.
+    /// The metrics of a document's text at size.
     pub fn metrics(&self, size: u32) -> Metrics {
-        self.entry(size).metrics
+        self.text(size).prose.metrics
+    }
+
+    /// The metrics of the interface at size.
+    pub fn ui_metrics(&self, size: u32) -> Metrics {
+        self.interface(size).metrics
     }
 }
 
@@ -1098,19 +1209,6 @@ fn open_face(
     face.fallback = fallback.to_vec();
     face.system = system.cloned();
     Ok(face)
-}
-
-/// Open a style variant at `size`, or `None` if the file fails to load, leaving the
-/// caller to fall back to the regular face. Keeps a broken variant file from being a
-/// hard error.
-fn open_variant(
-    file: &FontFile,
-    size: u32,
-    emoji: Option<&Rc<EmojiFont>>,
-    fallback: &[Rc<Face>],
-    system: Option<&Rc<SystemFallback>>,
-) -> Option<Face> {
-    open_face(file, size, emoji, fallback, system).ok()
 }
 
 /// Copy a FreeType bitmap into a tightly packed top-down coverage buffer of
@@ -1290,6 +1388,7 @@ mod tests {
         let path = dir.join("strike.ttf");
         std::fs::write(&path, font_with_a_bitmap_strike()).unwrap();
         let face = Face::from_path_index(&path, 0).expect("the font opens");
+        assert!(face.select_color_strike().is_none(), "the strike is 1-bit");
         face.set_pixel_size(16).unwrap();
         assert!(face.rasterize('A').rows > 0, "'A' draws from its outline");
         assert_eq!(
@@ -1459,73 +1558,143 @@ mod tests {
         assert!(Fonts::new(&[0]).is_err());
     }
 
-    /// A config whose prose candidates are `names`, keeping the default code and
-    /// fallback lists.
-    fn config_of(names: &[&str]) -> FontConfig {
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// The default config with its text families replaced.
+    fn config_of(families: &[&str]) -> FontConfig {
         FontConfig {
-            families: names.iter().map(|n| (*n).to_string()).collect(),
+            families: names(families),
             ..FontConfig::default()
         }
     }
 
+    fn resolved(config: &FontConfig) -> (FontSelection, Vec<Unmet>) {
+        FontSelection::resolve(config, 1.0).expect("a machine with fonts")
+    }
+
+    fn file_of(name: &str) -> FontFile {
+        fontconfig::font_for_family(name, FontStyle::Regular).expect("the alias resolves")
+    }
+
     #[test]
     fn a_candidate_nobody_has_installed_falls_through_to_the_next() {
-        if fontconfig::font_for_family("monospace", FontStyle::Regular).is_none() {
-            eprintln!("no usable fontconfig in this environment; skipping");
-            return;
-        }
-        let family = config_of(&["NoSuchFamilyAtAll", "monospace"])
-            .default_family()
-            .expect("the alias answers where the named family could not");
-        assert!(family.regular.path.exists());
-        Face::from_file(&family.regular).expect("the face fontconfig named opens");
+        let (selection, unmet) = resolved(&config_of(&["NoSuchFamilyAtAll", "monospace"]));
+        assert_eq!(selection.prose.regular, file_of("monospace"));
+        assert_eq!(unmet, [], "one of the names was found");
+        Fonts::with_config(&config_of(&["NoSuchFamilyAtAll", "monospace"]), &[16], 1.0)
+            .expect("the face fontconfig named opens");
     }
 
     #[test]
     fn the_first_installed_candidate_wins() {
-        let (Some(sans), Some(mono)) = (
-            fontconfig::font_for_family("sans-serif", FontStyle::Regular),
-            fontconfig::font_for_family("monospace", FontStyle::Regular),
-        ) else {
-            return;
+        let (sans, mono) = (file_of("sans-serif"), file_of("monospace"));
+        assert_ne!(sans, mono, "the test needs two fonts");
+        let first = |list: &[&str]| resolved(&config_of(list)).0.prose.regular;
+        assert_eq!(first(&["sans-serif", "monospace"]), sans);
+        assert_eq!(first(&["monospace", "sans-serif"]), mono);
+    }
+
+    #[test]
+    fn a_role_with_nothing_installed_takes_its_generic_and_says_so() {
+        // A color font of strikes alone is installed and opens at one size only.
+        let missing = names(&["NoSuchFamilyAtAll", "Noto Color Emoji"]);
+        let missing_ui = names(&["NoSuchInterfaceFont"]);
+        let (selection, unmet) = resolved(&FontConfig {
+            families: missing.clone(),
+            ui: missing_ui.clone(),
+            code: missing.clone(),
+            fallback: missing.clone(),
+            emoji: FontConfig::default().emoji,
+        });
+        assert_eq!(selection.prose.regular, file_of("sans-serif"));
+        assert_eq!(selection.ui.regular, file_of("sans-serif"));
+        assert_eq!(selection.code, Some(file_of("monospace")));
+        assert_eq!(selection.fallback, [], "a pinned font may be missing");
+        for size in [13, 16, 72] {
+            let sizes = FontSizes {
+                text: vec![size],
+                ui: vec![size],
+            };
+            Fonts::open(selection.clone(), &sizes).expect("fonts open at any size");
+        }
+        let generics: Vec<_> = unmet.iter().filter_map(|role| role.stand_in).collect();
+        assert_eq!(generics, ["sans-serif", "sans-serif", "monospace"]);
+        let asked: Vec<_> = unmet.iter().map(|role| &role.names).collect();
+        assert_eq!(asked, [&missing, &missing_ui, &missing]);
+        assert!(unmet[0].to_string().contains("NoSuchFamilyAtAll"));
+    }
+
+    #[test]
+    fn a_font_with_no_strikes_is_passed_over_for_emoji() {
+        let (selection, unmet) = resolved(&FontConfig {
+            emoji: names(&["sans-serif", "emoji", "Noto Color Emoji"]),
+            ..FontConfig::default()
+        });
+        assert_eq!(unmet, []);
+        assert_ne!(selection.emoji, Some(file_of("sans-serif")));
+        let fonts = Fonts::open(
+            selection,
+            &FontSizes {
+                text: vec![16],
+                ui: vec![16],
+            },
+        )
+        .expect("fonts open");
+        for face in [
+            fonts.face(16, FontStyle::Regular),
+            fonts.ui_face(16, FontStyle::Bold),
+        ] {
+            assert!(face.rasterize_cluster("😀").is_some());
+        }
+    }
+
+    #[test]
+    fn code_shares_the_text_face_when_both_name_one_font() {
+        let (selection, _) = resolved(&config_of(&["monospace"]));
+        assert_eq!(selection.code, None);
+        let fonts = Fonts::with_config(&config_of(&["monospace"]), &[16], 1.0).expect("fonts open");
+        assert!(std::ptr::eq(
+            fonts.code_face(16),
+            fonts.face(16, FontStyle::Regular)
+        ));
+    }
+
+    #[test]
+    fn the_interface_draws_in_its_own_family_at_its_own_sizes() {
+        let config = FontConfig {
+            families: names(&["monospace"]),
+            ui: names(&["sans-serif"]),
+            ..FontConfig::default()
         };
-        if sans == mono {
-            return;
-        }
-        let first = config_of(&["sans-serif", "monospace"])
-            .default_family()
-            .expect("resolves")
-            .regular;
-        assert_eq!(first, sans, "the leading candidate is the one used");
-        let second = config_of(&["monospace", "sans-serif"])
-            .default_family()
-            .expect("resolves")
-            .regular;
-        assert_eq!(second, mono, "and order is the only thing that decides it");
-    }
+        let (selection, _) = resolved(&config);
+        let sizes = FontSizes {
+            text: vec![20],
+            ui: vec![12, 14],
+        };
+        let fonts = Fonts::open(selection.clone(), &sizes).expect("fonts open");
+        let mono = fonts.face(20, FontStyle::Regular);
+        assert_eq!(mono.advance('i'), mono.advance('W'));
+        let ui = fonts.ui_face(12, FontStyle::Regular);
+        assert_ne!(ui.advance('i'), ui.advance('W'));
+        assert!(ui.advance('W') < fonts.ui_face(14, FontStyle::Regular).advance('W'));
+        assert!(fonts.ui_metrics(12).line_height < fonts.ui_metrics(14).line_height);
+        // A size only the text was opened at draws at the interface's first.
+        assert!(std::ptr::eq(fonts.ui_face(20, FontStyle::Regular), ui));
 
-    #[test]
-    fn a_config_naming_nothing_installed_is_an_error_not_a_panic() {
-        let err = config_of(&["NoSuchFamilyAtAll", "NorThisOne"])
-            .default_family()
-            .expect_err("nothing resolves");
-        assert!(
-            format!("{err}").contains("NoSuchFamilyAtAll"),
-            "the error names what was asked for: {err}"
-        );
-    }
-
-    #[test]
-    fn fonts_build_from_the_generic_alias_alone() {
-        if fontconfig::font_for_family("monospace", FontStyle::Regular).is_none() {
-            return;
-        }
-        let fonts = Fonts::with_config(&config_of(&["NoSuchFamilyAtAll", "monospace"]), &[16], 1.0)
-            .expect("fonts open");
-        assert!(
-            fonts.face(16, FontStyle::Regular).metrics().line_height > 0,
-            "a face opened from the alias has real metrics"
-        );
+        // A layout worker opens none, and still gets a face.
+        let text_only = FontSizes {
+            text: vec![20],
+            ui: Vec::new(),
+        };
+        let fonts = Fonts::open(selection.clone(), &text_only).expect("fonts open");
+        assert!(fonts.ui_face(12, FontStyle::Regular).advance('W') > 0.0);
+        let none = FontSizes {
+            text: vec![0],
+            ui: vec![12],
+        };
+        assert!(Fonts::open(selection, &none).is_err(), "text needs a size");
     }
 
     #[test]
@@ -1538,6 +1707,7 @@ mod tests {
         let same_family = fontconfig::FamilyMatch {
             file: expected.clone(),
             families: vec!["localized body face".to_string()],
+            outline: true,
         };
         assert_eq!(style_file_in_family(same_family, &selected), Some(expected));
 
@@ -1547,48 +1717,40 @@ mod tests {
                 index: 0,
             },
             families: vec!["Foreign Face".to_string()],
+            outline: true,
         };
         assert_eq!(style_file_in_family(foreign, &selected), None);
     }
 
     #[test]
-    fn a_resolved_family_carries_a_cut_for_every_style() {
-        let Some(family) = FontFamily::resolve("monospace") else {
-            return;
-        };
-        for file in [
-            &family.regular,
-            &family.bold,
-            &family.italic,
-            &family.bold_italic,
-        ] {
-            assert!(file.path.exists(), "{} is missing", file.path.display());
-        }
-    }
-
-    #[test]
     fn each_style_draws_from_its_own_cut_or_the_regular_face() {
-        // A style that resolved to the regular file has no cut of its own and draws in
-        // the regular face; one with its own file must draw from it, or bold text would
-        // quietly render at the regular weight.
-        let config = FontConfig::default();
-        let Ok(family) = config.default_family() else {
-            return;
-        };
-        let fonts = Fonts::with_config(&config, &[16], 1.0).expect("fonts open");
-        let regular = fonts.face(16, FontStyle::Regular);
+        // A style with its own file must draw from it, or bold text would quietly render
+        // at the regular weight.
+        let (selection, _) = resolved(&FontConfig::default());
+        let family = selection.prose.clone();
+        let fonts = Fonts::open(
+            selection,
+            &FontSizes {
+                text: vec![16],
+                ui: vec![16],
+            },
+        )
+        .expect("fonts open");
         for (style, file) in [
             (FontStyle::Bold, &family.bold),
             (FontStyle::Italic, &family.italic),
             (FontStyle::BoldItalic, &family.bold_italic),
         ] {
-            let drawn_regular = std::ptr::eq(fonts.face(16, style), regular);
-            assert_eq!(
-                drawn_regular,
-                *file == family.regular,
-                "{style:?} resolved to {} but drawn_regular is {drawn_regular}",
-                file.path.display()
-            );
+            assert_ne!(file.as_ref(), Some(&family.regular));
+            for (drawn, regular) in [
+                (fonts.face(16, style), fonts.face(16, FontStyle::Regular)),
+                (
+                    fonts.ui_face(16, style),
+                    fonts.ui_face(16, FontStyle::Regular),
+                ),
+            ] {
+                assert_eq!(std::ptr::eq(drawn, regular), file.is_none(), "{style:?}");
+            }
         }
     }
 
@@ -1628,47 +1790,33 @@ mod tests {
     }
 
     #[test]
-    fn glyph_face_falls_back_for_a_nerd_font_icon() {
-        // U+F418 is the Nerd Font octicon "git-branch" (nf-oct-git_branch). It
-        // lives in the private-use area, so a plain text or monospace family never
-        // carries it: the config's fallback chain (a symbols font) must supply it
-        // or it renders as a blank / tofu box. With an empty fallback list the
-        // resolver simply returns the primary and the ink assertion is skipped;
-        // with a symbols font configured it inks.
+    fn an_icon_draws_from_the_symbol_font_pinned_for_it() {
+        // The Nerd Font git-branch icon, at a private-use code point other fonts fill
+        // with something else.
         const BRANCH: char = '\u{F418}';
+        let installed = ["Symbols Nerd Font", "Symbols Nerd Font Mono"]
+            .iter()
+            .any(|name| fontconfig::font_for_family(name, FontStyle::Regular).is_some());
+        if !installed {
+            eprintln!("bnknotes: no symbol font for the icons; skipping");
+            return;
+        }
         let fonts = Fonts::new(&[16]).expect("a default font");
-        let key = FaceKey::Prose {
-            size: 16,
-            style: FontStyle::Regular,
-        };
-
-        // A glyph the primary owns resolves to the primary itself, untouched, so
-        // the common path never walks the fallback chain.
-        let primary = fonts.face_for(key);
-        assert!(primary.has_scalar('A'));
-        assert!(std::ptr::eq(&*fonts.glyph_face(key, 'A'), primary));
-
-        // Resolving the icon never panics whether or not a fallback is present.
-        // When the primary lacks it but a fallback covers it, the resolved face
-        // must ink it: that inked raster is exactly the fix for the blank box.
-        let resolved = fonts.glyph_face(key, BRANCH);
-        if !primary.has_scalar(BRANCH) && resolved.has_scalar(BRANCH) {
-            let g = resolved.rasterize(BRANCH);
-            assert!(
-                g.coverage.iter().any(|&c| c > 0),
-                "the branch icon should ink from a fallback face"
-            );
+        let (size, style) = (16, FontStyle::Regular);
+        for key in [FaceKey::Prose { size, style }, FaceKey::Ui { size, style }] {
+            let primary = fonts.face_for(key);
+            // A glyph the primary owns never walks the fallback chain.
+            assert!(std::ptr::eq(&*fonts.glyph_face(key, 'A'), primary));
+            let drawn = fonts.glyph_face(key, BRANCH);
+            let pinned = primary.fallback.iter().any(|f| std::ptr::eq(&**f, &*drawn));
+            assert!(pinned, "{key:?}");
+            assert!(drawn.rasterize(BRANCH).coverage.iter().any(|&c| c > 0));
         }
     }
 
     #[test]
     fn glyph_face_falls_back_for_a_rightwards_arrow() {
-        // U+2192 (→) turns up in ordinary notes but the default text family does
-        // not carry it (Roboto here has ↑ and ↓ yet not → or ←), so it renders as
-        // tofu unless the fallback chain supplies it. Same shape as the nerd-font
-        // case, for a scalar prose actually uses; tolerant of a machine without the
-        // symbols fallback installed (the resolver returns the primary and the ink
-        // assertion is skipped).
+        // U+2192 (→) turns up in ordinary notes, and many text families lack it.
         const ARROW: char = '→';
         let fonts = Fonts::new(&[16]).expect("a default font");
         let key = FaceKey::Prose {
@@ -1747,7 +1895,9 @@ mod tests {
             style: FontStyle::Regular,
         };
         let primary = fonts.face_for(key);
-        let Some(system) = fontconfig::FallbackFonts::for_family(&fonts.selection().family) else {
+        let Some(system) =
+            fontconfig::FallbackFonts::for_family(fonts.selection().prose.fallback_name())
+        else {
             eprintln!("bnknotes: fontconfig cannot sort; skipping the system fallback test");
             return;
         };

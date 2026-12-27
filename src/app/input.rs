@@ -2112,7 +2112,7 @@ impl State {
             rect,
             corner,
             self.scale(),
-            self.note_sizes.body,
+            self.body_size,
         ))
     }
 

@@ -347,7 +347,7 @@ impl Palette {
         scale: Scale,
         window: (i32, i32),
     ) -> PaletteLayout {
-        let m = fonts.metrics(body_size);
+        let m = fonts.ui_metrics(body_size);
         let pad = scale.px(PALETTE_PAD);
         let text_h = m.ascent + m.descent;
         let field_h = text_h + 2 * scale.px(PALETTE_FIELD_VPAD);

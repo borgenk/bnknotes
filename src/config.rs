@@ -4,14 +4,19 @@
 //!
 //! The file is `$XDG_CONFIG_HOME/bnknotes/config` (else `~/.config/bnknotes/config`),
 //! in a line-based format: one `field value` per line, `#` comments and blank
-//! lines ignored, an unknown field skipped rather than refused so a config
-//! written for a later version still loads, and a repeating field accumulating.
-//! Four fields are read:
+//! lines ignored, and a repeating field accumulating:
 //!
 //! ```text
 //! # bnknotes config
 //! vault ~/notes
 //! vault ~/work/journal
+//! font Source Serif 4
+//! font serif
+//! ui_font Inter
+//! code_font Fira Code
+//! fallback_font Symbols Nerd Font
+//! emoji_font Noto Color Emoji
+//! font_size 16
 //! ai off
 //! ai provider codex
 //! primary_selection off
@@ -19,18 +24,20 @@
 //! ```
 //!
 //! Nothing here is fatal: a missing, oversized, or unreadable file leaves the
-//! defaults standing, because a bad config must never stop the editor opening.
+//! defaults standing, and a line that cannot be used is reported as a [`Problem`]
+//! while the rest apply, because a bad config must never stop the editor opening.
 //!
 //! The one write is the rail's "Save as vault", made on the state lane. It appends
 //! a [`vault_line`] to the file as it is on disk rather than re-encoding the config,
 //! so the comments, the ordering, and any field this version does not know all
 //! survive.
 //!
-//! This module also owns the [`Default`] for the portable [`FontConfig`] type:
-//! the concrete font families are this app's choice, so they live here rather than
-//! in the portable `platform/freetype.rs`, which stays free of app-specific fonts.
+//! This module also owns the [`Default`] for the portable [`FontConfig`] type,
+//! since which fonts to ask for is this app's choice.
 
 use std::ffi::OsStr;
+use std::fmt;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use crate::icon::{ChipPx, VaultIcon};
@@ -51,6 +58,16 @@ pub(crate) const CONFIG_MAX_BYTES: u64 = 64 * 1024;
 /// Most vaults the config can name. The rail draws them in one column, and the
 /// list is input-fed, so it is bounded on the way in rather than truncated after.
 pub(crate) const MAX_VAULTS: usize = 64;
+
+/// Most families one font list takes. Each costs fontconfig queries at startup.
+pub(crate) const MAX_FAMILIES: usize = 16;
+
+/// Most problems reported for one config, so a note saved over it does not flood the log.
+const MAX_PROBLEMS: usize = 20;
+
+/// The device-pixel sizes the interface's text can take, whether the display's scale or
+/// the user picks one.
+pub(crate) const FONT_SIZE_RANGE: RangeInclusive<u32> = 6..=72;
 
 /// A notes vault: a root directory the editor roots its file tree and every note
 /// reference (images, wikilink embeds) against. Its name is the last component of
@@ -235,19 +252,126 @@ pub fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Parse config text over the built-in defaults: a field the file does not name
-/// keeps the value [`Config::default`] gave it, so a config naming one thing does
-/// not blank the rest.
-pub(crate) fn parse(text: &str) -> Config {
-    let defaults = Config::default();
-    Config {
-        vaults: vaults(vault_paths(text)),
-        ai: ai_config(text),
-        primary_selection: switch(text, "primary_selection").unwrap_or(defaults.primary_selection),
-        folders_without_notes: switch(text, "folders_without_notes")
-            .unwrap_or(defaults.folders_without_notes),
-        ..defaults
+/// A config line that could not be used, by its number from 1, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub line: usize,
+    pub message: String,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.line, self.message)
     }
+}
+
+/// Parse config text into a config and the lines that could not be used, at most
+/// [`MAX_PROBLEMS`] of them. A field with no usable line keeps its default.
+pub(crate) fn parse(text: &str) -> (Config, Vec<Problem>) {
+    let mut config = Config::default();
+    let mut paths = Vec::new();
+    let mut set = FontListsSet::default();
+    let mut problems = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let used = match line.split_once(char::is_whitespace) {
+            Some(("vault", path)) => add_vault_path(&mut paths, path.trim()),
+            Some((field, value)) => apply(&mut config, &mut set, field, value.trim()),
+            None => Err(format!("{line:?} has no value")),
+        };
+        if let Err(message) = used
+            && problems.len() < MAX_PROBLEMS
+        {
+            problems.push(Problem {
+                line: i + 1,
+                message,
+            });
+        }
+    }
+    config.vaults = vaults(paths);
+    (config, problems)
+}
+
+/// Which font lists the file has named so far. The first line of a list replaces the
+/// built-in one, and the lines after it add to it, so the file reads as the order of
+/// preference it is.
+#[derive(Default)]
+struct FontListsSet {
+    text: bool,
+    ui: bool,
+    code: bool,
+    fallback: bool,
+    emoji: bool,
+}
+
+/// Set field in config to value, or say why it cannot be used. Vault lines are handled
+/// by the caller, since a # in a path is part of the path and not a comment.
+fn apply(
+    config: &mut Config,
+    set: &mut FontListsSet,
+    field: &str,
+    value: &str,
+) -> std::result::Result<(), String> {
+    let value = strip_comment(value);
+    if value.is_empty() {
+        return Err(format!("{field:?} has no value"));
+    }
+    let fonts = &mut config.fonts;
+    match field {
+        "font" => add_family(&mut fonts.families, &mut set.text, value)?,
+        "ui_font" => add_family(&mut fonts.ui, &mut set.ui, value)?,
+        "code_font" => add_family(&mut fonts.code, &mut set.code, value)?,
+        "fallback_font" => add_family(&mut fonts.fallback, &mut set.fallback, value)?,
+        "emoji_font" => add_family(&mut fonts.emoji, &mut set.emoji, value)?,
+        "font_size" => {
+            let (least, most) = (FONT_SIZE_RANGE.start(), FONT_SIZE_RANGE.end());
+            let px = value.parse().ok().filter(|px| FONT_SIZE_RANGE.contains(px));
+            config.font_size = Some(px.ok_or_else(|| {
+                format!("font_size {value:?} is not a whole number from {least} to {most}")
+            })?);
+        }
+        "ai" => match value {
+            "provider claude" => config.ai.provider = crate::ai::Provider::Claude,
+            "provider codex" => config.ai.provider = crate::ai::Provider::Codex,
+            _ => config.ai.enabled = switch(field, value)?,
+        },
+        "primary_selection" => config.primary_selection = switch(field, value)?,
+        "folders_without_notes" => config.folders_without_notes = switch(field, value)?,
+        _ => return Err(format!("unknown field {field:?}, skipped")),
+    }
+    Ok(())
+}
+
+/// Add a family to a font list, clearing the built-in list for the file's first.
+fn add_family(
+    list: &mut Vec<String>,
+    set: &mut bool,
+    family: &str,
+) -> std::result::Result<(), String> {
+    if !std::mem::replace(set, true) {
+        list.clear();
+    }
+    if list.len() >= MAX_FAMILIES {
+        return Err(format!(
+            "{family:?} is one more than the {MAX_FAMILIES} fonts a list takes"
+        ));
+    }
+    list.push(family.to_string());
+    Ok(())
+}
+
+/// Drop a comment after a value: a # with white space, or an end, on both sides.
+fn strip_comment(value: &str) -> &str {
+    let spaced = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    value
+        .match_indices('#')
+        .find(|&(at, _)| {
+            spaced(value[..at].chars().next_back()) && spaced(value[at + 1..].chars().next())
+        })
+        .map_or(value, |(at, _)| value[..at].trim_end())
 }
 
 /// The field and value each line of a config names, in file order. The first
@@ -260,35 +384,13 @@ fn fields(text: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|(field, value)| (field, value.trim()))
 }
 
-/// The last on or off a config gives the named field. A value that is neither counts
-/// for nothing.
-fn switch(text: &str, name: &str) -> Option<bool> {
-    fields(text)
-        .filter(|(field, _)| *field == name)
-        .filter_map(|(_, value)| match value {
-            "on" | "true" => Some(true),
-            "off" | "false" => Some(false),
-            _ => None,
-        })
-        .last()
-}
-
-/// The AI settings a config names, laid over the defaults. Every `ai ...` line is
-/// applied in file order, so a later line overrides an earlier one; a value that
-/// names nothing recognized leaves the default standing.
-fn ai_config(text: &str) -> AiConfig {
-    let mut ai = AiConfig::default();
-    if let Some(enabled) = switch(text, "ai") {
-        ai.enabled = enabled;
+/// An on or off value.
+fn switch(field: &str, value: &str) -> std::result::Result<bool, String> {
+    match value {
+        "on" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        _ => Err(format!("{field} {value:?} is not on or off")),
     }
-    for (_, value) in fields(text).filter(|(field, _)| *field == "ai") {
-        match value {
-            "provider claude" => ai.provider = crate::ai::Provider::Claude,
-            "provider codex" => ai.provider = crate::ai::Provider::Codex,
-            _ => {}
-        }
-    }
-    ai
 }
 
 /// The vault paths a config's text names, in file order: made absolute,
@@ -297,12 +399,26 @@ fn ai_config(text: &str) -> AiConfig {
 pub(crate) fn vault_paths(text: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     for (_, value) in fields(text).filter(|(field, _)| *field == "vault") {
-        let path = absolute(&expand_tilde(value));
-        if paths.len() < MAX_VAULTS && !paths.contains(&path) {
-            paths.push(path);
+        if add_vault_path(&mut paths, value).is_err() {
+            break;
         }
     }
     paths
+}
+
+/// Add the path of a vault line, once, or say why it cannot be.
+fn add_vault_path(paths: &mut Vec<PathBuf>, value: &str) -> std::result::Result<(), String> {
+    let path = absolute(&expand_tilde(value));
+    if paths.contains(&path) {
+        return Ok(());
+    }
+    if paths.len() >= MAX_VAULTS {
+        return Err(format!(
+            "{value:?} is one more than the {MAX_VAULTS} vaults the rail takes"
+        ));
+    }
+    paths.push(path);
+    Ok(())
 }
 
 /// The `vault <path>` line for `vault`, or an error when the path cannot survive a
@@ -349,8 +465,11 @@ fn expand_tilde_in(path: &str, home: Option<&OsStr>) -> PathBuf {
 /// file names laid over them by [`parse`].
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Which fonts the editor opens for prose and code.
+    /// Which fonts the editor opens for the notes, their code and the interface.
     pub fonts: FontConfig,
+    /// The interface's text size in device pixels, whatever the display's scale. None
+    /// takes the built-in size at that scale.
+    pub font_size: Option<u32>,
     /// Mask gamma applied to glyph coverage in the fragment shader. Linear-light
     /// compositing renders light-on-dark text heavier than the gamma-space stacks
     /// beside it; raising coverage to this power thins the anti-aliased edges back
@@ -453,6 +572,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             fonts: FontConfig::default(),
+            font_size: None,
             // Around 1.8 undoes the linear-light fattening on its own, and a
             // little above that also matches the browser's edge lightening. 1.5
             // stays under both, so prose keeps some of the fattening: bolder,
@@ -479,43 +599,22 @@ impl Default for FontConfig {
     fn default() -> Self {
         let names = |list: &[&str]| list.iter().map(|name| (*name).to_string()).collect();
         Self {
-            // Roboto first, the preferred text face; the first family installed wins,
-            // and the generic alias at the end resolves on any machine with a font.
-            families: names(&[
-                "Roboto",
-                "Noto Sans",
-                "Hack",
-                "Noto Sans Mono",
-                "Adwaita Mono",
-                "DejaVu Sans Mono",
-                "sans-serif",
-            ]),
-            // Code fonts: a monospace deliberately distinct from the prose family,
-            // so code blocks and inline code read in their own typeface. Code
-            // never renders bold or italic, so only the regular face is used.
-            // JetBrains Mono first, the preferred code face.
-            code: names(&[
-                "JetBrains Mono",
-                "Noto Sans Mono",
-                "Adwaita Mono",
-                "Liberation Mono",
-                "DejaVu Sans Mono",
-                "FreeMono",
-                "monospace",
-            ]),
-            // Fallback chain for scalars the prose and code faces lack: arrows,
-            // maths and technical signs, and the many symbol blocks a text font
-            // omits. The Symbols faces cover most of them; Noto Sans Mono rounds out
-            // the odd Latin-adjacent glyph. A glyph absent from all of these renders
-            // its .notdef box. Consulted per missing glyph only, so the common
-            // all-Latin path never touches it. Older Noto releases (Debian, Ubuntu)
-            // name the second Symbols face without the space.
+            // What the desktop uses for each role.
+            families: names(&["sans-serif"]),
+            ui: names(&["sans-serif"]),
+            code: names(&["monospace"]),
+            // fontconfig takes arrows and dingbats from whatever text font ranks first,
+            // and private-use icons mean something only in the font that defines them.
+            // Older Noto releases spell Symbols 2 without the space.
             fallback: names(&[
                 "Noto Sans Symbols",
                 "Noto Sans Symbols 2",
                 "Noto Sans Symbols2",
-                "Noto Sans Mono",
+                "Symbols Nerd Font",
+                "Symbols Nerd Font Mono",
             ]),
+            // The alias, then the font it usually names, for a fontconfig without it.
+            emoji: names(&["emoji", "Noto Color Emoji"]),
         }
     }
 }
@@ -664,10 +763,19 @@ mod tests {
         assert_eq!(named(&["notes"])[0].kind, VaultKind::Saved);
     }
 
+    fn config(text: &str) -> Config {
+        parse(text).0
+    }
+
+    /// The lines of a config that could not be used.
+    fn refused(text: &str) -> Vec<usize> {
+        parse(text).1.into_iter().map(|p| p.line).collect()
+    }
+
     /// The vault paths a parsed config names, which is what every parse test is
     /// really asking about.
     fn parsed(text: &str) -> Vec<PathBuf> {
-        parse(text).vaults.into_iter().map(|v| v.path).collect()
+        config(text).vaults.into_iter().map(|v| v.path).collect()
     }
 
     #[test]
@@ -751,6 +859,11 @@ mod tests {
             .map(|i| format!("vault /home/user/v{i}\n"))
             .collect();
         assert_eq!(parsed(&text).len(), MAX_VAULTS);
+        assert_eq!(
+            refused(&text).len(),
+            10,
+            "each one past the cap is reported"
+        );
     }
 
     #[test]
@@ -834,47 +947,117 @@ mod tests {
     #[test]
     fn ai_is_on_by_default_and_the_config_can_turn_it_off() {
         // Silent by default, and the last ai line wins.
-        assert!(parse("").ai.enabled);
-        assert!(parse("vault ~/notes").ai.enabled);
-        assert!(!parse("ai off").ai.enabled);
-        assert!(!parse("ai true\nai off").ai.enabled);
-        assert!(parse("ai off\nai on").ai.enabled);
+        assert!(config("").ai.enabled);
+        assert!(config("vault ~/notes").ai.enabled);
+        assert!(!config("ai off").ai.enabled);
+        assert!(!config("ai true\nai off").ai.enabled);
+        assert!(config("ai off\nai on").ai.enabled);
         // A value that is neither on nor off leaves the default standing.
-        assert!(parse("ai maybe").ai.enabled);
+        assert!(config("ai maybe").ai.enabled);
     }
 
     #[test]
     fn the_primary_selection_is_on_by_default_and_the_config_can_turn_it_off() {
-        assert!(parse("ai off").primary_selection);
-        assert!(!parse("primary_selection off").primary_selection);
-        assert!(parse("primary_selection off\nprimary_selection on").primary_selection);
+        assert!(config("ai off").primary_selection);
+        assert!(!config("primary_selection off").primary_selection);
+        assert!(config("primary_selection off\nprimary_selection on").primary_selection);
         // A value that is neither changes nothing, and the other settings stand.
-        let c = parse("primary_selection off\nprimary_selection maybe");
+        let c = config("primary_selection off\nprimary_selection maybe");
         assert!(!c.primary_selection);
         assert!(c.ai.enabled);
     }
 
     #[test]
     fn folders_without_notes_are_listed_unless_the_config_turns_them_off() {
-        assert!(parse("ai off").folders_without_notes);
-        assert!(!parse("folders_without_notes off").folders_without_notes);
-        assert!(parse("folders_without_notes off\nfolders_without_notes on").folders_without_notes);
+        assert!(config("ai off").folders_without_notes);
+        assert!(!config("folders_without_notes off").folders_without_notes);
+        assert!(
+            config("folders_without_notes off\nfolders_without_notes on").folders_without_notes
+        );
         // The other settings stand.
-        assert!(parse("folders_without_notes off").primary_selection);
+        assert!(config("folders_without_notes off").primary_selection);
     }
 
     #[test]
     fn ai_provider_defaults_to_claude_and_the_config_can_pick_codex() {
         use crate::ai::Provider;
-        assert_eq!(parse("").ai.provider, Provider::Claude);
-        assert_eq!(parse("ai provider codex").ai.provider, Provider::Codex);
+        assert_eq!(config("").ai.provider, Provider::Claude);
+        assert_eq!(config("ai provider codex").ai.provider, Provider::Codex);
         // Independent of the on/off toggle, and the last one wins.
-        let c = parse("ai off\nai provider codex");
+        let c = config("ai off\nai provider codex");
         assert!(!c.ai.enabled);
         assert_eq!(c.ai.provider, Provider::Codex);
         assert_eq!(
-            parse("ai provider codex\nai provider claude").ai.provider,
+            config("ai provider codex\nai provider claude").ai.provider,
             Provider::Claude
+        );
+    }
+
+    #[test]
+    fn the_first_line_of_a_font_list_replaces_the_built_in_one_and_the_rest_add() {
+        let c = config("font Source Serif 4\nui_font Inter\nfont serif\n");
+        assert_eq!(c.fonts.families, ["Source Serif 4", "serif"]);
+        assert_eq!(c.fonts.ui, ["Inter"]);
+        assert_eq!(c.fonts.code, FontConfig::default().code, "not named");
+    }
+
+    #[test]
+    fn every_font_role_has_a_field() {
+        let c = config("font A\nui_font B\ncode_font C\nfallback_font D\nemoji_font E\n");
+        let fonts = c.fonts;
+        assert_eq!(fonts.families, ["A"]);
+        assert_eq!(fonts.ui, ["B"]);
+        assert_eq!(fonts.code, ["C"]);
+        assert_eq!(fonts.fallback, ["D"]);
+        assert_eq!(fonts.emoji, ["E"]);
+    }
+
+    #[test]
+    fn a_font_list_stops_at_its_cap() {
+        let text: String = (0..MAX_FAMILIES + 2)
+            .map(|i| format!("font F{i}\n"))
+            .collect();
+        assert_eq!(config(&text).fonts.families.len(), MAX_FAMILIES);
+        assert_eq!(refused(&text), [MAX_FAMILIES + 1, MAX_FAMILIES + 2]);
+    }
+
+    #[test]
+    fn a_font_size_out_of_range_is_refused_and_not_clamped() {
+        assert_eq!(config("font_size 16").font_size, Some(16));
+        for bad in ["5", "73", "-1", "14.5", "14px", "99999999999"] {
+            let text = format!("font_size 16\nfont_size {bad}\n");
+            assert_eq!(config(&text).font_size, Some(16), "{bad}");
+            assert_eq!(refused(&text), [2], "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_used_is_reported_by_its_number_and_the_rest_apply() {
+        let text = "# fonts\nfnt Inter\n\nfont\nai maybe\nprimary_selection 1\nui_font Inter\n";
+        assert_eq!(refused(text), [2, 4, 5, 6]);
+        assert_eq!(config(text).fonts.ui, ["Inter"]);
+        assert_eq!(
+            parse(text).1[0].to_string(),
+            "2: unknown field \"fnt\", skipped"
+        );
+        let good = "vault /home/user/notes\nai off\nai provider codex\nfont_size 15\n";
+        assert_eq!(refused(good), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_file_of_nonsense_reports_a_bounded_number_of_lines() {
+        assert_eq!(refused(&"lorem ipsum\n".repeat(500)).len(), MAX_PROBLEMS);
+    }
+
+    #[test]
+    fn a_comment_can_follow_a_value_but_a_vault_path_keeps_its_hash() {
+        assert_eq!(config("font Inter  # the notes").fonts.families, ["Inter"]);
+        assert_eq!(config("font C# Mono").fonts.families, ["C# Mono"]);
+        assert!(!config("ai off #").ai.enabled);
+        assert_eq!(refused("font # nothing"), [1]);
+        assert_eq!(
+            parsed("vault /home/user/a # b"),
+            [PathBuf::from("/home/user/a # b")]
         );
     }
 }

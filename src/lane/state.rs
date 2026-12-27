@@ -200,7 +200,13 @@ pub(crate) fn startup(dir: Option<&Path>) -> (Config, Session) {
 /// leaves the defaults standing.
 fn load_config(path: &Path) -> Config {
     match read_config(path) {
-        Ok(Some(text)) => config::parse(&text),
+        Ok(Some(text)) => {
+            let (config, problems) = config::parse(&text);
+            for problem in problems {
+                eprintln!("bnknotes: {}:{problem}", path.display());
+            }
+            config
+        }
         Ok(None) => Config::default(),
         Err(e) => {
             eprintln!("bnknotes: ignoring config {}: {e}", path.display());

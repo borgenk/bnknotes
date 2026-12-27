@@ -24,7 +24,7 @@ use self::present::GpuPresentation;
 use self::primary::Unsettled;
 use crate::ai::{self, Preview};
 use crate::cli::{Mode, USAGE};
-use crate::config::{self, CaretConfig, IconKeys, Vault, VaultKind, vault_name};
+use crate::config::{self, CaretConfig, FONT_SIZE_RANGE, IconKeys, Vault, VaultKind, vault_name};
 use crate::confirm::{self, Choice, Confirm, Subject};
 use crate::header::{self, HeaderLayout, HeaderPart, HeaderView, NotePath, push_header};
 use crate::history::{History, Led, Way};
@@ -54,7 +54,7 @@ use crate::paste;
 use crate::platform::conn::{self, Connection, Fill};
 use crate::platform::error::{Error, Result};
 use crate::platform::ffi::PollSet;
-use crate::platform::freetype::Fonts;
+use crate::platform::freetype::{FontSelection, Fonts};
 use crate::platform::geom::Rect;
 use crate::platform::protocol::{
     self, wl_buffer, wl_callback, wl_compositor, wl_display, wl_output, wl_registry, wl_seat,
@@ -99,24 +99,21 @@ const AUTOSAVE_IDLE: Duration = Duration::from_secs(2);
 /// scale is unknown until the compositor reports it, so the window opens at unity.
 const SCALE_120_UNITY: u32 = 120;
 
-/// The sane range a resolved device-pixel body font size is clamped to, guarding a
-/// hostile scale or a bogus `BNKNOTES_FONT_SIZE` from opening an unusable face.
-const FONT_SIZE_RANGE: std::ops::RangeInclusive<u32> = 6..=72;
+/// The interface's size in device pixels when the user pinned one: `env`, which is
+/// `BNKNOTES_FONT_SIZE` for a single launch, over the config's font_size.
+fn pinned_font_px(env: Option<&str>, configured: Option<u32>) -> Option<u32> {
+    env.and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&px| px > 0)
+        .or(configured)
+}
 
 /// The device-pixel body font size at compositor scale `scale_120` (120ths). The
 /// logical body [`FONT_SIZE`] is scaled by the display, so text keeps its physical
-/// size as DPI changes. `BNKNOTES_FONT_SIZE` pins an explicit pixel height and opts
-/// out of scaling (the escape hatch).
-fn config_font_px(scale_120: u32) -> u32 {
-    if let Some(px) = std::env::var("BNKNOTES_FONT_SIZE")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .filter(|&px| px > 0)
-    {
-        return px.clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
-    }
-    Scale::from_120(scale_120)
-        .font_px(FONT_SIZE)
+/// size as DPI changes. A `pinned` size is taken as it is. Either is held to
+/// [`FONT_SIZE_RANGE`], so no scale or size opens an unusable face.
+fn body_font_px(scale_120: u32, pinned: Option<u32>) -> u32 {
+    pinned
+        .unwrap_or_else(|| Scale::from_120(scale_120).font_px(FONT_SIZE))
         .clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end())
 }
 
@@ -769,9 +766,10 @@ struct State {
     height: u32,
     /// Compositor scale tracking and the objects that deliver it.
     scaling: Scaling,
+    /// The interface's font size when the user pinned one, whatever the scale.
+    pinned_size: Option<u32>,
     /// Device-pixel font size of the interface (the sidebar, the bars, the panels),
-    /// derived from the scale or pinned by `BNKNOTES_FONT_SIZE`; [`FONT_SIZE`] at scale
-    /// 1.0.
+    /// derived from the scale or pinned; [`FONT_SIZE`] at scale 1.0.
     body_size: u32,
     /// Device-pixel font sizes of the notes: [`Self::body_size`] by the text and heading
     /// sizes in the settings.
@@ -1035,15 +1033,17 @@ impl State {
         let searches = SearchDesk::new(lanes.search_generation());
         // The window opens at scale 1.0 (the compositor reports the real scale
         // after the first configure), so the body size starts at the logical
-        // FONT_SIZE unless BNKNOTES_FONT_SIZE pins it.
-        let body_size = config_font_px(SCALE_120_UNITY);
+        // FONT_SIZE unless the user pinned one.
+        let env_size = std::env::var("BNKNOTES_FONT_SIZE").ok();
+        let pinned_size = pinned_font_px(env_size.as_deref(), config.font_size);
+        let body_size = body_font_px(SCALE_120_UNITY, pinned_size);
         let note_style = session.note_style;
         let note_sizes = note_font_px(note_style, body_size);
-        let fonts = Fonts::with_config(
-            &config.fonts,
-            &font_sizes(body_size, note_sizes),
-            config.line_height_scale,
-        )?;
+        let (selection, unmet) = FontSelection::resolve(&config.fonts, config.line_height_scale)?;
+        for role in unmet {
+            eprintln!("bnknotes: {role}");
+        }
+        let fonts = Fonts::open(selection, &font_sizes(body_size, note_sizes))?;
 
         // The vault is chosen from the paths as written. A path argument opens the
         // window with no vault until its own thread says what the path is, and
@@ -1191,6 +1191,7 @@ impl State {
             width: session.window.0,
             height: session.window.1,
             scaling: Scaling::new(session.window),
+            pinned_size,
             body_size,
             note_sizes,
             registry: 0,
@@ -1297,12 +1298,12 @@ impl State {
 
     /// The header's device-pixel height at the current body size and scale.
     fn header_h(&self) -> i32 {
-        header::height(self.fonts.metrics(self.body_size), self.scale())
+        header::height(self.fonts.ui_metrics(self.body_size), self.scale())
     }
 
     /// The top bar's device-pixel height at the current body size and scale.
     fn top_bar_h(&self) -> i32 {
-        top_bar_height(self.fonts.metrics(self.body_size), self.scale())
+        top_bar_height(self.fonts.ui_metrics(self.body_size), self.scale())
     }
 
     /// Reconcile each pane's tab-strip scroll with the current column layout: clamp
@@ -1370,7 +1371,7 @@ impl State {
         }
         self.scaling.factor_120 = factor_120;
         self.scaling.synced = false; // geometry + viewport/buffer-scale must be resent
-        self.apply_font_size(config_font_px(factor_120));
+        self.apply_font_size(body_font_px(factor_120, self.pinned_size));
         let (lw, lh) = self.scaling.logical;
         let (dw, dh) = self.device_size(lw, lh);
         self.resize_to(dw, dh);
@@ -3313,7 +3314,7 @@ impl State {
                     &mut list,
                     &self.fonts,
                     &layout,
-                    self.note_sizes.body,
+                    self.body_size,
                     shown.display().to_string(),
                     self.hovered_create == Some(i),
                 );
@@ -3326,14 +3327,7 @@ impl State {
                     Some(why) => (why, PANE_STATUS_ERROR),
                     None => ("Loading", PANE_STATUS_TEXT),
                 };
-                push_pane_status(
-                    &mut list,
-                    &self.fonts,
-                    rect,
-                    corner,
-                    self.note_sizes.body,
-                    status,
-                );
+                push_pane_status(&mut list, &self.fonts, rect, corner, self.body_size, status);
                 continue;
             }
             let ch = self.editors[i].content_height;
@@ -4697,6 +4691,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_font_size_ignores_the_scale() {
+        assert_eq!(pinned_font_px(None, None), None);
+        assert_eq!(pinned_font_px(None, Some(18)), Some(18));
+        assert_eq!(pinned_font_px(Some(" 20 "), Some(18)), Some(20));
+        for unusable in ["", "0", "big"] {
+            assert_eq!(pinned_font_px(Some(unusable), Some(18)), Some(18));
+        }
+        assert_eq!(body_font_px(240, None), 2 * body_font_px(120, None));
+        assert_eq!(body_font_px(240, Some(18)), 18);
+        assert_eq!(body_font_px(120, Some(5000)), *FONT_SIZE_RANGE.end());
+    }
+
+    #[test]
     fn every_text_size_differs_from_the_next_on_a_dense_display() {
         for factor_120 in [120, 240, 360, 480] {
             let body = Scale::from_120(factor_120).font_px(FONT_SIZE);
@@ -4717,7 +4724,7 @@ mod tests {
     }
 
     fn held_slider() -> SliderDrag {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
         let layout = SettingsLayout::new(&ctx, (900, 30));
         layout.hold(Slider::Padding, &Knobs::default(), 800.0)

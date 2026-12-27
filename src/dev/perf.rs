@@ -43,7 +43,7 @@ use crate::markdown;
 use crate::paint::{CaretPaint, PaintParams, build_display_list};
 use crate::pane::CaretTone;
 use crate::platform::error::{Error, Result};
-use crate::platform::freetype::Fonts;
+use crate::platform::freetype::{FontConfig, Fonts};
 use crate::platform::geom::Rect;
 use crate::platform::scroll::Scrollbar;
 use crate::render::image::{Image, ImageStore};
@@ -226,12 +226,21 @@ fn gate(
     Ok(compared)
 }
 
-/// The environment every perf mode boots from: the bundled faces at all
-/// body/heading sizes, the content wrap width (the window less its margins), and
-/// an empty image store (the perf corpora carry no images, but build/paint need
-/// one to borrow).
+/// The environment every perf mode boots from: the faces at all body/heading sizes,
+/// the content wrap width (the window less its margins), and an empty image store (the
+/// perf corpora carry no images, but build/paint need one to borrow).
+///
+/// The fonts are named, since a generic alias differs between desktops and a font's
+/// own cost to rasterize would move the numbers with it.
 fn boot() -> Result<(Fonts, i32, ImageStore)> {
-    let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE))?;
+    let named = |name: &str| vec![name.to_string()];
+    let config = FontConfig {
+        families: named("Roboto"),
+        ui: named("Roboto"),
+        code: named("JetBrains Mono"),
+        ..FontConfig::default()
+    };
+    let fonts = Fonts::with_config(&config, &markdown::all_sizes(FONT_SIZE), 1.0)?;
     let wrap = WIDTH - 2 * MARGIN;
     Ok((fonts, wrap, ImageStore::new(None)))
 }

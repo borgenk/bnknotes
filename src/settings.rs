@@ -368,7 +368,7 @@ pub(crate) fn push_settings(
     let scale = ctx.scale;
     push_menu_panel(list, scale, layout.panel);
     let m = ctx.metrics();
-    let key = FaceKey::Prose {
+    let key = FaceKey::Ui {
         size: ctx.body_size,
         style: FontStyle::Regular,
     };
@@ -422,7 +422,7 @@ mod tests {
     use crate::theme::FONT_SIZE;
 
     fn fonts() -> Fonts {
-        Fonts::new(&crate::paint::font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font")
+        Fonts::at(&crate::paint::font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font")
     }
 
     const SCALES: [u32; 3] = [120, 180, 240];

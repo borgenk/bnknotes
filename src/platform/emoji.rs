@@ -11,10 +11,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::platform::fontconfig::{self, FontFile};
+use crate::platform::fontconfig::FontFile;
 use crate::platform::freetype::{
-    FT_LOAD_COLOR, FT_LOAD_RENDER, FT_Load_Glyph, FT_PIXEL_MODE_BGRA, Face, FontStyle, FtBitmap,
-    remember,
+    FT_LOAD_COLOR, FT_LOAD_RENDER, FT_Load_Glyph, FT_PIXEL_MODE_BGRA, Face, FtBitmap, remember,
 };
 use crate::platform::grapheme;
 use crate::platform::pixel::{premultiplied_over, resample_argb, straight_from_premultiplied};
@@ -68,11 +67,11 @@ pub struct ColorGlyph {
 /// on. Strikes are a hundred-odd pixels, so only a malformed font reaches it.
 const MAX_CANVAS_SIDE: usize = 4096;
 
-/// The families asked of fontconfig for the color emoji font, in order: its emoji
-/// alias, then the font that alias usually names, for a fontconfig without the
-/// alias. With neither resolving to a font with bitmap strikes, the editor draws
-/// no emoji.
-const EMOJI_FAMILIES: [&str; 2] = ["emoji", "Noto Color Emoji"];
+/// Whether file is a font this module can draw: one with color strikes. An emoji alias
+/// resolves to a text font on a machine with no emoji font.
+pub(super) fn has_color_strikes(file: &FontFile) -> bool {
+    Face::from_file(file).is_ok_and(|face| face.select_color_strike().is_some())
+}
 
 /// A cache of cluster results, keyed by target pixel size then by cluster bytes.
 /// Splitting on the size (a cheap `u32` key) lets the inner lookup borrow the
@@ -104,19 +103,11 @@ pub struct EmojiFont {
 }
 
 impl EmojiFont {
-    /// Open the color emoji font fontconfig names, or `None` when there is none,
-    /// it has no bitmap strikes (an outline-only build), or the shaper cannot bind
+    /// Open file, or `None` when it has no color strikes or the shaper cannot bind
     /// to it.
-    pub fn open() -> Option<Self> {
-        EMOJI_FAMILIES
-            .iter()
-            .filter_map(|family| fontconfig::font_for_family(family, FontStyle::Regular))
-            .find_map(|file| Self::from_file(&file))
-    }
-
-    fn from_file(file: &FontFile) -> Option<Self> {
+    pub fn open(file: &FontFile) -> Option<Self> {
         let face = Rc::new(Face::from_file(file).ok()?);
-        let strike = face.select_first_strike()?;
+        let strike = face.select_color_strike()?;
         let shaper = Shaper::new(Rc::clone(&face))?;
         Some(Self {
             face,
@@ -369,7 +360,8 @@ fn copy_bgra(bitmap: &FtBitmap) -> (usize, usize, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use crate::platform::emoji::*;
-    use crate::platform::freetype::MAX_CACHED;
+    use crate::platform::fontconfig::font_for_family;
+    use crate::platform::freetype::{FontConfig, FontStyle, MAX_CACHED};
 
     /// composite indexes a strike's pixels by the size the copy reports, so the two
     /// must agree: no buffer is no pixels and no size. A negative pitch stores the
@@ -406,7 +398,19 @@ mod tests {
     }
 
     fn emoji() -> EmojiFont {
-        EmojiFont::open().expect("a color emoji font should be installed")
+        FontConfig::default()
+            .emoji
+            .iter()
+            .filter_map(|name| font_for_family(name, FontStyle::Regular))
+            .find_map(|file| EmojiFont::open(&file))
+            .expect("a color emoji font should be installed")
+    }
+
+    #[test]
+    fn a_text_font_is_no_emoji_font() {
+        let text = font_for_family("sans-serif", FontStyle::Regular).expect("a text font");
+        assert!(!has_color_strikes(&text));
+        assert!(EmojiFont::open(&text).is_none());
     }
 
     /// A font's offsets place its strikes, so a malformed font can ask for a canvas of

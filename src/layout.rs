@@ -75,7 +75,7 @@ use crate::fold::FoldMap;
 use crate::frontmatter;
 use crate::markdown::{self, TextSizes};
 use crate::nesting::{self, OpenItems};
-use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metrics};
+use crate::platform::freetype::{CodeInk, Face, FaceKey, FontSizes, FontStyle, Fonts, Metrics};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
 use crate::platform::shape;
@@ -2961,7 +2961,10 @@ impl LineIndex {
                 .skip(1)
                 .map(|&(lo, hi)| {
                     s.spawn(move || {
-                        let faces = markdown::all_sizes(sizes);
+                        let faces = FontSizes {
+                            text: markdown::all_sizes(sizes),
+                            ui: Vec::new(),
+                        };
                         let fonts = Fonts::open(selection.clone(), &faces).ok()?;
                         let worker_ctx =
                             LayoutCtx::for_index(&fonts, rope, wrap_width, sizes, images, scale);
@@ -6961,7 +6964,10 @@ mod tests {
             " ".repeat(30)
         );
         let r = rope(&src);
-        let l = Layout::build(&f, &r, LEFT, TOP, 200, BODY, (0, 0));
+        // Room for the indentation and two words, so the text starts past half of it.
+        let first = &src[4..src.find("cccc").unwrap()];
+        let first = crate::platform::shape::text_advance(f.face(BODY, FontStyle::Regular), first);
+        let l = Layout::build(&f, &r, LEFT, TOP, first.ceil() as i32 + 1, BODY, (0, 0));
         assert_eq!(l.lines()[1].gutter, Gutter::Bullet);
         let wrapped = &l.lines()[2..];
         assert!(!wrapped.is_empty(), "the item wraps");

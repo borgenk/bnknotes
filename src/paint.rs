@@ -15,7 +15,7 @@ use crate::palette::{self, Palette, PaletteLayout};
 use crate::pane::{
     CaretTone, DiffColumns, DiffView, DiskConflict, Hold, Naming, TabView, TreePane,
 };
-use crate::platform::freetype::{CodeInk, Face, FaceKey, FontStyle, Fonts, Metrics};
+use crate::platform::freetype::{CodeInk, Face, FaceKey, FontSizes, FontStyle, Fonts, Metrics};
 use crate::platform::geom::Rect;
 use crate::platform::grapheme;
 use crate::platform::pixel;
@@ -629,7 +629,7 @@ pub(crate) fn push_rail(
 fn push_chip(list: &mut DisplayList, ctx: &BarCtx, slot: Rect, vault: &Vault, hovered: bool) {
     let scale = ctx.scale;
     let m = ctx.metrics();
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Bold);
     let fill = if hovered {
         pixel::tint(vault.color, RAIL_HOVER_INK, RAIL_HOVER_LIFT)
     } else {
@@ -697,7 +697,7 @@ fn push_chip(list: &mut DisplayList, ctx: &BarCtx, slot: Rect, vault: &Vault, ho
         let w = shape::text_advance(face, &vault.initials) as i32;
         let x = chip.x + (chip.w - w) / 2;
         list.push(text_cmd(
-            FaceKey::Prose {
+            FaceKey::Ui {
                 size: ctx.body_size,
                 style: FontStyle::Bold,
             },
@@ -802,7 +802,7 @@ pub(crate) fn push_palette(
     });
 
     let m = ctx.metrics();
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular);
     let pad_x = scale.px(PALETTE_ROW_PAD_X);
     let text_h = m.ascent + m.descent;
 
@@ -955,7 +955,7 @@ pub(crate) fn push_menu(list: &mut DisplayList, ctx: &BarCtx, menu: &Menu, layou
     let scale = ctx.scale;
     push_menu_panel(list, scale, layout.panel);
     let m = ctx.metrics();
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular);
     for (i, item) in menu.items().iter().enumerate() {
         let row = layout.item_rect(i);
         if menu.hovered() == Some(i) {
@@ -964,7 +964,7 @@ pub(crate) fn push_menu(list: &mut DisplayList, ctx: &BarCtx, menu: &Menu, layou
         let x = row.x + scale.px(MENU_ITEM_PAD_X);
         let w = shape::text_advance(face, &item.label) as i32;
         list.push(text_cmd(
-            FaceKey::Prose {
+            FaceKey::Ui {
                 size: ctx.body_size,
                 style: FontStyle::Regular,
             },
@@ -1075,7 +1075,7 @@ pub(crate) fn push_ai_preview(
 ) {
     let scale = ctx.scale;
     let m = ctx.metrics();
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular);
     let pad = scale.px(AI_PANEL_PAD);
     let vpad = scale.px(AI_LINE_VPAD);
     let text_h = m.ascent + m.descent;
@@ -1237,7 +1237,7 @@ pub(crate) fn push_ai_preview(
 fn push_diff_hint(list: &mut DisplayList, ctx: &BarCtx, rect: Rect) {
     let scale = ctx.scale;
     let m = ctx.metrics();
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular);
     let text = "Enter to accept   ·   Esc to discard";
     let text_w = shape::text_advance(face, text).ceil() as i32;
     let text_h = m.ascent + m.descent;
@@ -1620,17 +1620,20 @@ pub(crate) fn header_font_size(body_size: u32) -> u32 {
 /// The metrics the sidebar lays out in. Its rows, its footer, and the hit-testing
 /// all measure against these, so a click lands on the row it looks like.
 pub(crate) fn tree_metrics(fonts: &Fonts, body_size: u32) -> Metrics {
-    fonts.metrics(tree_font_size(body_size))
+    fonts.ui_metrics(tree_font_size(body_size))
 }
 
 /// Every pixel size the editor opens a face at: those of the interface around its
-/// `body` size, and those of the markdown styles in notes set at `notes`. One that is
-/// left out is drawn in the first body face.
-pub(crate) fn font_sizes(body: u32, notes: impl Into<TextSizes>) -> Vec<u32> {
-    let mut sizes = markdown::all_sizes(body);
-    sizes.extend([tree_font_size(body), header_font_size(body)]);
-    sizes.extend(markdown::all_sizes(notes));
-    sizes
+/// `body` size, and those of the markdown styles and the diff review's line numbers in
+/// notes set at `notes`. One that is left out draws at the first of its kind.
+pub(crate) fn font_sizes(body: u32, notes: impl Into<TextSizes>) -> FontSizes {
+    let notes = notes.into();
+    let mut text = markdown::all_sizes(notes);
+    text.push(tree_font_size(notes.body));
+    FontSizes {
+        text,
+        ui: vec![body, tree_font_size(body), header_font_size(body)],
+    }
 }
 
 /// The pixel height of one tree row: the font's line height plus vertical
@@ -1841,13 +1844,13 @@ pub(crate) fn push_tree(
         color: TREE_BG,
     });
     let size = tree_font_size(body_size);
-    let m = fonts.metrics(size);
+    let m = fonts.ui_metrics(size);
     let status = tree.status();
     let col = tree_column(rect, m, scale, status.is_some());
     let view = col.rows;
     let grid = TreeGrid::new(rect, m, scale, tree);
     let rows = tree.rows();
-    let face = FaceKey::Prose {
+    let face = FaceKey::Ui {
         size,
         style: FontStyle::Regular,
     };
@@ -2000,12 +2003,12 @@ pub(crate) fn push_no_vault(
         color: TREE_BG,
     });
     let size = tree_font_size(body_size);
-    let m = fonts.metrics(size);
-    let face = fonts.face(size, FontStyle::Regular);
+    let m = fonts.ui_metrics(size);
+    let face = fonts.ui_face(size, FontStyle::Regular);
     let pad = scale.px(TREE_PAD) + scale.px(TREE_ROW_PAD);
     let (left, right) = (rect.x + pad, rect.x + rect.w - pad);
     list.push(text_cmd(
-        FaceKey::Prose {
+        FaceKey::Ui {
             size,
             style: FontStyle::Regular,
         },
@@ -2063,8 +2066,8 @@ fn push_tree_field_text(
     caret: Option<CaretTone>,
     scale: Scale,
 ) {
-    let m = fonts.metrics(face.size());
-    let measure = fonts.face(face.size(), FontStyle::Regular);
+    let m = fonts.ui_metrics(face.size());
+    let measure = fonts.ui_face(face.size(), FontStyle::Regular);
     let text = naming.field.text();
     let origin = g.name_x - naming.scroll_x;
     let x_at = |at: usize| origin + shape::text_advance(measure, &text[..at]).round() as i32;
@@ -2131,7 +2134,7 @@ pub(crate) fn measure_tree_field(
     scale: Scale,
 ) {
     let size = tree_font_size(body_size);
-    let m = fonts.metrics(size);
+    let m = fonts.ui_metrics(size);
     let grid = TreeGrid::new(column, m, scale, tree);
     let Some(depth) = tree.naming_row().map(|i| tree.rows()[i].depth) else {
         return;
@@ -2140,7 +2143,7 @@ pub(crate) fn measure_tree_field(
         return;
     };
     let g = grid.row(0, depth);
-    let face = fonts.face(size, FontStyle::Regular);
+    let face = fonts.ui_face(size, FontStyle::Regular);
     let text = naming.field.text();
     let advance = |s: &str| shape::text_advance(face, s).round() as i32;
     naming.scroll_x = field_scroll(
@@ -2178,9 +2181,9 @@ pub(crate) fn tree_field_offset_at(
     let naming = tree.naming.as_ref()?;
     let depth = tree.rows()[tree.naming_row()?].depth;
     let size = tree_font_size(body_size);
-    let grid = TreeGrid::new(column, fonts.metrics(size), scale, tree);
+    let grid = TreeGrid::new(column, fonts.ui_metrics(size), scale, tree);
     let x = px - (grid.row(0, depth).name_x - naming.scroll_x) as f32;
-    let face = fonts.face(size, FontStyle::Regular);
+    let face = fonts.ui_face(size, FontStyle::Regular);
     let text = naming.field.text();
     let mut best = (0, f32::INFINITY);
     for at in grapheme::graphemes(text)
@@ -2237,17 +2240,17 @@ pub(crate) fn push_tree_note(
         return;
     };
     let size = tree_font_size(body_size);
-    let m = fonts.metrics(size);
+    let m = fonts.ui_metrics(size);
     let grid = TreeGrid::new(column, m, scale, tree);
     let g = grid.row(at, tree.rows()[at].depth);
     if !grid.shows(g.top) {
         return;
     }
-    let face = FaceKey::Prose {
+    let face = FaceKey::Ui {
         size,
         style: FontStyle::Regular,
     };
-    let text_w = shape::text_advance(fonts.face(size, FontStyle::Regular), error).ceil() as i32;
+    let text_w = shape::text_advance(fonts.ui_face(size, FontStyle::Regular), error).ceil() as i32;
     let (pad_x, pad_y) = (
         scale.px(TREE_FIELD_NOTE_PAD_X),
         scale.px(TREE_FIELD_NOTE_PAD_Y),
@@ -2301,12 +2304,12 @@ pub(crate) fn push_tree_drag_label(
     body_size: u32,
 ) {
     let size = tree_font_size(body_size);
-    let m = fonts.metrics(size);
-    let face = FaceKey::Prose {
+    let m = fonts.ui_metrics(size);
+    let face = FaceKey::Ui {
         size,
         style: FontStyle::Regular,
     };
-    let text_w = shape::text_advance(fonts.face(size, FontStyle::Regular), name).ceil() as i32;
+    let text_w = shape::text_advance(fonts.ui_face(size, FontStyle::Regular), name).ceil() as i32;
     let (pad_x, pad_y) = (
         scale.px(TREE_FIELD_NOTE_PAD_X),
         scale.px(TREE_FIELD_NOTE_PAD_Y),
@@ -2359,7 +2362,7 @@ fn push_tree_footer(
     scale: Scale,
     size: u32,
 ) {
-    let m = fonts.metrics(size);
+    let m = fonts.ui_metrics(size);
     list.push(DrawCmd::Fill {
         rect: footer,
         color: TREE_BG,
@@ -2374,9 +2377,9 @@ fn push_tree_footer(
     let pad = scale.px(TREE_PAD) + scale.px(TREE_ROW_PAD);
     let x = footer.x + pad;
     let right = footer.x + footer.w - pad;
-    let face = fonts.face(size, FontStyle::Regular);
+    let face = fonts.ui_face(size, FontStyle::Regular);
     list.push(text_cmd(
-        FaceKey::Prose {
+        FaceKey::Ui {
             size,
             style: FontStyle::Regular,
         },
@@ -2628,18 +2631,18 @@ impl<'a> BarCtx<'a> {
     }
 
     pub(crate) fn metrics(&self) -> Metrics {
-        self.fonts.metrics(self.body_size)
+        self.fonts.ui_metrics(self.body_size)
     }
 
     fn regular(&self) -> FaceKey {
-        FaceKey::Prose {
+        FaceKey::Ui {
             size: self.body_size,
             style: FontStyle::Regular,
         }
     }
 
     fn italic(&self) -> FaceKey {
-        FaceKey::Prose {
+        FaceKey::Ui {
             size: self.body_size,
             style: FontStyle::Italic,
         }
@@ -2766,7 +2769,8 @@ fn push_glyph_button(
         push_button_light(list, ctx, box_, behind);
     }
     let m = ctx.metrics();
-    let gw = shape::text_advance(ctx.fonts.face(ctx.body_size, FontStyle::Regular), glyph) as i32;
+    let gw =
+        shape::text_advance(ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular), glyph) as i32;
     list.push(text_cmd(
         ctx.regular(),
         box_.x + (box_.w - gw) / 2,
@@ -4002,12 +4006,12 @@ fn push_find_bar(
     let size = find.size;
     let caret_w = scale.px(CARET_WIDTH);
     let margin = scale.px(MARGIN);
-    let key = FaceKey::Prose {
+    let key = FaceKey::Ui {
         size,
         style: FontStyle::Regular,
     };
-    let face = fonts.face(size, FontStyle::Regular);
-    let m = fonts.metrics(size);
+    let face = fonts.ui_face(size, FontStyle::Regular);
+    let m = fonts.ui_metrics(size);
     let pad = size as i32 / 2;
     let row_h = m.ascent + m.descent;
 
@@ -4413,8 +4417,8 @@ pub(crate) fn conflict_banner_layout(
     body_size: u32,
     fonts: &Fonts,
 ) -> BannerLayout {
-    let face = fonts.face(body_size, FontStyle::Regular);
-    let m = fonts.metrics(body_size);
+    let face = fonts.ui_face(body_size, FontStyle::Regular);
+    let m = fonts.ui_metrics(body_size);
     let pad = (body_size as i32 / 2).max(4);
     let row_h = m.ascent + m.descent;
     let h = row_h + 2 * pad;
@@ -4455,9 +4459,9 @@ pub(crate) fn push_conflict_banner(
     hover: Option<BannerButton>,
     body_size: u32,
 ) {
-    let face = fonts.face(body_size, FontStyle::Regular);
-    let m = fonts.metrics(body_size);
-    let key = FaceKey::Prose {
+    let face = fonts.ui_face(body_size, FontStyle::Regular);
+    let m = fonts.ui_metrics(body_size);
+    let key = FaceKey::Ui {
         size: body_size,
         style: FontStyle::Regular,
     };
@@ -4583,9 +4587,9 @@ impl ConfirmLayout {
 /// the documents as the window's height allows.
 pub(crate) fn confirm_layout(ctx: &BarCtx, confirm: &Confirm, window: (i32, i32)) -> ConfirmLayout {
     let scale = ctx.scale;
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
-    let bold = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
-    let m = ctx.fonts.metrics(ctx.body_size);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular);
+    let bold = ctx.fonts.ui_face(ctx.body_size, FontStyle::Bold);
+    let m = ctx.metrics();
     let pad = scale.px(CONFIRM_PAD);
     let gap = scale.px(CONFIRM_GAP);
     let line_h = m.ascent + m.descent + scale.px(CONFIRM_LINE_VPAD);
@@ -4695,9 +4699,9 @@ pub(crate) fn push_quit_notice(
     window: (i32, i32),
 ) {
     let scale = ctx.scale;
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
-    let bold_face = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
-    let m = ctx.fonts.metrics(ctx.body_size);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular);
+    let bold_face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Bold);
+    let m = ctx.metrics();
     let pad = scale.px(CONFIRM_PAD);
     let line_h = m.ascent + m.descent + scale.px(CONFIRM_LINE_VPAD);
     let margin = scale.px(CONFIRM_MARGIN);
@@ -4724,7 +4728,7 @@ pub(crate) fn push_quit_notice(
         let top = panel.y + pad + row as i32 * line_h;
         let baseline = top + (line_h - (m.ascent + m.descent)) / 2 + m.ascent;
         let end = left + shape::text_advance(face, text).ceil() as i32;
-        let key = FaceKey::Prose {
+        let key = FaceKey::Ui {
             size: ctx.body_size,
             style,
         };
@@ -4746,11 +4750,11 @@ pub(crate) fn push_pane_status(
     body_size: u32,
     (text, color): (&str, u32),
 ) {
-    let m = fonts.metrics(body_size);
-    let face = fonts.face(body_size, FontStyle::Regular);
+    let m = fonts.ui_metrics(body_size);
+    let face = fonts.ui_face(body_size, FontStyle::Regular);
     let right = rect.x + rect.w - (left - rect.x);
     let end = left + shape::text_advance(face, text).ceil() as i32;
-    let key = FaceKey::Prose {
+    let key = FaceKey::Ui {
         size: body_size,
         style: FontStyle::Regular,
     };
@@ -4792,8 +4796,8 @@ pub(crate) fn missing_note_layout(
     scale: Scale,
     body_size: u32,
 ) -> MissingNoteLayout {
-    let m = fonts.metrics(body_size);
-    let face = fonts.face(body_size, FontStyle::Regular);
+    let m = fonts.ui_metrics(body_size);
+    let face = fonts.ui_face(body_size, FontStyle::Regular);
     let row_h = m.ascent + m.descent;
     let line_h = row_h + scale.px(CONFIRM_LINE_VPAD);
     let pad = (body_size as i32 / 2).max(4);
@@ -4822,9 +4826,9 @@ pub(crate) fn push_missing_note(
     path: String,
     lit: bool,
 ) {
-    let m = fonts.metrics(body_size);
-    let face = fonts.face(body_size, FontStyle::Regular);
-    let key = FaceKey::Prose {
+    let m = fonts.ui_metrics(body_size);
+    let face = fonts.ui_face(body_size, FontStyle::Regular);
+    let key = FaceKey::Ui {
         size: body_size,
         style: FontStyle::Regular,
     };
@@ -4862,17 +4866,17 @@ pub(crate) fn push_confirm(
     let panel = layout.panel;
     push_shaded_panel(list, scale, panel, window);
 
-    let m = ctx.fonts.metrics(ctx.body_size);
-    let regular = FaceKey::Prose {
+    let m = ctx.metrics();
+    let regular = FaceKey::Ui {
         size: ctx.body_size,
         style: FontStyle::Regular,
     };
-    let bold = FaceKey::Prose {
+    let bold = FaceKey::Ui {
         size: ctx.body_size,
         style: FontStyle::Bold,
     };
-    let face = ctx.fonts.face(ctx.body_size, FontStyle::Regular);
-    let bold_face = ctx.fonts.face(ctx.body_size, FontStyle::Bold);
+    let face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Regular);
+    let bold_face = ctx.fonts.ui_face(ctx.body_size, FontStyle::Bold);
     let (left, right) = (panel.x + layout.pad, panel.x + panel.w - layout.pad);
     // One line of text whose row starts at top, clipped to the panel's padding.
     let mut line = |top: i32, (face, key): (&Face, FaceKey), color: u32, text: String| {
@@ -5794,7 +5798,7 @@ mod tests {
     #[test]
     fn top_bar_draws_tabs_with_the_active_one_highlighted() {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
-        let top = top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE);
+        let top = top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE);
         let bar = Rect {
             x: 0,
             y: 0,
@@ -5876,7 +5880,7 @@ mod tests {
         drag: Option<TabDragView>,
     ) -> (Rect, Vec<TabHit>, DisplayList) {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
-        let top = top_bar_height(fonts.metrics(FONT_SIZE), scale);
+        let top = top_bar_height(fonts.ui_metrics(FONT_SIZE), scale);
         let bar = Rect {
             x: 50,
             y: 0,
@@ -5962,7 +5966,7 @@ mod tests {
             x: 50,
             y: 0,
             w: 650,
-            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+            h: top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE),
         };
         let tabs = plain_views(3);
         let strip = TabStrip {
@@ -6073,7 +6077,7 @@ mod tests {
             x: 0,
             y: 0,
             w: 500,
-            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+            h: top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE),
         };
         let tabs = plain_views(2);
         let hits = tab_rects(rect, &tabs, Scale::ONE, 0);
@@ -6117,7 +6121,7 @@ mod tests {
     #[test]
     fn a_pinned_tab_wears_a_pin_badge_in_its_close_slot() {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
-        let top = top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE);
+        let top = top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE);
         let strip_rect = Rect {
             x: 0,
             y: 0,
@@ -6172,7 +6176,7 @@ mod tests {
             x: 0,
             y: 0,
             w: 500,
-            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+            h: top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE),
         };
         // Where the dots and the labels are drawn: pinned, active, hovered, resting.
         let drawn = |unsaved: bool, scroll_x: i32| -> (Vec<Rect>, Vec<i32>) {
@@ -6221,7 +6225,7 @@ mod tests {
     #[test]
     fn a_preview_tab_draws_its_label_in_italics() {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
-        let top = top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE);
+        let top = top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE);
         let strip_rect = Rect {
             x: 0,
             y: 0,
@@ -6250,7 +6254,7 @@ mod tests {
             list.iter().find_map(|c| match c {
                 DrawCmd::Text {
                     text,
-                    face: FaceKey::Prose { style, .. },
+                    face: FaceKey::Ui { style, .. },
                     ..
                 } if text == label => Some(*style),
                 _ => None,
@@ -6267,7 +6271,7 @@ mod tests {
             x: 0,
             y: 0,
             w: 400,
-            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+            h: top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE),
         };
         // The fills over a label's middle, which its tab's own background is not.
         let strikes = |tabs: &[TabView], scroll_x: i32| -> Vec<Rect> {
@@ -6465,7 +6469,7 @@ mod tests {
             x: 0,
             y: 0,
             w: 700,
-            h: top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE),
+            h: top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE),
         };
         let long = "a name much longer than any tab is wide";
         let tabs = views(&["a", long], &[], &[]);
@@ -6499,7 +6503,7 @@ mod tests {
     #[test]
     fn a_scrolled_strip_scissors_its_tabs_to_the_visible_lane() {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
-        let top = top_bar_height(fonts.metrics(FONT_SIZE), Scale::ONE);
+        let top = top_bar_height(fonts.ui_metrics(FONT_SIZE), Scale::ONE);
         let strip_rect = Rect {
             x: 0,
             y: 0,
@@ -7133,7 +7137,7 @@ mod tests {
             );
         }
 
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let text = "one two one\n";
         let rope = Rope::from_str(text);
         let (w, h) = (600i32, 200i32);
@@ -7201,6 +7205,210 @@ mod tests {
         });
     }
 
+    /// Everything drawn around the notes is measured and drawn in the interface's font,
+    /// at a size of its own that was opened. The notes are set far smaller, so a text
+    /// measured in their font gets a box it does not fit in.
+    #[test]
+    fn the_interface_draws_in_its_own_font() {
+        use crate::confirm::{Confirm, Item, Subject};
+        use crate::menu::{MenuAction, MenuItem};
+        use crate::palette::Palette;
+        use crate::pane::{AtRisk, DocId, Naming};
+        use crate::platform::freetype::{FontConfig, FontSelection};
+
+        let config = FontConfig {
+            families: vec!["monospace".to_string()],
+            ui: vec!["sans-serif".to_string()],
+            ..FontConfig::default()
+        };
+        let (selection, _) = FontSelection::resolve(&config, 1.5).expect("a machine with fonts");
+        let notes = 6;
+        let fonts = Fonts::open(selection, &font_sizes(FONT_SIZE, notes)).expect("fonts open");
+        let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
+        let window = (900, 800);
+        let view = view(600, 400);
+        let check = |what: &str, draw: &dyn Fn(&mut DisplayList)| {
+            let mut list = DisplayList::new();
+            draw(&mut list);
+            let mut drawn = 0;
+            for cmd in &list {
+                let DrawCmd::Text {
+                    bounds,
+                    x,
+                    baseline,
+                    face,
+                    text,
+                    clip_x,
+                    ..
+                } = cmd
+                else {
+                    continue;
+                };
+                drawn += 1;
+                let ui = matches!(face, FaceKey::Ui { .. });
+                assert!(ui && fonts.has_size(*face), "{what}: {face:?}");
+                let end = x + shape::text_advance(fonts.face_for(*face), text).ceil() as i32;
+                let color = PALETTE_TEXT;
+                let m = fonts.ui_metrics(face.size());
+                let cmd = text_cmd(*face, *x, *baseline, end, color, text.clone(), m);
+                let DrawCmd::Text { bounds: full, .. } = cmd else {
+                    continue;
+                };
+                assert_eq!((bounds.y, bounds.h), (full.y, full.h), "{what}: {text:?}");
+                let fits = clip_x.is_some() || bounds.w + 1 >= full.w;
+                assert!(fits, "{what}: {text:?}");
+            }
+            assert!(drawn > 0, "{what} draws text");
+        };
+
+        let vaults = [Vault::new(
+            "/home/user/notes".into(),
+            VAULT_COLORS[0],
+            crate::config::VaultKind::Saved,
+        )];
+        check("the rail", &|list| {
+            let view = RailView {
+                vaults: &vaults,
+                hovered: None,
+                drag: None,
+            };
+            push_rail(list, &ctx, rail(400), rail(400), &view);
+        });
+
+        let fx = TreeDir::new("ui-font");
+        let marks = TreeMarks::default();
+        let push = |list: &mut DisplayList, tree: &TreePane| {
+            push_tree(list, &fonts, tree, view, Scale::ONE, FONT_SIZE, marks);
+        };
+        check("the sidebar and its footer", &|list| {
+            push(list, &tree_pane_reading(&fx.0));
+        });
+        let mut tree = tree_pane(&fx.0, None);
+        let edit = crate::tree::EntryEdit::Rename {
+            path: fx.0.join("note.md"),
+            is_dir: false,
+        };
+        let mut naming = Naming::new(edit, None);
+        naming.error = Some("That name is taken".to_string());
+        tree.naming = Some(naming);
+        check("a name field", &|list| push(list, &tree));
+        check("a refused name", &|list| {
+            push_tree_note(list, &fonts, &tree, view, Scale::ONE, FONT_SIZE);
+        });
+        check("a dragged entry", &|list| {
+            push_tree_drag_label(list, &fonts, "note.md", (9.0, 9.0), Scale::ONE, FONT_SIZE);
+        });
+        check("the sidebar with no vault", &|list| {
+            push_no_vault(list, &fonts, view, (Scale::ONE, FONT_SIZE), None);
+        });
+
+        let bar = Rect {
+            h: top_bar_height(ctx.metrics(), Scale::ONE),
+            ..view
+        };
+        let tabs = views(&["intro", "todo"], &[], &[]);
+        check("the tabs", &|list| {
+            let strip = TabStrip {
+                rect: bar,
+                tabs: &tabs,
+                active: 1,
+                hovered: Some(0),
+                close_hover: None,
+                new_hover: true,
+                scroll_x: 0,
+                drag: None,
+            };
+            push_top_bar(list, &ctx, bar, [Some(strip), None], [None, None]);
+        });
+
+        check("the header", &|list| {
+            let panes = crate::pane::PaneLayout {
+                tree_width: 240,
+                split_ratio: 0.5,
+                tree_visible: true,
+                second_open: false,
+            };
+            let cols = panes.columns(900, 700, 31, bar.h, Scale::ONE, None);
+            let header = crate::header::HeaderView {
+                layout: crate::header::HeaderLayout::new(&cols, Scale::ONE),
+                vault: Some("notes"),
+                selectable: true,
+                hovered: None,
+                note: None,
+            };
+            crate::header::push_header(list, &ctx, &header);
+        });
+        check("the settings", &|list| {
+            let layout = crate::settings::SettingsLayout::new(&ctx, (900, 30));
+            let (style, knobs) = Default::default();
+            crate::settings::push_settings(list, &ctx, &layout, style, &knobs);
+        });
+
+        check("the find bar", &|list| {
+            let empty = Rope::from_str("");
+            let layout = Layout::build(&fonts, &empty, MARGIN, MARGIN, 500, notes, (0, 0));
+            let buf = crate::text::TextBuffer::from_text(String::new());
+            let mut bar = FindState::new();
+            bar.open_replace_at(0, &buf);
+            bar.push_str("two", &buf);
+            let params = PaintParams {
+                body_size: notes,
+                find: build_find_paint(&bar, &[], None, FONT_SIZE),
+                ..paint_params(600, 400)
+            };
+            build_display_list_into(list, &fonts, &layout, &empty, &params);
+        });
+        check("a disk conflict", &|list| {
+            let kind = DiskConflict::Deleted;
+            let banner = conflict_banner_layout(view, kind, FONT_SIZE, &fonts);
+            push_conflict_banner(list, &fonts, &banner, kind, None, FONT_SIZE);
+        });
+        check("a loading tab", &|list| {
+            let status = ("Loading", PANE_STATUS_TEXT);
+            push_pane_status(list, &fonts, view, (20, 20), FONT_SIZE, status);
+        });
+        check("a missing note", &|list| {
+            let layout = missing_note_layout(&fonts, view, (20, 20), Scale::ONE, FONT_SIZE);
+            push_missing_note(list, &fonts, &layout, FONT_SIZE, "a.md".to_string(), false);
+        });
+        check("the diff's hint", &|list| push_diff_hint(list, &ctx, view));
+
+        check("a menu", &|list| {
+            let item = MenuItem {
+                label: "Save as vault".to_string(),
+                action: MenuAction::SaveVault(0),
+            };
+            let menu = Menu::new(vec![item], (10, 10));
+            let layout = menu.layout(&fonts, FONT_SIZE, Scale::ONE, window);
+            push_menu(list, &ctx, &menu, &layout);
+        });
+        check("the palette", &|list| {
+            let palette = Palette::query_input("Describe the change");
+            let layout = palette.layout(&fonts, FONT_SIZE, Scale::ONE, window);
+            push_palette(list, &ctx, &palette, &layout, None);
+        });
+        check("an AI answer that failed", &|list| {
+            let preview = Preview::Failed {
+                label: "Fix",
+                message: "It did not answer".to_string(),
+            };
+            push_ai_preview(list, &ctx, &preview, window);
+        });
+        check("a confirm", &|list| {
+            let item = Item {
+                doc: DocId::from_raw(0),
+                name: "note".to_string(),
+                risk: AtRisk::Scratch,
+            };
+            let confirm = Confirm::new(Subject::Quit, [item]).expect("something at risk");
+            let layout = confirm_layout(&ctx, &confirm, window);
+            push_confirm(list, &ctx, &confirm, &layout, window);
+        });
+        check("a quit that waits", &|list| {
+            push_quit_notice(list, &ctx, "Saving", Some("note"), window);
+        });
+    }
+
     #[test]
     fn the_replace_row_flags_and_ticks_reach_the_display_list() {
         let fonts = Fonts::new(&markdown::all_sizes(FONT_SIZE)).expect("a default font");
@@ -7255,7 +7463,7 @@ mod tests {
 
     #[test]
     fn the_find_bar_keeps_the_interfaces_size_over_larger_text() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, 28)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, 28)).expect("a default font");
         let rope = Rope::from_str("one two\n");
         let (w, h) = (600i32, 200i32);
         let wrap = w - 2 * MARGIN;
@@ -7572,18 +7780,27 @@ mod tests {
         for body in 8..=64 {
             assert!(tree_font_size(body) < body, "body {body}");
             assert!(
-                font_sizes(body, body).contains(&tree_font_size(body)),
+                font_sizes(body, body).ui.contains(&tree_font_size(body)),
                 "the sidebar's face is opened, so it never falls back to the body's"
             );
             // The header's text is a step below that, and opened too.
             assert!(header_font_size(body) < tree_font_size(body), "body {body}");
-            assert!(font_sizes(body, body).contains(&header_font_size(body)));
+            assert!(font_sizes(body, body).ui.contains(&header_font_size(body)));
         }
+
+        // So are the diff's line numbers, a step below the notes' text, at a pair of
+        // sizes where no heading and no code is that large.
+        let notes = TextSizes {
+            body: 21,
+            heading: 22,
+        };
+        let opened = font_sizes(14, notes).text;
+        assert!(opened.contains(&tree_font_size(21)), "{opened:?}");
 
         // Every string the sidebar draws (its rows and its footer's line) is in that
         // size, not the body's.
         let fx = TreeDir::new("size");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let mut list = DisplayList::new();
         let rect = Rect {
             x: 0,
@@ -7617,7 +7834,7 @@ mod tests {
     #[test]
     fn tree_rows_paint_chevron_column_names_and_inset_highlight() {
         let fx = TreeDir::new("rows");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         // Row 0 (the folder) is active, so it draws its highlight.
         let tree = tree_pane(&fx.0, Some(0));
         let rect = Rect {
@@ -7705,7 +7922,7 @@ mod tests {
     #[test]
     fn tree_active_and_hover_share_the_gray_highlight() {
         let fx = TreeDir::new("hover");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let rect = Rect {
             x: 0,
             y: 0,
@@ -7749,7 +7966,7 @@ mod tests {
 
     #[test]
     fn the_footer_takes_its_row_off_the_bottom_of_the_column() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let m = tree_metrics(&fonts, FONT_SIZE);
         let column = Rect {
             x: 10,
@@ -7775,7 +7992,7 @@ mod tests {
 
     #[test]
     fn a_sidebar_with_no_vault_says_so_and_draws_no_tree() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let rect = Rect {
             x: 0,
             y: 0,
@@ -7817,7 +8034,7 @@ mod tests {
     #[test]
     fn the_sidebar_has_a_footer_only_while_it_has_something_to_say() {
         let fx = TreeDir::new("footer");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let rect = Rect {
             x: 0,
             y: 0,
@@ -7864,7 +8081,7 @@ mod tests {
         for i in 0..20 {
             std::fs::write(fx.0.join(format!("n{i:02}.md")), b"n").expect("write a note");
         }
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let m = tree_metrics(&fonts, FONT_SIZE);
         let column = Rect {
             x: 0,
@@ -7896,7 +8113,7 @@ mod tests {
     #[test]
     fn tree_rows_scroll_within_the_viewport_above_the_footer() {
         let fx = TreeDir::new("scroll");
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let mut tree = tree_pane_reading(&fx.0);
         // A column too short for both rows, so the scroll has somewhere to go.
         let m = tree_metrics(&fonts, FONT_SIZE);
@@ -8173,7 +8390,7 @@ mod tests {
 
     #[test]
     fn conflict_banner_buttons_are_ordered_and_hit_where_drawn() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let view = Rect {
             x: 40,
             y: 12,
@@ -8259,7 +8476,7 @@ mod tests {
     fn the_confirm_panel_fits_a_short_window_and_counts_the_rest() {
         use crate::confirm::{Confirm, Item, Subject};
         use crate::pane::{AtRisk, DocId};
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let ctx = BarCtx::new(&fonts, Scale::ONE, FONT_SIZE);
         let items = (0..40).map(|n| Item {
             doc: DocId::from_raw(n),
@@ -8311,7 +8528,7 @@ mod tests {
 
     #[test]
     fn conflict_banner_paints_a_strip_with_a_lit_button() {
-        let fonts = Fonts::new(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
+        let fonts = Fonts::at(&font_sizes(FONT_SIZE, FONT_SIZE)).expect("a default font");
         let view = Rect {
             x: 0,
             y: 0,
